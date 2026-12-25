@@ -1,0 +1,56 @@
+name: ruangsetara
+services:
+  web:
+    build:
+      context: ..
+      dockerfile: infrastructure/Dockerfile.web
+    restart: unless-stopped
+    environment:
+      APP_URL: ${APP_URL:-http://localhost:8080}
+      AI_INTERNAL_URL: http://ai:8000
+    expose:
+      - "3000"
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/api/healthz').then(r=>{if(!r.ok)process.exit(1)}).catch(()=>process.exit(1))"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+  ai:
+    build:
+      context: ..
+      dockerfile: infrastructure/Dockerfile.ai
+    restart: unless-stopped
+    expose:
+      - "8000"
+    environment:
+      MEDIA_ROOT: /data/media
+    volumes:
+      - media:/data
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=4)"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+  caddy:
+    image: caddy:2.10-alpine
+    restart: unless-stopped
+    depends_on:
+      web:
+        condition: service_healthy
+    environment:
+      APP_DOMAIN: ${APP_DOMAIN:-:80}
+      STAGING_USER: ${STAGING_USER:-}
+      STAGING_PASSWORD_HASH: ${STAGING_PASSWORD_HASH:-}
+    ports:
+      - "${HOST_HTTP_PORT:-8080}:80"
+      - "${HOST_HTTPS_PORT:-8443}:443"
+    volumes:
+      - ./${CADDY_CONFIG:-Caddyfile}:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+volumes:
+  media:
+  caddy_data:
+  caddy_config:

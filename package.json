@@ -1,0 +1,13 @@
+{
+  "name": "ruangsetara",
+  "version": "0.1.0",
+  "private": true,
+  "packageManager": "pnpm@11.25.0",
+  "engines": { "node": ">=22.13.0 <25" },
+  "scripts": {
+    "dev": "pnpm --filter @ruangsetara/web dev",
+    "build": "pnpm --filter @ruangsetara/web build",
+    "lint": "pnpm --filter @ruangsetara/web lint",
+    "typecheck": "pnpm --filter @ruangsetara/web typecheck"
+  }
+}
