@@ -12,6 +12,24 @@ export interface DialogProps {
   footer?: ReactNode
 }
 
+const FOCUSABLE_SELECTOR = [
+  "a[href]",
+  "button:not([disabled])",
+  'input:not([disabled]):not([type="hidden"])',
+  "select:not([disabled])",
+  "textarea:not([disabled])",
+  '[tabindex]:not([tabindex="-1"])',
+].join(", ")
+
+function getFocusableElements(container: HTMLElement): HTMLElement[] {
+  return Array.from(container.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)).filter(
+    (element) =>
+      !element.hasAttribute("hidden") &&
+      element.getAttribute("aria-hidden") !== "true" &&
+      element.getClientRects().length > 0
+  )
+}
+
 export function Dialog({
   open,
   onClose,
@@ -22,31 +40,79 @@ export function Dialog({
 }: DialogProps) {
   const titleId = useId()
   const descId = useId()
+  const dialogRef = useRef<HTMLDivElement>(null)
   const closeButtonRef = useRef<HTMLButtonElement>(null)
+  const onCloseRef = useRef(onClose)
+
+  useEffect(() => {
+    onCloseRef.current = onClose
+  }, [onClose])
 
   useEffect(() => {
     if (!open) return
 
-    const previousFocus = document.activeElement as HTMLElement | null
-    closeButtonRef.current?.focus()
+    const previousFocus =
+      document.activeElement instanceof HTMLElement ? document.activeElement : null
+    const initialTarget = closeButtonRef.current ?? dialogRef.current
+    initialTarget?.focus()
 
     const handleKeyDown = (event: KeyboardEvent) => {
       if (event.key === "Escape") {
         event.preventDefault()
-        onClose()
+        onCloseRef.current()
+        return
+      }
+
+      if (event.key !== "Tab") return
+
+      const dialog = dialogRef.current
+      if (!dialog) return
+
+      const focusables = getFocusableElements(dialog)
+      if (focusables.length === 0) {
+        event.preventDefault()
+        dialog.focus()
+        return
+      }
+
+      const first = focusables[0]
+      const last = focusables[focusables.length - 1]
+      const active = document.activeElement
+
+      if (event.shiftKey) {
+        if (active === first || active === dialog || !dialog.contains(active)) {
+          event.preventDefault()
+          last.focus()
+        }
+      } else if (active === last || !dialog.contains(active)) {
+        event.preventDefault()
+        first.focus()
+      }
+    }
+
+    const handleFocusIn = (event: FocusEvent) => {
+      const dialog = dialogRef.current
+      if (!dialog) return
+      if (event.target instanceof Node && !dialog.contains(event.target)) {
+        const focusables = getFocusableElements(dialog)
+        ;(focusables[0] ?? dialog).focus()
       }
     }
 
     document.addEventListener("keydown", handleKeyDown)
+    document.addEventListener("focusin", handleFocusIn)
     const previousOverflow = document.body.style.overflow
     document.body.style.overflow = "hidden"
 
     return () => {
       document.removeEventListener("keydown", handleKeyDown)
+      document.removeEventListener("focusin", handleFocusIn)
       document.body.style.overflow = previousOverflow
-      previousFocus?.focus()
+      if (previousFocus?.isConnected) {
+        previousFocus.focus()
+      }
     }
-  }, [open, onClose])
+  }, [open])
 
   if (!open) return null
 
@@ -55,15 +121,17 @@ export function Dialog({
       className="fixed inset-0 z-50 flex items-center justify-center bg-[#1f1624]/55 p-4"
       onMouseDown={(event) => {
         if (event.target === event.currentTarget) {
-          onClose()
+          onCloseRef.current()
         }
       }}
     >
       <div
+        ref={dialogRef}
         role="dialog"
         aria-modal="true"
         aria-labelledby={titleId}
         aria-describedby={description ? descId : undefined}
+        tabIndex={-1}
         className="w-full max-w-lg rounded-2xl border border-[#d8d0dc] bg-white shadow-xl"
       >
         <div className="flex items-start justify-between gap-4 border-b border-[#e9e2ec] px-5 py-4 sm:px-6">
@@ -83,7 +151,7 @@ export function Dialog({
           <button
             ref={closeButtonRef}
             type="button"
-            onClick={onClose}
+            onClick={() => onCloseRef.current()}
             aria-label="Tutup dialog"
             className="inline-flex h-11 w-11 shrink-0 items-center justify-center rounded-full text-[#595959] hover:bg-[#f4eff6] hover:text-[#333333]"
           >
