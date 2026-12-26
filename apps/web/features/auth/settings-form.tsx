@@ -63,15 +63,17 @@ export function SettingsForm() {
       title="Pengaturan dan Aksesibilitas"
       subtitle="Atur tampilan avatar BISINDO, subtitle, dan profil pribadi Anda."
     >
-      <form onSubmit={handleSubmit} noValidate className="max-w-3xl space-y-6">
+      <form onSubmit={handleSubmit} noValidate className="max-w-3xl space-y-6 sm:space-y-8">
         {savedNotice ? (
           <Alert tone="success" title="Pengaturan diperbarui" description={savedNotice} />
         ) : null}
 
         <Card padding="lg" className="space-y-4">
           <div className="space-y-1">
-            <h2 className="text-base font-bold text-[#17314a]">Profil dasar</h2>
-            <p className="text-xs leading-relaxed text-[#4a6075]">
+            <h2 className="font-display text-xl font-semibold text-[#333333]">
+              Profil dasar
+            </h2>
+            <p className="text-xs leading-relaxed text-[#595959]">
               RuangSetara tidak mewajibkan informasi status disabilitas atau asal institusi untuk mengaktifkan aksesibilitas.
             </p>
           </div>
@@ -92,10 +94,10 @@ export function SettingsForm() {
 
         <Card padding="lg" className="space-y-5">
           <div className="space-y-1">
-            <h2 className="text-base font-bold text-[#17314a]">
+            <h2 className="font-display text-xl font-semibold text-[#333333]">
               Preferensi tampilan Live dan Studio
             </h2>
-            <p className="text-xs leading-relaxed text-[#4a6075]">
+            <p className="text-xs leading-relaxed text-[#595959]">
               Seluruh pengaturan di bawah bersifat pribadi dan tidak mengubah tampilan peserta lain.
             </p>
           </div>
@@ -130,20 +132,20 @@ export function SettingsForm() {
               <label
                 key={toggle.id}
                 htmlFor={toggle.id}
-                className="flex items-start gap-3 rounded-xl border border-[#d5dfe8] bg-[#f8fafc] p-3.5 hover:border-[#99d8cf]"
+                className="flex items-start gap-3 rounded-xl border border-[#d8d0dc] bg-[#f9f7fa] p-3.5 hover:border-[#d69be2]"
               >
                 <input
                   id={toggle.id}
                   type="checkbox"
                   checked={toggle.checked}
                   onChange={(event) => toggle.onChange(event.target.checked)}
-                  className="mt-0.5 h-5 w-5 shrink-0 rounded border-[#94a3b8] accent-[#0f766e]"
+                  className="mt-0.5 h-5 w-5 shrink-0 rounded border-[#9a8ea3] accent-[#9317a8]"
                 />
                 <span className="space-y-0.5">
-                  <span className="block text-sm font-semibold text-[#17314a]">
+                  <span className="block text-sm font-semibold text-[#333333]">
                     {toggle.label}
                   </span>
-                  <span className="block text-xs leading-relaxed text-[#4a6075]">
+                  <span className="block text-xs leading-relaxed text-[#595959]">
                     {toggle.hint}
                   </span>
                 </span>
@@ -151,12 +153,12 @@ export function SettingsForm() {
             ))}
           </div>
 
-          <div className="grid gap-4 border-t border-[#e2eaf1] pt-4 sm:grid-cols-2">
+          <div className="grid gap-4 border-t border-[#ece6ef] pt-4 sm:grid-cols-2">
             <fieldset className="space-y-2">
-              <legend className="text-sm font-semibold text-[#17314a]">
+              <legend className="text-sm font-semibold text-[#333333]">
                 Ukuran area avatar
               </legend>
-              <div className="grid grid-cols-2 gap-2">
+              <div className="grid grid-cols-2 gap-2.5">
                 {(
                   [
                     { value: "normal", label: "Normal" },
@@ -173,10 +175,10 @@ export function SettingsForm() {
                         updatePrefs((prev) => ({ ...prev, avatarSize: option.value }))
                       }
                       className={[
-                        "min-h-11 rounded-lg border px-3 text-sm font-semibold transition-colors",
+                        "min-h-11 rounded-full border px-3 text-sm font-semibold transition-colors",
                         selected
-                          ? "border-[#0f766e] bg-[#e6f6f3] text-[#115e59]"
-                          : "border-[#b6c5d3] bg-white text-[#17314a] hover:bg-[#eef3f7]",
+                          ? "border-[#9317a8] bg-[#f8d3ff] text-[#333333]"
+                          : "border-[#c7c7c7] bg-white text-[#333333] hover:bg-[#fdf4ff]",
                       ].join(" ")}
                     >
                       {option.label}
@@ -187,10 +189,10 @@ export function SettingsForm() {
             </fieldset>
 
             <fieldset className="space-y-2">
-              <legend className="text-sm font-semibold text-[#17314a]">
+              <legend className="text-sm font-semibold text-[#333333]">
                 Ukuran teks subtitle
               </legend>
-              <div className="grid grid-cols-2 gap-2">
+              <div className="grid grid-cols-2 gap-2.5">
                 {(
                   [
                     { value: "normal", label: "Normal" },
@@ -207,10 +209,10 @@ export function SettingsForm() {
                         updatePrefs((prev) => ({ ...prev, captionSize: option.value }))
                       }
                       className={[
-                        "min-h-11 rounded-lg border px-3 text-sm font-semibold transition-colors",
+                        "min-h-11 rounded-full border px-3 text-sm font-semibold transition-colors",
                         selected
-                          ? "border-[#0f766e] bg-[#e6f6f3] text-[#115e59]"
-                          : "border-[#b6c5d3] bg-white text-[#17314a] hover:bg-[#eef3f7]",
+                          ? "border-[#9317a8] bg-[#f8d3ff] text-[#333333]"
+                          : "border-[#c7c7c7] bg-white text-[#333333] hover:bg-[#fdf4ff]",
                       ].join(" ")}
                     >
                       {option.label}
@@ -223,10 +225,10 @@ export function SettingsForm() {
 
           {/* Live subtitle size preview */}
           <div className="space-y-1.5">
-            <p className="text-xs font-semibold text-[#4a6075]">
+            <p className="text-xs font-semibold text-[#595959]">
               Pratinjau tampilan subtitle
             </p>
-            <div className="rounded-xl bg-[#17314a] px-4 py-3 text-white">
+            <div className="rounded-2xl bg-[#26202b] px-4 py-3.5 text-white">
               <p
                 className={
                   prefs.captionSize === "large"
@@ -239,11 +241,11 @@ export function SettingsForm() {
             </div>
           </div>
 
-          <div className="rounded-xl border border-[#e2eaf1] bg-[#f8fafc] p-4 space-y-1">
-            <p className="text-sm font-semibold text-[#17314a]">
+          <div className="space-y-1 rounded-2xl border border-[#ece6ef] bg-[#f9f7fa] p-4">
+            <p className="text-sm font-semibold text-[#333333]">
               Karakter avatar: Karakter utama (aktif)
             </p>
-            <p className="text-xs leading-relaxed text-[#4a6075]">
+            <p className="text-xs leading-relaxed text-[#595959]">
               Pilihan karakter kedua akan ditampilkan setelah rig bersama dan uji keterbacaan gerakan lulus pada WBS S3-03.
             </p>
           </div>
@@ -251,10 +253,10 @@ export function SettingsForm() {
 
         <div className="flex flex-wrap items-center gap-3">
           <Button type="submit" variant="primary" size="lg">
-            Simpan preferensi
+            Simpan Preferensi
           </Button>
           <Button type="button" variant="outline" size="lg" onClick={handleReset}>
-            Kembalikan bawaan
+            Kembalikan Bawaan
           </Button>
         </div>
       </form>

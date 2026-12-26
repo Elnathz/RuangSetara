@@ -92,7 +92,7 @@ export function StudioEntryView() {
       title="RuangSetara Studio"
       subtitle="Olah video atau audio berbahasa Indonesia menjadi materi dengan subtitle dan avatar BISINDO."
     >
-      <div className="space-y-6">
+      <div className="space-y-6 sm:space-y-8">
         <Alert
           tone="info"
           title="Rangka halaman Studio (WBS S1-15)"
@@ -100,25 +100,25 @@ export function StudioEntryView() {
         />
 
         {/* Upload check card */}
-        <Card padding="lg" className="grid gap-6 lg:grid-cols-12">
+        <Card padding="lg" radius="large" className="grid gap-6 lg:grid-cols-12">
           <div className="space-y-3 lg:col-span-7">
-            <h2 className="text-lg font-bold text-[#17314a]">
+            <h2 className="font-display text-2xl font-semibold text-[#333333]">
               Pilih file video atau audio
             </h2>
-            <p className="text-sm leading-relaxed text-[#4a6075]">
+            <p className="text-sm leading-relaxed text-[#595959]">
               Pastikan Anda memiliki hak atau izin untuk memproses materi. File disimpan pribadi secara bawaan dan tidak dibagikan otomatis.
             </p>
 
             <div className="space-y-2">
               <label
                 htmlFor="studio-file-check"
-                className="flex min-h-24 flex-col items-center justify-center gap-2 rounded-xl border-2 border-dashed border-[#99d8cf] bg-[#f0faf8] px-4 py-6 text-center transition-colors hover:bg-[#e6f6f3]"
+                className="flex min-h-28 flex-col items-center justify-center gap-2 rounded-2xl border-2 border-dashed border-[#d69be2] bg-[#fdf4ff] px-4 py-6 text-center transition-colors hover:bg-[#f8d3ff]"
               >
-                <UploadIcon className="h-6 w-6 text-[#0f766e]" />
-                <span className="text-sm font-semibold text-[#115e59]">
+                <UploadIcon className="h-6 w-6 text-[#9317a8]" />
+                <span className="text-sm font-semibold text-[#333333]">
                   Pilih file MP4, MP3, atau WAV dari perangkat
                 </span>
-                <span className="text-xs text-[#4a6075]">
+                <span className="text-xs text-[#595959]">
                   Maksimal 150 MB dan durasi 10 menit per file
                 </span>
               </label>
@@ -140,11 +140,11 @@ export function StudioEntryView() {
             ) : null}
           </div>
 
-          <div className="space-y-3 rounded-xl border border-[#e2eaf1] bg-[#f8fafc] p-5 lg:col-span-5">
-            <h3 className="text-sm font-bold text-[#17314a]">
+          <div className="space-y-3 rounded-2xl bg-[#f9f7fa] p-5 lg:col-span-5">
+            <h3 className="text-sm font-semibold text-[#333333]">
               Ketentuan pengolahan Studio P0
             </h3>
-            <ul className="space-y-2 text-xs leading-relaxed text-[#334155]">
+            <ul className="space-y-2 text-xs leading-relaxed text-[#595959]">
               <li>Format yang didukung: video MP4 serta audio MP3 dan WAV berbahasa Indonesia.</li>
               <li>Batas per file: 150 MB dan durasi maksimal 10 menit.</li>
               <li>Satu pekerjaan aktif per akun; pekerjaan lain menunggu giliran.</li>
@@ -177,10 +177,10 @@ export function StudioEntryView() {
                       aria-pressed={active}
                       onClick={() => setStatusFilter(status)}
                       className={[
-                        "min-h-11 rounded-lg border px-3.5 text-xs font-semibold transition-colors",
+                        "min-h-11 rounded-full border px-4 text-xs font-semibold transition-colors",
                         active
-                          ? "border-[#0f766e] bg-[#0f766e] text-white"
-                          : "border-[#b6c5d3] bg-white text-[#17314a] hover:bg-[#eef3f7]",
+                          ? "border-[#9317a8] bg-[#9317a8] text-white"
+                          : "border-[#c7c7c7] bg-white text-[#333333] hover:bg-[#fdf4ff]",
                       ].join(" ")}
                     >
                       {status}
@@ -216,15 +216,15 @@ export function StudioEntryView() {
                   padding="md"
                   className="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between"
                 >
-                  <div className="space-y-1.5 min-w-0">
+                  <div className="min-w-0 space-y-1.5">
                     <div className="flex flex-wrap items-center gap-2">
-                      <h3 className="text-sm font-bold text-[#17314a]">{asset.title}</h3>
+                      <h3 className="text-sm font-semibold text-[#333333]">{asset.title}</h3>
                       <StatusBadge tone={asset.statusTone} label={asset.status} />
                     </div>
-                    <p className="text-xs text-[#4a6075]">
+                    <p className="text-xs text-[#595959]">
                       {asset.format} · Durasi {asset.durationLabel} · Topik: {asset.topic}
                     </p>
-                    <p className="text-xs text-[#4a6075]">{asset.note}</p>
+                    <p className="text-xs text-[#595959]">{asset.note}</p>
                   </div>
 
                   <div className="flex shrink-0 flex-wrap gap-2">
@@ -254,7 +254,7 @@ export function StudioEntryView() {
         }
         footer={
           <>
-            <Button variant="outline" size="sm" onClick={() => setDeleteTarget(null)}>
+            <Button variant="ghost" size="sm" onClick={() => setDeleteTarget(null)}>
               Batal
             </Button>
             <Button variant="danger" size="sm" onClick={handleConfirmDelete}>
@@ -263,7 +263,7 @@ export function StudioEntryView() {
           </>
         }
       >
-        <p className="text-sm leading-relaxed text-[#4a6075]">
+        <p className="text-sm leading-relaxed text-[#595959]">
           Pada versi terintegrasi, penghapusan materi oleh pemilik akan membatalkan pekerjaan terkait serta membersihkan file sumber, subtitle, dan data gerakan.
         </p>
       </Dialog>

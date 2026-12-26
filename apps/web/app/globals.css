@@ -2,18 +2,22 @@
 
 :root {
   color-scheme: light;
-  --rs-bg: #f6f8fa;
+  --rs-bg: #ffffff;
+  --rs-app-bg: #f9f7fa;
   --rs-surface: #ffffff;
-  --rs-surface-muted: #eef3f7;
-  --rs-border: #d5dfe8;
-  --rs-border-strong: #b6c5d3;
-  --rs-ink: #17314a;
-  --rs-ink-muted: #4a6075;
-  --rs-primary: #0f766e;
-  --rs-primary-hover: #115e59;
-  --rs-primary-soft: #e6f6f3;
-  --rs-primary-border: #99d8cf;
-  --rs-focus: #0d9488;
+  --rs-surface-muted: #f4eff6;
+  --rs-lavender: #f8d3ff;
+  --rs-lavender-hover: #f2beff;
+  --rs-lavender-soft: #fdf4ff;
+  --rs-border: #d8d0dc;
+  --rs-border-frame: #c7c7c7;
+  --rs-ink: #333333;
+  --rs-ink-muted: #595959;
+  --rs-ink-subtle: #656565;
+  --rs-brand: #9317a8;
+  --rs-brand-hover: #7b128e;
+  --rs-brand-active: #630e73;
+  --rs-focus: #9317a8;
   --rs-danger: #b91c1c;
   --rs-danger-soft: #fef2f2;
   --rs-warning: #92400e;
@@ -26,7 +30,7 @@
   html {
     background: var(--rs-bg);
     color: var(--rs-ink);
-    font-family: "Segoe UI", system-ui, -apple-system, BlinkMacSystemFont, "Helvetica Neue", Arial, sans-serif;
+    font-family: var(--font-inter), "Segoe UI", system-ui, -apple-system, BlinkMacSystemFont, sans-serif;
     scroll-behavior: smooth;
   }
 
@@ -37,6 +41,10 @@
     color: var(--rs-ink);
     overflow-x: hidden;
     -webkit-font-smoothing: antialiased;
+  }
+
+  .font-display {
+    font-family: var(--font-afacad), var(--font-inter), system-ui, sans-serif;
   }
 
   a[href],

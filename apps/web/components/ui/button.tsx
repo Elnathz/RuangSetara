@@ -2,26 +2,28 @@ import Link from "next/link"
 import type { ButtonHTMLAttributes, ReactNode } from "react"
 import { SpinnerIcon } from "./icons"
 
-export type ButtonVariant = "primary" | "secondary" | "outline" | "ghost" | "danger"
+export type ButtonVariant = "primary" | "soft" | "secondary" | "outline" | "ghost" | "danger"
 export type ButtonSize = "md" | "sm" | "lg"
 
 const variantClasses: Record<ButtonVariant, string> = {
   primary:
-    "bg-[#0f766e] text-white border border-transparent hover:bg-[#115e59] active:bg-[#134e4a] disabled:bg-[#7fb3ae]",
+    "bg-[#9317a8] text-white border border-transparent hover:bg-[#7b128e] active:bg-[#630e73] disabled:bg-[#c896d1]",
+  soft:
+    "bg-[#f8d3ff] text-[#333333] border border-transparent hover:bg-[#f2beff] active:bg-[#eaa6fc] disabled:opacity-60",
   secondary:
-    "bg-[#e6f6f3] text-[#115e59] border border-[#99d8cf] hover:bg-[#d5f0eb] active:bg-[#c2e8e1] disabled:opacity-60",
+    "bg-[#fdf4ff] text-[#7b128e] border border-[#d69be2] hover:bg-[#f8d3ff] active:bg-[#f2beff] disabled:opacity-60",
   outline:
-    "bg-white text-[#17314a] border border-[#b6c5d3] hover:bg-[#eef3f7] active:bg-[#e2eaf1] disabled:opacity-60",
+    "bg-white text-[#9317a8] border border-[#9317a8] hover:bg-[#fdf4ff] active:bg-[#f8d3ff] disabled:opacity-60",
   ghost:
-    "bg-transparent text-[#17314a] border border-transparent hover:bg-[#eef3f7] active:bg-[#e2eaf1] disabled:opacity-60",
+    "bg-transparent text-[#333333] border border-transparent hover:bg-[#f4eff6] active:bg-[#eadfed] disabled:opacity-60",
   danger:
     "bg-[#b91c1c] text-white border border-transparent hover:bg-[#991b1b] active:bg-[#7f1d1d] disabled:bg-[#dc9393]",
 }
 
 const sizeClasses: Record<ButtonSize, string> = {
-  sm: "min-h-11 px-3.5 text-sm",
-  md: "min-h-11 px-4.5 text-sm",
-  lg: "min-h-12 px-5.5 text-base",
+  sm: "min-h-11 px-4 text-sm",
+  md: "min-h-11 px-5 text-sm",
+  lg: "min-h-12 px-6 text-sm sm:text-base",
 }
 
 export function getButtonClasses({
@@ -36,7 +38,7 @@ export function getButtonClasses({
   className?: string
 }) {
   return [
-    "inline-flex items-center justify-center gap-2 rounded-lg font-semibold transition-colors",
+    "inline-flex items-center justify-center gap-2 rounded-full font-semibold transition-colors",
     variantClasses[variant],
     sizeClasses[size],
     fullWidth ? "w-full" : "",

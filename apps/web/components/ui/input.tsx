@@ -22,7 +22,7 @@ export function InputField({
 
   return (
     <div className="space-y-1.5">
-      <label htmlFor={id} className="block text-sm font-semibold text-[#17314a]">
+      <label htmlFor={id} className="block text-sm font-semibold text-[#333333]">
         {label}
         {required ? (
           <span className="ml-1 text-[#b91c1c]" aria-hidden="true">
@@ -36,11 +36,11 @@ export function InputField({
         aria-invalid={error ? true : undefined}
         aria-describedby={describedBy}
         className={[
-          "min-h-11 w-full rounded-lg border bg-white px-3.5 py-2.5 text-sm text-[#17314a] placeholder:text-[#64748b] transition-colors",
+          "min-h-11 w-full rounded-xl border bg-white px-3.5 py-2.5 text-sm text-[#333333] placeholder:text-[#707070] transition-colors",
           error
             ? "border-[#b91c1c] bg-[#fffafa]"
-            : "border-[#b6c5d3] hover:border-[#7c95ac]",
-          "disabled:bg-[#eef3f7] disabled:text-[#4a6075]",
+            : "border-[#b8b0be] hover:border-[#8e7d98]",
+          "disabled:bg-[#f4eff6] disabled:text-[#595959]",
           className,
         ]
           .filter(Boolean)
@@ -48,7 +48,7 @@ export function InputField({
         {...props}
       />
       {hint ? (
-        <p id={hintId} className="text-xs leading-relaxed text-[#4a6075]">
+        <p id={hintId} className="text-xs leading-relaxed text-[#595959]">
           {hint}
         </p>
       ) : null}
@@ -85,7 +85,7 @@ export function TextareaField({
 
   return (
     <div className="space-y-1.5">
-      <label htmlFor={id} className="block text-sm font-semibold text-[#17314a]">
+      <label htmlFor={id} className="block text-sm font-semibold text-[#333333]">
         {label}
         {required ? (
           <span className="ml-1 text-[#b91c1c]" aria-hidden="true">
@@ -100,11 +100,11 @@ export function TextareaField({
         aria-invalid={error ? true : undefined}
         aria-describedby={describedBy}
         className={[
-          "w-full rounded-lg border bg-white px-3.5 py-2.5 text-sm text-[#17314a] placeholder:text-[#64748b] transition-colors",
+          "w-full rounded-xl border bg-white px-3.5 py-2.5 text-sm text-[#333333] placeholder:text-[#707070] transition-colors",
           error
             ? "border-[#b91c1c] bg-[#fffafa]"
-            : "border-[#b6c5d3] hover:border-[#7c95ac]",
-          "disabled:bg-[#eef3f7] disabled:text-[#4a6075]",
+            : "border-[#b8b0be] hover:border-[#8e7d98]",
+          "disabled:bg-[#f4eff6] disabled:text-[#595959]",
           className,
         ]
           .filter(Boolean)
@@ -112,7 +112,7 @@ export function TextareaField({
         {...props}
       />
       {hint ? (
-        <p id={hintId} className="text-xs leading-relaxed text-[#4a6075]">
+        <p id={hintId} className="text-xs leading-relaxed text-[#595959]">
           {hint}
         </p>
       ) : null}

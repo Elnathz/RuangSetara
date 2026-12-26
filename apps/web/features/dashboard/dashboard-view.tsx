@@ -117,29 +117,34 @@ export function DashboardView() {
       subtitle="Mulai pertemuan langsung atau olah materi video dan audio Anda."
       actions={
         <Button variant="primary" size="sm" onClick={() => setCreateOpen(true)}>
-          Buat pertemuan
+          Buat Pertemuan
         </Button>
       }
     >
-      <div className="space-y-6">
+      <div className="space-y-6 sm:space-y-8">
         <Alert
           tone="info"
           title="Mode pratinjau tampilan (WBS S1-15)"
           description="Daftar pertemuan dan materi Studio di bawah menggunakan data contoh non-pribadi. Integrasi akun, pertemuan langsung, dan koleksi sebenarnya akan dihubungkan pada S2-06 dan S2-08."
         />
 
-        {/* Two primary actions */}
-        <section aria-label="Tindakan utama" className="grid gap-5 lg:grid-cols-12">
-          <Card tone="tinted" padding="lg" className="flex flex-col justify-between gap-5 lg:col-span-7">
-            <div className="space-y-3">
-              <div className="flex items-center gap-2.5 text-xs font-bold uppercase tracking-wide text-[#115e59]">
+        {/* Two primary actions echoing Figma's Dua Cara untuk Belajar */}
+        <section aria-label="Tindakan utama" className="grid gap-6 lg:grid-cols-12">
+          <Card
+            tone="lavender"
+            padding="lg"
+            radius="large"
+            className="flex flex-col justify-between gap-5 lg:col-span-7"
+          >
+            <div className="space-y-2.5">
+              <div className="flex items-center gap-2 text-xs font-semibold text-[#4b2854]">
                 <VideoLiveIcon className="h-4 w-4" />
                 <span>RuangSetara Live</span>
               </div>
-              <h2 className="text-xl font-bold tracking-tight text-[#17314a] sm:text-2xl">
+              <h2 className="font-display text-2xl font-semibold tracking-tight text-[#333333] sm:text-3xl">
                 Mulai atau gabung pertemuan inklusif
               </h2>
-              <p className="text-sm leading-relaxed text-[#334155]">
+              <p className="text-sm leading-6 text-[#333333]">
                 Buat tautan sesi mandiri untuk maksimal 10 peserta termasuk host, lengkap dengan subtitle, avatar 3D BISINDO, dan Minta Ulang.
               </p>
             </div>
@@ -159,8 +164,8 @@ export function DashboardView() {
                     onChange={(event) => setJoinCode(event.target.value.toUpperCase())}
                   />
                 </div>
-                <Button type="submit" variant="secondary" className="sm:shrink-0">
-                  Gabung sesi
+                <Button type="submit" variant="primary" className="sm:shrink-0">
+                  Gabung Sesi
                 </Button>
               </form>
 
@@ -173,35 +178,39 @@ export function DashboardView() {
               ) : null}
 
               <div className="flex flex-wrap gap-2.5 pt-1">
-                <Button variant="primary" onClick={() => setCreateOpen(true)}>
-                  Buat pertemuan baru
+                <Button variant="outline" onClick={() => setCreateOpen(true)}>
+                  Buat Pertemuan Baru
                 </Button>
-                <ButtonLink href="/live" variant="outline">
-                  Kelola jadwal Live
+                <ButtonLink href="/live" variant="ghost">
+                  Kelola Jadwal Live
                 </ButtonLink>
               </div>
             </div>
           </Card>
 
-          <Card padding="lg" className="flex flex-col justify-between gap-5 lg:col-span-5">
-            <div className="space-y-3">
-              <div className="flex items-center gap-2.5 text-xs font-bold uppercase tracking-wide text-[#4a6075]">
-                <StudioFilmIcon className="h-4 w-4 text-[#0f766e]" />
+          <Card
+            padding="lg"
+            radius="large"
+            className="flex flex-col justify-between gap-5 lg:col-span-5"
+          >
+            <div className="space-y-2.5">
+              <div className="flex items-center gap-2 text-xs font-semibold text-[#9317a8]">
+                <StudioFilmIcon className="h-4 w-4" />
                 <span>RuangSetara Studio</span>
               </div>
-              <h2 className="text-xl font-bold tracking-tight text-[#17314a]">
+              <h2 className="font-display text-2xl font-semibold tracking-tight text-[#333333]">
                 Ubah video atau audio menjadi materi BISINDO
               </h2>
-              <p className="text-sm leading-relaxed text-[#4a6075]">
+              <p className="text-sm leading-6 text-[#595959]">
                 Unggah file MP4, MP3, atau WAV berbahasa Indonesia (maks. 150 MB dan 10 menit) untuk menghasilkan subtitle dan gerakan avatar yang sinkron.
               </p>
             </div>
 
             <div className="space-y-3">
-              <div className="rounded-xl border border-dashed border-[#b6c5d3] bg-[#f8fafc] p-4 text-xs leading-relaxed text-[#4a6075]">
+              <p className="rounded-2xl border border-dashed border-[#c7c7c7] bg-[#f9f7fa] p-4 text-xs leading-5 text-[#595959]">
                 Hasil unggahan disimpan pribadi secara bawaan. Anda dapat meninggalkan halaman saat materi sedang diproses.
-              </div>
-              <ButtonLink href="/studio" variant="primary" fullWidth>
+              </p>
+              <ButtonLink href="/studio" variant="soft" fullWidth>
                 <UploadIcon className="h-4 w-4" />
                 <span>Buka RuangSetara Studio</span>
               </ButtonLink>
@@ -213,12 +222,12 @@ export function DashboardView() {
         <section aria-label="Aktivitas terbaru" className="grid gap-6 lg:grid-cols-12">
           <div className="space-y-3 lg:col-span-6">
             <div className="flex items-center justify-between gap-2">
-              <h2 className="text-base font-bold text-[#17314a]">
+              <h2 className="font-display text-xl font-semibold text-[#333333]">
                 Jadwal dan riwayat pertemuan
               </h2>
               <Link
                 href="/live"
-                className="text-xs font-semibold text-[#0f766e] underline underline-offset-4 hover:text-[#115e59]"
+                className="text-xs font-semibold text-[#9317a8] underline underline-offset-4 hover:text-[#7b128e]"
               >
                 Lihat semua
               </Link>
@@ -230,7 +239,7 @@ export function DashboardView() {
                 description="Buat pertemuan baru atau masukkan kode undangan untuk bergabung."
                 action={
                   <Button variant="primary" size="sm" onClick={() => setCreateOpen(true)}>
-                    Buat pertemuan
+                    Buat Pertemuan
                   </Button>
                 }
               />
@@ -239,11 +248,11 @@ export function DashboardView() {
                 {meetings.map((meeting) => (
                   <Card key={meeting.id} padding="sm" className="space-y-3">
                     <div className="flex flex-wrap items-start justify-between gap-2">
-                      <div className="space-y-1 min-w-0">
-                        <h3 className="text-sm font-bold text-[#17314a]">
+                      <div className="min-w-0 space-y-1">
+                        <h3 className="text-sm font-semibold text-[#333333]">
                           {meeting.title}
                         </h3>
-                        <p className="flex items-center gap-1.5 text-xs text-[#4a6075]">
+                        <p className="flex items-center gap-1.5 text-xs text-[#595959]">
                           <CalendarIcon className="h-3.5 w-3.5 shrink-0" />
                           <span>
                             {meeting.scheduleLabel} · Peran: {meeting.role}
@@ -253,9 +262,12 @@ export function DashboardView() {
                       <StatusBadge tone={meeting.statusTone} label={meeting.status} />
                     </div>
 
-                    <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[#e2eaf1] pt-2.5">
-                      <span className="text-xs font-semibold text-[#334155]">
-                        Kode sesi: <code className="rounded bg-[#eef3f7] px-1.5 py-0.5">{meeting.code}</code>
+                    <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[#ece6ef] pt-2.5">
+                      <span className="text-xs font-semibold text-[#333333]">
+                        Kode sesi:{" "}
+                        <code className="rounded bg-[#f4eff6] px-1.5 py-0.5 text-[#333333]">
+                          {meeting.code}
+                        </code>
                       </span>
                       <Button
                         variant="outline"
@@ -273,12 +285,12 @@ export function DashboardView() {
 
           <div className="space-y-3 lg:col-span-6">
             <div className="flex items-center justify-between gap-2">
-              <h2 className="text-base font-bold text-[#17314a]">
+              <h2 className="font-display text-xl font-semibold text-[#333333]">
                 Aktivitas Studio terbaru
               </h2>
               <Link
                 href="/studio"
-                className="text-xs font-semibold text-[#0f766e] underline underline-offset-4 hover:text-[#115e59]"
+                className="text-xs font-semibold text-[#9317a8] underline underline-offset-4 hover:text-[#7b128e]"
               >
                 Buka koleksi
               </Link>
@@ -288,17 +300,17 @@ export function DashboardView() {
               {FIXTURE_STUDIO_ASSETS.map((asset) => (
                 <Card key={asset.id} padding="sm" className="space-y-2.5">
                   <div className="flex flex-wrap items-start justify-between gap-2">
-                    <div className="space-y-1 min-w-0">
-                      <h3 className="text-sm font-bold text-[#17314a]">
+                    <div className="min-w-0 space-y-1">
+                      <h3 className="text-sm font-semibold text-[#333333]">
                         {asset.title}
                       </h3>
-                      <p className="text-xs text-[#4a6075]">
+                      <p className="text-xs text-[#595959]">
                         {asset.format} · {asset.durationLabel} · Topik: {asset.topic}
                       </p>
                     </div>
                     <StatusBadge tone={asset.statusTone} label={asset.status} />
                   </div>
-                  <p className="text-xs text-[#4a6075]">{asset.note}</p>
+                  <p className="text-xs text-[#595959]">{asset.note}</p>
                 </Card>
               ))}
             </div>
@@ -317,7 +329,7 @@ export function DashboardView() {
         footer={
           <>
             <Button
-              variant="outline"
+              variant="ghost"
               size="sm"
               onClick={() => {
                 setCreateOpen(false)

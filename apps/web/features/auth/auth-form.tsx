@@ -93,16 +93,16 @@ export function AuthForm({ mode }: AuthFormProps) {
         description:
           "Layanan autentikasi Supabase sedang disiapkan pada WBS S1-13 dan akan dihubungkan di S2-06. Anda tetap dapat meninjau tampilan beranda sekarang.",
       })
-    }, 350)
+    }, 300)
   }
 
   return (
-    <Card padding="lg" className="w-full max-w-md space-y-6">
+    <Card padding="lg" radius="large" className="w-full max-w-md space-y-6">
       <div className="space-y-1.5">
-        <h1 className="text-2xl font-bold tracking-tight text-[#17314a]">
-          {isRegister ? "Buat akun RuangSetara" : "Masuk ke RuangSetara"}
+        <h1 className="font-display text-3xl font-semibold tracking-tight text-[#333333]">
+          {isRegister ? "Daftar Akun RuangSetara" : "Masuk ke RuangSetara"}
         </h1>
-        <p className="text-sm leading-relaxed text-[#4a6075]">
+        <p className="text-sm leading-relaxed text-[#595959]">
           {isRegister
             ? "Satu akun memberi akses ke RuangSetara Live dan Studio tanpa perlu pendaftaran sekolah."
             : "Masuk untuk membuka pertemuan langsung, jadwal, dan koleksi Studio pribadi Anda."}
@@ -124,7 +124,7 @@ export function AuthForm({ mode }: AuthFormProps) {
           description={statusMessage.description}
           action={
             <Button
-              variant="secondary"
+              variant="soft"
               size="sm"
               onClick={() => router.push(returnTo)}
             >
@@ -141,7 +141,7 @@ export function AuthForm({ mode }: AuthFormProps) {
             name="name"
             type="text"
             label="Nama tampilan"
-            placeholder="Contoh: Nisa Pratama"
+            placeholder="Nama lengkap Anda"
             autoComplete="name"
             required
             value={name}
@@ -155,7 +155,7 @@ export function AuthForm({ mode }: AuthFormProps) {
           name="email"
           type="email"
           label="Email"
-          placeholder="nama@contoh.id"
+          placeholder="email@domain.id"
           autoComplete="email"
           required
           value={email}
@@ -204,24 +204,24 @@ export function AuthForm({ mode }: AuthFormProps) {
           loading={submitting}
           loadingLabel={isRegister ? "Memeriksa data..." : "Memeriksa akun..."}
         >
-          {isRegister ? "Daftar akun" : "Masuk"}
+          {isRegister ? "Daftar Akun" : "Masuk"}
         </Button>
       </form>
 
       {!isRegister ? (
-        <div className="rounded-xl border border-[#e2eaf1] bg-[#f8fafc] p-3.5 text-xs leading-relaxed text-[#4a6075]">
-          <p className="font-semibold text-[#17314a]">Kendala kata sandi?</p>
+        <div className="rounded-xl border border-[#ece6ef] bg-[#f9f7fa] p-3.5 text-xs leading-relaxed text-[#595959]">
+          <p className="font-semibold text-[#333333]">Kendala kata sandi?</p>
           <p className="mt-1">
             Pemulihan kata sandi mandiri belum tersedia pada versi awal. Hubungi dukungan tim RuangSetara apabila Anda memerlukan bantuan akses akun.
           </p>
         </div>
       ) : (
-        <p className="text-xs leading-relaxed text-[#4a6075]">
+        <p className="text-xs leading-relaxed text-[#595959]">
           RuangSetara tidak mewajibkan Anda mengisi informasi disabilitas atau jenjang pendidikan untuk menggunakan fitur aksesibilitas.
         </p>
       )}
 
-      <div className="border-t border-[#e2eaf1] pt-4 text-center text-sm text-[#4a6075]">
+      <div className="border-t border-[#ece6ef] pt-4 text-center text-sm text-[#595959]">
         {isRegister ? (
           <>
             Sudah memiliki akun?{" "}
@@ -231,7 +231,7 @@ export function AuthForm({ mode }: AuthFormProps) {
                   ? `/login?returnTo=${encodeURIComponent(returnTo)}`
                   : "/login"
               }
-              className="font-semibold text-[#0f766e] underline underline-offset-4 hover:text-[#115e59]"
+              className="font-semibold text-[#9317a8] underline underline-offset-4 hover:text-[#7b128e]"
             >
               Masuk di sini
             </Link>
@@ -245,7 +245,7 @@ export function AuthForm({ mode }: AuthFormProps) {
                   ? `/register?returnTo=${encodeURIComponent(returnTo)}`
                   : "/register"
               }
-              className="font-semibold text-[#0f766e] underline underline-offset-4 hover:text-[#115e59]"
+              className="font-semibold text-[#9317a8] underline underline-offset-4 hover:text-[#7b128e]"
             >
               Daftar akun baru
             </Link>

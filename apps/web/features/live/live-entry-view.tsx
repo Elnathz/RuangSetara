@@ -99,24 +99,24 @@ export function LiveEntryView() {
       subtitle="Buat pertemuan mandiri, kelola jadwal, atau bergabung lewat kode sesi."
       actions={
         <Button variant="primary" size="sm" onClick={() => setCreateOpen(true)}>
-          Buat pertemuan
+          Buat Pertemuan
         </Button>
       }
     >
-      <div className="space-y-6">
+      <div className="space-y-6 sm:space-y-8">
         <Alert
           tone="info"
           title="Rangka halaman Live (WBS S1-15)"
           description="Kontrol kamera, mikrofon, berbagi layar, chat, avatar 3D langsung, dan Minta Ulang di dalam ruang pertemuan akan dibangun pada WBS S1-19, S2-07, dan S2-12."
         />
 
-        <div className="grid gap-5 lg:grid-cols-12">
+        <div className="grid gap-6 lg:grid-cols-12">
           <Card padding="md" className="space-y-4 lg:col-span-7">
             <div className="space-y-1">
-              <h2 className="text-base font-bold text-[#17314a]">
+              <h2 className="font-display text-xl font-semibold text-[#333333]">
                 Gabung pertemuan dengan kode
               </h2>
-              <p className="text-xs leading-relaxed text-[#4a6075]">
+              <p className="text-xs leading-relaxed text-[#595959]">
                 Peserta tidak memerlukan keanggotaan kelas. Cukup masuk akun dan masukkan kode atau buka tautan sesi.
               </p>
             </div>
@@ -136,7 +136,7 @@ export function LiveEntryView() {
                 />
               </div>
               <Button type="submit" variant="primary">
-                Periksa kode
+                Periksa Kode
               </Button>
             </form>
 
@@ -150,10 +150,10 @@ export function LiveEntryView() {
           </Card>
 
           <Card tone="tinted" padding="md" className="space-y-3 lg:col-span-5">
-            <h2 className="text-base font-bold text-[#17314a]">
+            <h2 className="font-display text-xl font-semibold text-[#333333]">
               Ketentuan ruang pertemuan P0
             </h2>
-            <ul className="space-y-2 text-xs leading-relaxed text-[#334155]">
+            <ul className="space-y-2 text-xs leading-relaxed text-[#4b2854]">
               <li>Kapasitas maksimal 10 peserta bersamaan termasuk host.</li>
               <li>Penerjemahan mengutamakan satu pembicara aktif agar gerakan tetap terbaca.</li>
               <li>Peserta tanpa izin kamera tetap dapat mengikuti penjelasan dan menggunakan chat atau Minta Ulang.</li>
@@ -164,10 +164,10 @@ export function LiveEntryView() {
         {/* Meeting schedule & history list */}
         <section aria-label="Daftar pertemuan" className="space-y-3">
           <div className="flex items-center justify-between gap-2">
-            <h2 className="text-base font-bold text-[#17314a]">
+            <h2 className="font-display text-xl font-semibold text-[#333333]">
               Jadwal dan riwayat sesi (contoh)
             </h2>
-            <span className="text-xs font-medium text-[#4a6075]">
+            <span className="text-xs font-medium text-[#595959]">
               {meetings.length} sesi ditampilkan
             </span>
           </div>
@@ -178,31 +178,34 @@ export function LiveEntryView() {
               description="Buat sesi baru sekarang atau gabung ke pertemuan melalui kode undangan."
               action={
                 <Button variant="primary" size="sm" onClick={() => setCreateOpen(true)}>
-                  Buat pertemuan pertama
+                  Buat Pertemuan Pertama
                 </Button>
               }
             />
           ) : (
-            <div className="grid gap-3 md:grid-cols-2">
+            <div className="grid gap-4 md:grid-cols-2">
               {meetings.map((meeting) => (
                 <Card key={meeting.id} padding="md" className="flex flex-col justify-between gap-4">
                   <div className="space-y-2">
                     <div className="flex items-start justify-between gap-2">
-                      <h3 className="text-sm font-bold text-[#17314a]">{meeting.title}</h3>
+                      <h3 className="text-sm font-semibold text-[#333333]">{meeting.title}</h3>
                       <StatusBadge tone={meeting.statusTone} label={meeting.status} />
                     </div>
-                    <p className="flex items-center gap-1.5 text-xs text-[#4a6075]">
+                    <p className="flex items-center gap-1.5 text-xs text-[#595959]">
                       <CalendarIcon className="h-3.5 w-3.5 shrink-0" />
                       <span>
                         {meeting.scheduleLabel} · Peran: {meeting.role}
                       </span>
                     </p>
-                    <p className="text-xs text-[#4a6075]">{meeting.participantNote}</p>
+                    <p className="text-xs text-[#595959]">{meeting.participantNote}</p>
                   </div>
 
-                  <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[#e2eaf1] pt-3">
-                    <span className="text-xs font-semibold text-[#334155]">
-                      Kode: <code className="rounded bg-[#eef3f7] px-1.5 py-0.5">{meeting.code}</code>
+                  <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[#ece6ef] pt-3">
+                    <span className="text-xs font-semibold text-[#333333]">
+                      Kode:{" "}
+                      <code className="rounded bg-[#f4eff6] px-1.5 py-0.5 text-[#333333]">
+                        {meeting.code}
+                      </code>
                     </span>
                     <Button
                       variant="ghost"
@@ -220,18 +223,15 @@ export function LiveEntryView() {
 
         {/* Live translation status guide */}
         <section aria-label="Panduan indikator penerjemahan Live" className="space-y-3">
-          <h2 className="text-base font-bold text-[#17314a]">
+          <h2 className="font-display text-xl font-semibold text-[#333333]">
             Indikator status penerjemahan di ruang Live
           </h2>
           <Card padding="md">
-            <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+            <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
               {LIVE_STATUS_LEGEND.map((item) => (
-                <div
-                  key={item.label}
-                  className="space-y-1.5 rounded-lg border border-[#e2eaf1] bg-[#f8fafc] p-3"
-                >
+                <div key={item.label} className="space-y-1.5">
                   <StatusBadge tone={item.tone} label={item.label} />
-                  <p className="text-xs leading-relaxed text-[#4a6075]">{item.meaning}</p>
+                  <p className="text-xs leading-relaxed text-[#595959]">{item.meaning}</p>
                 </div>
               ))}
             </div>
@@ -250,7 +250,7 @@ export function LiveEntryView() {
         footer={
           <>
             <Button
-              variant="outline"
+              variant="ghost"
               size="sm"
               onClick={() => {
                 setCreateOpen(false)
