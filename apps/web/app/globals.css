@@ -2,11 +2,78 @@
 
 :root {
   color-scheme: light;
+  --rs-bg: #f6f8fa;
+  --rs-surface: #ffffff;
+  --rs-surface-muted: #eef3f7;
+  --rs-border: #d5dfe8;
+  --rs-border-strong: #b6c5d3;
+  --rs-ink: #17314a;
+  --rs-ink-muted: #4a6075;
+  --rs-primary: #0f766e;
+  --rs-primary-hover: #115e59;
+  --rs-primary-soft: #e6f6f3;
+  --rs-primary-border: #99d8cf;
+  --rs-focus: #0d9488;
+  --rs-danger: #b91c1c;
+  --rs-danger-soft: #fef2f2;
+  --rs-warning: #92400e;
+  --rs-warning-soft: #fffbeb;
+  --rs-info: #1d4ed8;
+  --rs-info-soft: #eff6ff;
 }
 
-body {
-  margin: 0;
-  background: #f8fafc;
-  color: #17314a;
-  font-family: system-ui, sans-serif;
+@layer base {
+  html {
+    background: var(--rs-bg);
+    color: var(--rs-ink);
+    font-family: "Segoe UI", system-ui, -apple-system, BlinkMacSystemFont, "Helvetica Neue", Arial, sans-serif;
+    scroll-behavior: smooth;
+  }
+
+  body {
+    margin: 0;
+    min-height: 100vh;
+    background: var(--rs-bg);
+    color: var(--rs-ink);
+    overflow-x: hidden;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  a[href],
+  button:not(:disabled),
+  summary,
+  select:not(:disabled),
+  label[for],
+  input[type="checkbox"]:not(:disabled),
+  input[type="radio"]:not(:disabled),
+  [role="button"]:not([aria-disabled="true"]) {
+    cursor: pointer;
+  }
+
+  button:disabled,
+  input:disabled,
+  select:disabled,
+  textarea:disabled,
+  [aria-disabled="true"] {
+    cursor: not-allowed;
+  }
+
+  :focus-visible {
+    outline: 3px solid var(--rs-focus);
+    outline-offset: 2px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html {
+    scroll-behavior: auto;
+  }
+
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
 }

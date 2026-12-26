@@ -1,0 +1,257 @@
+"use client"
+
+import Link from "next/link"
+import { useRouter, useSearchParams } from "next/navigation"
+import { useState, type FormEvent } from "react"
+import { Alert, Button, Card, InputField } from "@/components/ui"
+
+export interface AuthFormProps {
+  mode: "login" | "register"
+}
+
+function sanitizeReturnTo(raw: string | null): string {
+  if (!raw) return "/dashboard"
+  if (!raw.startsWith("/") || raw.startsWith("//")) return "/dashboard"
+  return raw
+}
+
+interface FieldErrors {
+  name?: string
+  email?: string
+  password?: string
+  confirmPassword?: string
+}
+
+export function AuthForm({ mode }: AuthFormProps) {
+  const router = useRouter()
+  const searchParams = useSearchParams()
+  const returnTo = sanitizeReturnTo(searchParams.get("returnTo"))
+
+  const [name, setName] = useState("")
+  const [email, setEmail] = useState("")
+  const [password, setPassword] = useState("")
+  const [confirmPassword, setConfirmPassword] = useState("")
+  const [fieldErrors, setFieldErrors] = useState<FieldErrors>({})
+  const [submitting, setSubmitting] = useState(false)
+  const [statusMessage, setStatusMessage] = useState<{
+    tone: "info" | "error"
+    title: string
+    description: string
+  } | null>(null)
+
+  const isRegister = mode === "register"
+
+  function validate(): FieldErrors {
+    const errors: FieldErrors = {}
+    const trimmedEmail = email.trim()
+
+    if (isRegister) {
+      const trimmedName = name.trim()
+      if (!trimmedName) {
+        errors.name = "Nama tampilan wajib diisi."
+      } else if (trimmedName.length > 80) {
+        errors.name = "Nama maksimal 80 karakter."
+      }
+    }
+
+    if (!trimmedEmail) {
+      errors.email = "Alamat email wajib diisi."
+    } else if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(trimmedEmail)) {
+      errors.email = "Format alamat email belum sesuai."
+    }
+
+    if (!password) {
+      errors.password = "Kata sandi wajib diisi."
+    } else if (password.length < 8) {
+      errors.password = "Kata sandi minimal 8 karakter."
+    }
+
+    if (isRegister && confirmPassword !== password) {
+      errors.confirmPassword = "Konfirmasi kata sandi tidak sama."
+    }
+
+    return errors
+  }
+
+  function handleSubmit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    setStatusMessage(null)
+
+    const errors = validate()
+    setFieldErrors(errors)
+    if (Object.keys(errors).length > 0) {
+      return
+    }
+
+    setSubmitting(true)
+    // TODO(S2-06): Sambungkan ke POST /api/v1/auth/login dan POST /api/v1/auth/signup setelah S1-13 selesai.
+    window.setTimeout(() => {
+      setSubmitting(false)
+      setStatusMessage({
+        tone: "info",
+        title: "Validasi formulir berhasil (pratinjau UI S1-15)",
+        description:
+          "Layanan autentikasi Supabase sedang disiapkan pada WBS S1-13 dan akan dihubungkan di S2-06. Anda tetap dapat meninjau tampilan beranda sekarang.",
+      })
+    }, 350)
+  }
+
+  return (
+    <Card padding="lg" className="w-full max-w-md space-y-6">
+      <div className="space-y-1.5">
+        <h1 className="text-2xl font-bold tracking-tight text-[#17314a]">
+          {isRegister ? "Buat akun RuangSetara" : "Masuk ke RuangSetara"}
+        </h1>
+        <p className="text-sm leading-relaxed text-[#4a6075]">
+          {isRegister
+            ? "Satu akun memberi akses ke RuangSetara Live dan Studio tanpa perlu pendaftaran sekolah."
+            : "Masuk untuk membuka pertemuan langsung, jadwal, dan koleksi Studio pribadi Anda."}
+        </p>
+      </div>
+
+      {returnTo !== "/dashboard" ? (
+        <Alert
+          tone="info"
+          title="Melanjutkan tujuan setelah masuk"
+          description={`Setelah proses masuk berhasil, Anda akan diarahkan kembali ke ${returnTo}.`}
+        />
+      ) : null}
+
+      {statusMessage ? (
+        <Alert
+          tone={statusMessage.tone}
+          title={statusMessage.title}
+          description={statusMessage.description}
+          action={
+            <Button
+              variant="secondary"
+              size="sm"
+              onClick={() => router.push(returnTo)}
+            >
+              Lanjut ke tampilan
+            </Button>
+          }
+        />
+      ) : null}
+
+      <form onSubmit={handleSubmit} noValidate className="space-y-4">
+        {isRegister ? (
+          <InputField
+            id="auth-name"
+            name="name"
+            type="text"
+            label="Nama tampilan"
+            placeholder="Contoh: Nisa Pratama"
+            autoComplete="name"
+            required
+            value={name}
+            onChange={(event) => setName(event.target.value)}
+            error={fieldErrors.name}
+          />
+        ) : null}
+
+        <InputField
+          id="auth-email"
+          name="email"
+          type="email"
+          label="Email"
+          placeholder="nama@contoh.id"
+          autoComplete="email"
+          required
+          value={email}
+          onChange={(event) => setEmail(event.target.value)}
+          error={fieldErrors.email}
+        />
+
+        <InputField
+          id="auth-password"
+          name="password"
+          type="password"
+          label="Kata sandi"
+          placeholder="Minimal 8 karakter"
+          autoComplete={isRegister ? "new-password" : "current-password"}
+          hint={
+            isRegister
+              ? "Gunakan minimal 8 karakter (disarankan 12 karakter atau lebih)."
+              : undefined
+          }
+          required
+          value={password}
+          onChange={(event) => setPassword(event.target.value)}
+          error={fieldErrors.password}
+        />
+
+        {isRegister ? (
+          <InputField
+            id="auth-confirm-password"
+            name="confirmPassword"
+            type="password"
+            label="Ulangi kata sandi"
+            placeholder="Ketik ulang kata sandi"
+            autoComplete="new-password"
+            required
+            value={confirmPassword}
+            onChange={(event) => setConfirmPassword(event.target.value)}
+            error={fieldErrors.confirmPassword}
+          />
+        ) : null}
+
+        <Button
+          type="submit"
+          variant="primary"
+          size="lg"
+          fullWidth
+          loading={submitting}
+          loadingLabel={isRegister ? "Memeriksa data..." : "Memeriksa akun..."}
+        >
+          {isRegister ? "Daftar akun" : "Masuk"}
+        </Button>
+      </form>
+
+      {!isRegister ? (
+        <div className="rounded-xl border border-[#e2eaf1] bg-[#f8fafc] p-3.5 text-xs leading-relaxed text-[#4a6075]">
+          <p className="font-semibold text-[#17314a]">Kendala kata sandi?</p>
+          <p className="mt-1">
+            Pemulihan kata sandi mandiri belum tersedia pada versi awal. Hubungi dukungan tim RuangSetara apabila Anda memerlukan bantuan akses akun.
+          </p>
+        </div>
+      ) : (
+        <p className="text-xs leading-relaxed text-[#4a6075]">
+          RuangSetara tidak mewajibkan Anda mengisi informasi disabilitas atau jenjang pendidikan untuk menggunakan fitur aksesibilitas.
+        </p>
+      )}
+
+      <div className="border-t border-[#e2eaf1] pt-4 text-center text-sm text-[#4a6075]">
+        {isRegister ? (
+          <>
+            Sudah memiliki akun?{" "}
+            <Link
+              href={
+                returnTo !== "/dashboard"
+                  ? `/login?returnTo=${encodeURIComponent(returnTo)}`
+                  : "/login"
+              }
+              className="font-semibold text-[#0f766e] underline underline-offset-4 hover:text-[#115e59]"
+            >
+              Masuk di sini
+            </Link>
+          </>
+        ) : (
+          <>
+            Belum memiliki akun?{" "}
+            <Link
+              href={
+                returnTo !== "/dashboard"
+                  ? `/register?returnTo=${encodeURIComponent(returnTo)}`
+                  : "/register"
+              }
+              className="font-semibold text-[#0f766e] underline underline-offset-4 hover:text-[#115e59]"
+            >
+              Daftar akun baru
+            </Link>
+          </>
+        )}
+      </div>
+    </Card>
+  )
+}
