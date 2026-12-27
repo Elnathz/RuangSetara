@@ -4,13 +4,9 @@ r"""Run from the repo root. The audio demo uses only the two public WAV fixtures
 """
 
 import asyncio
-import io
 import json
-import subprocess
 import time
-import wave
 from datetime import datetime
-from pathlib import Path
 from types import SimpleNamespace
 from uuid import UUID
 
@@ -18,6 +14,13 @@ import pytest
 from livekit import rtc
 
 from live.livekit_bridge import LiveKitBridge
+from stt import local
+
+
+def synthetic_vad():
+    # Deterministic marker exclusively for tests of transport and turn changes.
+    return lambda pcm: pcm != QUIET
+
 
 ROOM_ID = UUID(int=101)
 ROSTER = {"A": UUID(int=301), "B": UUID(int=302)}
@@ -82,13 +85,15 @@ class FrameStream:
         return self
 
     async def __anext__(self):
-        return await self.frames.get()
+        event = await self.frames.get()
+        self.frames.task_done()
+        return event
 
     async def aclose(self):
         self.closed = True
 
 
-def setup_bridge(monkeypatch, transcribe):
+def setup_bridge(monkeypatch, transcribe, *, new_vad=synthetic_vad):
     room = OfflineRoom()
 
     def stream(track, *, sample_rate, num_channels, frame_size_ms, capacity):
@@ -100,7 +105,7 @@ def setup_bridge(monkeypatch, transcribe):
     monkeypatch.setattr("live.livekit_bridge.SWITCH_SECONDS", 0.01)
     bridge = LiveKitBridge(
         room, room_id=ROOM_ID, room_epoch=9, roster=ROSTER.copy(),
-        new_vad=lambda: lambda pcm: pcm != QUIET, transcribe=transcribe,
+        new_vad=new_vad, transcribe=transcribe,
     )
     return room, bridge
 
@@ -288,8 +293,8 @@ def test_stream_error_releases_the_track_for_recovery(monkeypatch):
     asyncio.run(scenario())
 
 
-async def replay(monkeypatch, recognize, samples, expected):
-    room, bridge = setup_bridge(monkeypatch, recognize)
+async def replay(monkeypatch, recognize, samples, expected, *, new_vad=synthetic_vad):
+    room, bridge = setup_bridge(monkeypatch, recognize, new_vad=new_vad)
     events = []
     async with bridge:
         for number, name in enumerate(("A", "B"), 1):
@@ -298,7 +303,7 @@ async def replay(monkeypatch, recognize, samples, expected):
                 await asyncio.sleep(0.03)
             assert room.mic(name).requests == [True]
             track = room.connect_mic(name)
-            track.send(samples[number - 1] + QUIET * 30)
+            track.send(samples[number - 1] + QUIET * 45)
             event = await asyncio.wait_for(room.packets.get(), 20)
             data = event["data"]
             assert event["schema_version"] == 1
@@ -318,42 +323,8 @@ async def replay(monkeypatch, recognize, samples, expected):
     assert room.packets.empty()
 
 
-ROOT = Path(__file__).resolve().parents[3]
-AUDIO = ROOT / "raw-datasets/s1-11/audio"
-WHISPER = ROOT / Path("raw-datasets/stt-benchmark")
-CLI = WHISPER / "whisper-cpp/whisper-cli.exe"
-WEIGHTS = WHISPER / "ggml-base-id-q8_0.bin"
+AUDIO = local.ROOT / "raw-datasets/s1-11/audio"
 RECORDINGS = [AUDIO / "dua.wav", AUDIO / "dua-czechcamp.wav"]
-
-
-def public_pcm(path):
-    """Resample a public recording to the same 20 ms format as the room."""
-    with wave.open(str(path), "rb") as source:
-        assert source.getnchannels() == 1 and source.getsampwidth() == 2
-        raw = source.readframes(source.getnframes())
-        rate = source.getframerate()
-    resampler = rtc.AudioResampler(rate, 16000)
-    frame = rtc.AudioFrame(raw, rate, 1, len(raw) // 2)
-    frames = resampler.push(frame) + resampler.flush()
-    pcm = b"".join(bytes(item.data) for item in frames)
-    return pcm + bytes(-len(pcm) % 640)
-
-
-def whisper_id(pcm):
-    audio = io.BytesIO()
-    with wave.open(audio, "wb") as wav:
-        wav.setparams((1, 2, 16000, 0, "NONE", "not compressed"))
-        wav.writeframes(pcm)
-    # This CLI treats "-" as the output name too. An explicit base name
-    # restores console output. No file output flags are enabled.
-    args = [
-        str(CLI), "-m", str(WEIGHTS), "-f", "-", "-of", "preview",
-        "-l", "id", "-t", "2", "-bs", "5", "-ac", "256", "-ng", "-nt", "-np",
-    ]
-    run = subprocess.run(
-        args, input=audio.getvalue(), capture_output=True, check=True, timeout=15,
-    )
-    return run.stdout.decode("utf-8").strip()
 
 
 def test_stalled_model_and_oversized_json_do_not_block_next_caption(monkeypatch):
@@ -384,24 +355,49 @@ def test_stalled_model_and_oversized_json_do_not_block_next_caption(monkeypatch)
     asyncio.run(scenario())
 
 
+def test_offline_room_rejects_noise_before_transcription(monkeypatch):
+    async def scenario():
+        calls = []
+
+        async def recognize(pcm):
+            calls.append(len(pcm))
+            return "salah"
+
+        room, bridge = setup_bridge(monkeypatch, recognize, new_vad=local.new_vad)
+        async with bridge:
+            room.active("A")
+            track = room.connect_mic("A")
+            track.send(QUIET * 50 + SOUND * 80 + QUIET * 50)
+            await asyncio.wait_for(track.frames.join(), 2)
+            await asyncio.sleep(0)
+            assert calls == []
+            assert room.packets.empty()
+
+    asyncio.run(scenario())
+
+
 def test_public_audio_demo(monkeypatch):
     """The two recordings say the same word. Compare PCM to catch swapped tracks."""
-    if not all(path.is_file() for path in [CLI, WEIGHTS, *RECORDINGS]):
+    if not all(path.is_file() for path in [local.CLI, local.WEIGHTS, *RECORDINGS]):
         pytest.skip("Demo lokal memerlukan dua WAV publik dan Whisper Base ID di raw-datasets")
-    print("\nS2-01 | LiveKit offline | Whisper Base ID | dua rekaman publik")
-    samples = [public_pcm(path) for path in RECORDINGS]
+    print("\nS2-01 | LiveKit offline | WebRTC VAD | Whisper Base ID | dua rekaman publik")
+    samples = [b"".join(local.wav_frames(path)) for path in RECORDINGS]
     assert samples[0] != samples[1]
     received = []
 
     async def recognize(pcm):
         received.append(pcm)
         started = time.perf_counter()
-        text = await asyncio.to_thread(whisper_id, pcm)
+        text = await local.transcribe(pcm)
         elapsed = time.perf_counter() - started
         duration = len(pcm) / 32000
         print(f"Audio {duration:.2f} s | Whisper lokal {elapsed * 1000:.0f} ms | RTF {elapsed / duration:.2f}")
         return text
 
-    asyncio.run(replay(monkeypatch, recognize, samples, ["2", "2"]))
-    assert received == samples
+    asyncio.run(replay(monkeypatch, recognize, samples, ["2", "2"], new_vad=local.new_vad))
+    assert len(received) == 2
+    for index, segment in enumerate(received):
+        # VAD trims leading and trailing silence. Speech must still belong to its own track.
+        assert segment in samples[index] + QUIET * 45
+        assert segment not in samples[1 - index] + QUIET * 45
     print("Audio tiap giliran cocok dengan sumber. Dua subtitle terkirim ke penerima uji.")
