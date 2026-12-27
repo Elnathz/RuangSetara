@@ -109,10 +109,17 @@ export function StudioEntryView() {
               Pastikan Anda memiliki hak atau izin untuk memproses materi. File disimpan pribadi secara bawaan dan tidak dibagikan otomatis.
             </p>
 
-            <div className="space-y-2">
+            <div className="relative space-y-2">
+              <input
+                id="studio-file-check"
+                type="file"
+                accept=".mp4,.mp3,.wav,video/mp4,audio/mpeg,audio/wav"
+                onChange={handleFileChange}
+                className="peer sr-only"
+              />
               <label
                 htmlFor="studio-file-check"
-                className="flex min-h-28 flex-col items-center justify-center gap-2 rounded-2xl border-2 border-dashed border-[#d69be2] bg-[#fdf4ff] px-4 py-6 text-center transition-colors hover:bg-[#f8d3ff]"
+                className="flex min-h-28 flex-col items-center justify-center gap-2 rounded-2xl border-2 border-dashed border-[#d69be2] bg-[#fdf4ff] px-4 py-6 text-center transition-colors hover:bg-[#f8d3ff] peer-focus-visible:border-[#9317a8] peer-focus-visible:bg-[#f8d3ff] peer-focus-visible:outline peer-focus-visible:outline-3 peer-focus-visible:outline-offset-2 peer-focus-visible:outline-[#9317a8]"
               >
                 <UploadIcon className="h-6 w-6 text-[#9317a8]" />
                 <span className="text-sm font-semibold text-[#333333]">
@@ -122,13 +129,6 @@ export function StudioEntryView() {
                   Maksimal 150 MB dan durasi 10 menit per file
                 </span>
               </label>
-              <input
-                id="studio-file-check"
-                type="file"
-                accept=".mp4,.mp3,.wav,video/mp4,audio/mpeg,audio/wav"
-                onChange={handleFileChange}
-                className="sr-only"
-              />
             </div>
 
             {fileFeedback ? (

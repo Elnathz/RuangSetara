@@ -26,11 +26,15 @@ export function SettingsForm() {
     setDraft((current) => updater(current ?? storedPrefs))
   }
   const [nameError, setNameError] = useState<string | undefined>()
-  const [savedNotice, setSavedNotice] = useState<string | null>(null)
+  const [statusNotice, setStatusNotice] = useState<{
+    tone: "success" | "error"
+    title: string
+    description: string
+  } | null>(null)
 
   function handleSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
-    setSavedNotice(null)
+    setStatusNotice(null)
 
     const trimmed = prefs.displayName.trim()
     if (!trimmed) {
@@ -44,18 +48,47 @@ export function SettingsForm() {
 
     setNameError(undefined)
     const updated: AccessibilityPreferences = { ...prefs, displayName: trimmed }
-    saveLocalPreferences(updated)
+    const saved = saveLocalPreferences(updated)
+    if (!saved) {
+      setDraft(updated)
+      setStatusNotice({
+        tone: "error",
+        title: "Gagal menyimpan preferensi",
+        description:
+          "Penyimpanan lokal browser tidak tersedia atau penuh. Perubahan Anda tetap dipertahankan di formulir ini.",
+      })
+      return
+    }
+
     setDraft(null)
-    setSavedNotice(
-      "Preferensi tersimpan di browser ini. Sinkronisasi ke akun server akan aktif setelah integrasi WBS S2-06."
-    )
+    setStatusNotice({
+      tone: "success",
+      title: "Pengaturan diperbarui",
+      description:
+        "Preferensi tersimpan di browser ini. Sinkronisasi ke akun server akan aktif setelah integrasi WBS S2-06.",
+    })
   }
 
   function handleReset() {
-    saveLocalPreferences(DEFAULT_PREFERENCES)
+    setStatusNotice(null)
+    const saved = saveLocalPreferences(DEFAULT_PREFERENCES)
+    if (!saved) {
+      setStatusNotice({
+        tone: "error",
+        title: "Gagal mengembalikan pengaturan bawaan",
+        description:
+          "Penyimpanan lokal browser tidak dapat diperbarui. Nilai formulir saat ini tetap dipertahankan.",
+      })
+      return
+    }
+
     setDraft(null)
     setNameError(undefined)
-    setSavedNotice("Preferensi dikembalikan ke pengaturan bawaan RuangSetara.")
+    setStatusNotice({
+      tone: "success",
+      title: "Pengaturan diperbarui",
+      description: "Preferensi dikembalikan ke pengaturan bawaan RuangSetara.",
+    })
   }
 
   return (
@@ -64,8 +97,12 @@ export function SettingsForm() {
       subtitle="Atur tampilan avatar BISINDO, subtitle, dan profil pribadi Anda."
     >
       <form onSubmit={handleSubmit} noValidate className="max-w-3xl space-y-6 sm:space-y-8">
-        {savedNotice ? (
-          <Alert tone="success" title="Pengaturan diperbarui" description={savedNotice} />
+        {statusNotice ? (
+          <Alert
+            tone={statusNotice.tone}
+            title={statusNotice.title}
+            description={statusNotice.description}
+          />
         ) : null}
 
         <Card padding="lg" className="space-y-4">

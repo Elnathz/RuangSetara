@@ -9,10 +9,48 @@ export interface AuthFormProps {
   mode: "login" | "register"
 }
 
+const INTERNAL_ORIGIN = "https://ruangsetara.internal"
+const ALLOWED_EXACT_RETURN_PATHS = new Set([
+  "/",
+  "/dashboard",
+  "/live",
+  "/studio",
+  "/settings",
+])
+const ALLOWED_DYNAMIC_RETURN_PATTERNS = [
+  /^\/join\/[A-Za-z0-9_-]{4,64}$/,
+  /^\/live\/[A-Za-z0-9_-]{1,64}$/,
+  /^\/studio\/[A-Za-z0-9_-]{1,64}$/,
+]
+
 function sanitizeReturnTo(raw: string | null): string {
   if (!raw) return "/dashboard"
-  if (!raw.startsWith("/") || raw.startsWith("//")) return "/dashboard"
-  return raw
+  const trimmed = raw.trim()
+  if (
+    !trimmed.startsWith("/") ||
+    trimmed.startsWith("//") ||
+    trimmed.includes("\\") ||
+    /[\u0000-\u001f\u007f]/.test(trimmed)
+  ) {
+    return "/dashboard"
+  }
+
+  try {
+    const parsed = new URL(trimmed, INTERNAL_ORIGIN)
+    if (parsed.origin !== INTERNAL_ORIGIN) return "/dashboard"
+    if (parsed.username || parsed.password) return "/dashboard"
+
+    const pathname = parsed.pathname
+    const isAllowed =
+      ALLOWED_EXACT_RETURN_PATHS.has(pathname) ||
+      ALLOWED_DYNAMIC_RETURN_PATTERNS.some((pattern) => pattern.test(pathname))
+
+    if (!isAllowed) return "/dashboard"
+
+    return `${pathname}${parsed.search}${parsed.hash}`
+  } catch {
+    return "/dashboard"
+  }
 }
 
 interface FieldErrors {
