@@ -1,10 +1,12 @@
 "use client"
 
+import { useRouter } from "next/navigation"
 import { useState, type FormEvent } from "react"
 import { AppShell } from "@/components/layout/app-shell"
 import {
   Alert,
   Button,
+  ButtonLink,
   CalendarIcon,
   Card,
   Dialog,
@@ -20,6 +22,7 @@ import {
 } from "@/features/fixtures/non-private-samples"
 
 export function LiveEntryView() {
+  const router = useRouter()
   const [meetings, setMeetings] = useState<FixtureMeeting[]>(FIXTURE_MEETINGS)
   const [joinCode, setJoinCode] = useState("")
   const [joinNotice, setJoinNotice] = useState<{
@@ -53,12 +56,8 @@ export function LiveEntryView() {
       })
       return
     }
-    setJoinNotice({
-      tone: "info",
-      title: `Kode sesi ${normalized} dicatat`,
-      description:
-        "Ruang persiapan perangkat (prejoin) dan koneksi ruang pertemuan LiveKit dikerjakan pada WBS S1-19 dan S2-06.",
-    })
+    setJoinNotice(null)
+    router.push(`/join/${encodeURIComponent(normalized)}`)
   }
 
   function handleCreate(event: FormEvent<HTMLFormElement>) {
@@ -106,8 +105,8 @@ export function LiveEntryView() {
       <div className="space-y-6 sm:space-y-8">
         <Alert
           tone="info"
-          title="Rangka halaman Live (WBS S1-15)"
-          description="Kontrol kamera, mikrofon, berbagi layar, chat, avatar 3D langsung, dan Minta Ulang di dalam ruang pertemuan akan dibangun pada WBS S1-19, S2-07, dan S2-12."
+          title="Ruang persiapan dan tampilan Live (WBS S1-19)"
+          description="Masukkan kode sesi atau pilih jadwal untuk menguji ruang persiapan perangkat dan tampilan ruang Live secara lokal. Koneksi LiveKit dan sesi backend akan dihubungkan pada S1-14 dan S2-06."
         />
 
         <div className="grid gap-6 lg:grid-cols-12">
@@ -207,13 +206,24 @@ export function LiveEntryView() {
                         {meeting.code}
                       </code>
                     </span>
-                    <Button
-                      variant="ghost"
-                      size="sm"
-                      onClick={() => handleRemoveFromHistory(meeting.id)}
-                    >
-                      Sembunyikan riwayat
-                    </Button>
+                    <div className="flex flex-wrap items-center gap-2">
+                      {meeting.status !== "Selesai" ? (
+                        <ButtonLink
+                          href={`/join/${encodeURIComponent(meeting.code)}`}
+                          variant="soft"
+                          size="sm"
+                        >
+                          Buka Persiapan
+                        </ButtonLink>
+                      ) : null}
+                      <Button
+                        variant="ghost"
+                        size="sm"
+                        onClick={() => handleRemoveFromHistory(meeting.id)}
+                      >
+                        Sembunyikan riwayat
+                      </Button>
+                    </div>
                   </div>
                 </Card>
               ))}

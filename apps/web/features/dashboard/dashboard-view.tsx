@@ -1,6 +1,7 @@
 "use client"
 
 import Link from "next/link"
+import { useRouter } from "next/navigation"
 import { useState, type FormEvent } from "react"
 import { AppShell } from "@/components/layout/app-shell"
 import {
@@ -24,6 +25,7 @@ import {
 } from "@/features/fixtures/non-private-samples"
 
 export function DashboardView() {
+  const router = useRouter()
   const [meetings, setMeetings] = useState<FixtureMeeting[]>(FIXTURE_MEETINGS)
   const [joinCode, setJoinCode] = useState("")
   const [joinFeedback, setJoinFeedback] = useState<{
@@ -57,12 +59,8 @@ export function DashboardView() {
       return
     }
 
-    setJoinFeedback({
-      tone: "info",
-      title: `Kode ${normalized} siap diperiksa`,
-      description:
-        "Halaman persiapan dan pengecekan kode sesi melalui server akan terhubung pada WBS S1-19 dan S2-06.",
-    })
+    setJoinFeedback(null)
+    router.push(`/join/${encodeURIComponent(normalized)}`)
   }
 
   function handleCreateDraftMeeting(event: FormEvent<HTMLFormElement>) {
@@ -269,13 +267,24 @@ export function DashboardView() {
                           {meeting.code}
                         </code>
                       </span>
-                      <Button
-                        variant="outline"
-                        size="sm"
-                        onClick={() => handleCopyCode(meeting.code)}
-                      >
-                        {copiedCode === meeting.code ? "Kode disalin" : "Salin kode"}
-                      </Button>
+                      <div className="flex flex-wrap items-center gap-2">
+                        {meeting.status !== "Selesai" ? (
+                          <ButtonLink
+                            href={`/join/${encodeURIComponent(meeting.code)}`}
+                            variant="soft"
+                            size="sm"
+                          >
+                            Buka Persiapan
+                          </ButtonLink>
+                        ) : null}
+                        <Button
+                          variant="outline"
+                          size="sm"
+                          onClick={() => handleCopyCode(meeting.code)}
+                        >
+                          {copiedCode === meeting.code ? "Kode disalin" : "Salin kode"}
+                        </Button>
+                      </div>
                     </div>
                   </Card>
                 ))}
