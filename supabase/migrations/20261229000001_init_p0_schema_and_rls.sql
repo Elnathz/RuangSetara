@@ -350,11 +350,19 @@ ALTER TABLE public.system_capacity FORCE ROW LEVEL SECURITY;
 -- system_capacity is strictly server-side (service_role only).
 REVOKE ALL ON public.system_capacity FROM anon, authenticated;
 
--- Least-privilege table grants for authenticated role (enforced by RLS policies below).
+-- Least-privilege table/column grants for authenticated role (enforced by RLS policies below).
 GRANT SELECT, INSERT, UPDATE ON public.profiles TO authenticated;
-GRANT SELECT, INSERT, UPDATE ON public.meetings TO authenticated;
+REVOKE INSERT, UPDATE ON public.meetings FROM authenticated;
+GRANT SELECT ON public.meetings TO authenticated;
+GRANT INSERT (host_id, code, title, description, context_id, scheduled_at, planned_minutes)
+  ON public.meetings TO authenticated;
+GRANT UPDATE (title, description, context_id, scheduled_at, planned_minutes, status)
+  ON public.meetings TO authenticated;
 GRANT SELECT ON public.meeting_members TO authenticated;
-GRANT SELECT, INSERT, UPDATE ON public.studio_assets TO authenticated;
+REVOKE INSERT, UPDATE ON public.studio_assets FROM authenticated;
+GRANT SELECT ON public.studio_assets TO authenticated;
+GRANT UPDATE (title, topic, description, context_id, deleted_at)
+  ON public.studio_assets TO authenticated;
 GRANT SELECT ON public.studio_jobs, public.studio_results, public.studio_segments TO authenticated;
 
 -- profiles: owner-only SELECT, INSERT, UPDATE
@@ -397,7 +405,14 @@ DROP POLICY IF EXISTS meetings_insert_host ON public.meetings;
 CREATE POLICY meetings_insert_host
   ON public.meetings FOR INSERT
   TO authenticated
-  WITH CHECK (host_id = auth.uid());
+  WITH CHECK (
+    host_id = auth.uid()
+    AND status = 'scheduled'
+    AND room_epoch = 0
+    AND provider_room IS NULL
+    AND started_at IS NULL
+    AND ended_at IS NULL
+  );
 
 DROP POLICY IF EXISTS meetings_update_host ON public.meetings;
 CREATE POLICY meetings_update_host
@@ -436,7 +451,8 @@ CREATE POLICY meeting_members_select_authorized
     OR public.is_meeting_host(meeting_id)
   );
 
--- studio_assets: strict owner-only access (soft-deleted rows hidden on SELECT)
+-- studio_assets: strict owner-only access (soft-deleted rows hidden on SELECT;
+-- inserts happen exclusively via server-side atomic disk-reservation RPC / service_role)
 DROP POLICY IF EXISTS studio_assets_select_own ON public.studio_assets;
 CREATE POLICY studio_assets_select_own
   ON public.studio_assets FOR SELECT
@@ -444,10 +460,6 @@ CREATE POLICY studio_assets_select_own
   USING (owner_id = auth.uid() AND deleted_at IS NULL);
 
 DROP POLICY IF EXISTS studio_assets_insert_own ON public.studio_assets;
-CREATE POLICY studio_assets_insert_own
-  ON public.studio_assets FOR INSERT
-  TO authenticated
-  WITH CHECK (owner_id = auth.uid());
 
 DROP POLICY IF EXISTS studio_assets_update_own ON public.studio_assets;
 CREATE POLICY studio_assets_update_own
