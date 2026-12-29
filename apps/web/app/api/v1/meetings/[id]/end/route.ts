@@ -74,6 +74,13 @@ export async function POST(
           requestId,
         })
       }
+      if (msg.includes("ROOM_NOT_ACTIVE")) {
+        return apiError(
+          "ROOM_NOT_ACTIVE",
+          "Hanya pertemuan aktif atau sudah berakhir yang dapat diakhiri.",
+          { status: 409, requestId }
+        )
+      }
       return apiError("INTERNAL_ERROR", "Gagal mengakhiri pertemuan.", {
         status: 500,
         retryable: true,
