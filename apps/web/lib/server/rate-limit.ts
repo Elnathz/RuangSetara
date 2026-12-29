@@ -67,6 +67,12 @@ export class SlidingWindowRateLimiter {
         this.buckets.set(key, { timestamps: recent })
       }
     }
+    // Hard cap: if still over MAX_BUCKETS after expiring old entries, evict oldest keys (Map insertion order).
+    while (this.buckets.size > MAX_BUCKETS) {
+      const oldestKey = this.buckets.keys().next().value
+      if (oldestKey === undefined) break
+      this.buckets.delete(oldestKey)
+    }
   }
 }
 
@@ -78,6 +84,9 @@ export const mutationRateLimiter = new SlidingWindowRateLimiter(30, 60 * 1_000)
 
 // TDD §17.1: Code resolve rate limit 20 requests / minute per user.
 export const codeResolveRateLimiter = new SlidingWindowRateLimiter(20, 60 * 1_000)
+
+// TDD §17.1: Studio upload init rate limit 3 requests / minute per user.
+export const uploadInitRateLimiter = new SlidingWindowRateLimiter(3, 60 * 1_000)
 
 export function extractClientIp(request: Request): string {
   const forwarded = request.headers.get("x-forwarded-for")

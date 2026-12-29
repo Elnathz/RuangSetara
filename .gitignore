@@ -32,6 +32,7 @@ data/
 datasets/
 raw-datasets/
 uploads/
+!/apps/web/app/api/v1/studio/uploads/
 media/
 staging/
 models/
