@@ -1,0 +1,3 @@
+# VRM binaries live in repo-root assets/avatars/ as single source of truth.
+# Synced into apps/web/public/avatars/ by apps/web/scripts/sync-avatars.mjs during predev/prebuild.
+*.vrm

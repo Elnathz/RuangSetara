@@ -1,5 +1,6 @@
 "use client"
 
+import Link from "next/link"
 import { useState, useSyncExternalStore, type FormEvent } from "react"
 import { AppShell } from "@/components/layout/app-shell"
 import { Alert, Button, Card, InputField } from "@/components/ui"
@@ -278,13 +279,66 @@ export function SettingsForm() {
             </div>
           </div>
 
-          <div className="space-y-1 rounded-2xl border border-[#ece6ef] bg-[#f9f7fa] p-4">
-            <p className="text-sm font-semibold text-[#333333]">
-              Karakter avatar: Karakter utama (aktif)
-            </p>
-            <p className="text-xs leading-relaxed text-[#595959]">
-              Pilihan karakter kedua akan ditampilkan setelah rig bersama dan uji keterbacaan gerakan lulus pada WBS S3-03.
-            </p>
+          <div className="space-y-3 rounded-2xl border border-[#ece6ef] bg-[#f9f7fa] p-4">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="space-y-0.5">
+                <p className="text-sm font-semibold text-[#333333]">
+                  Kandidat karakter avatar 3D (S1-16)
+                </p>
+                <p className="text-xs leading-relaxed text-[#595959]">
+                  Kedua kandidat VRM 1.0 dapat diuji di browser. Kelayakan rilis karakter kedua tetap mengikuti tinjauan rig bersama pada WBS S3-03.
+                </p>
+              </div>
+              <Link
+                href="/avatar"
+                className="inline-flex min-h-11 shrink-0 items-center rounded-full border border-[#9317a8] bg-white px-4 text-xs font-semibold text-[#7b128e] hover:bg-[#fdf4ff]"
+              >
+                Buka Pratinjau 3D
+              </Link>
+            </div>
+            <fieldset className="space-y-2">
+              <legend className="sr-only">Pilih karakter avatar</legend>
+              <div className="grid gap-2.5 sm:grid-cols-2">
+                {(
+                  [
+                    {
+                      value: "character_1",
+                      label: "Karakter 1 (Pria)",
+                      hint: "bisindo-male.vrm",
+                    },
+                    {
+                      value: "character_2",
+                      label: "Karakter 2 (Wanita)",
+                      hint: "bisindo-female.vrm",
+                    },
+                  ] as const
+                ).map((option) => {
+                  const selected = prefs.preferredAvatar === option.value
+                  return (
+                    <button
+                      key={option.value}
+                      type="button"
+                      aria-pressed={selected}
+                      onClick={() =>
+                        updatePrefs((prev) => ({
+                          ...prev,
+                          preferredAvatar: option.value,
+                        }))
+                      }
+                      className={[
+                        "flex min-h-11 flex-col items-start justify-center rounded-xl border px-3.5 py-2 text-left transition-colors",
+                        selected
+                          ? "border-[#9317a8] bg-[#f8d3ff] text-[#333333]"
+                          : "border-[#c7c7c7] bg-white text-[#333333] hover:bg-[#fdf4ff]",
+                      ].join(" ")}
+                    >
+                      <span className="text-sm font-semibold">{option.label}</span>
+                      <span className="text-xs text-[#595959]">{option.hint}</span>
+                    </button>
+                  )
+                })}
+              </div>
+            </fieldset>
           </div>
         </Card>
 
