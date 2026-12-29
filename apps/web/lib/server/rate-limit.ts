@@ -76,6 +76,9 @@ export const authRateLimiter = new SlidingWindowRateLimiter(10, 5 * 60 * 1_000)
 // TDD §17.1: Mutation rate limit 30 requests / minute per authenticated user.
 export const mutationRateLimiter = new SlidingWindowRateLimiter(30, 60 * 1_000)
 
+// TDD §17.1: Code resolve rate limit 20 requests / minute per user.
+export const codeResolveRateLimiter = new SlidingWindowRateLimiter(20, 60 * 1_000)
+
 export function extractClientIp(request: Request): string {
   const forwarded = request.headers.get("x-forwarded-for")
   if (forwarded) {

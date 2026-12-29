@@ -1,0 +1,171 @@
+import {
+  apiError,
+  apiSuccess,
+  createRequestId,
+  isSameOriginRequest,
+} from "@/lib/server/api-response"
+import {
+  LiveKitConfigError,
+  buildProviderRoomName,
+  ensureLiveKitRoom,
+  getLiveKitConfig,
+} from "@/lib/server/livekit"
+import { isValidUuid } from "@/lib/server/meeting-validation"
+import {
+  SupabaseConfigError,
+  createSupabaseServerClient,
+} from "@/lib/server/supabase"
+
+interface StartMeetingRow {
+  id: string
+  status: string
+  provider_room: string
+  room_epoch: number
+  context_id: string
+  started_at: string
+  was_already_active: boolean
+}
+
+export async function POST(
+  request: Request,
+  context: { params: Promise<{ id: string }> }
+): Promise<Response> {
+  const requestId = createRequestId()
+
+  if (!isSameOriginRequest(request)) {
+    return apiError("FORBIDDEN", "Permintaan lintas asal tidak diizinkan.", {
+      status: 403,
+      requestId,
+    })
+  }
+
+  const { id } = await context.params
+  if (!isValidUuid(id)) {
+    return apiError("INVALID_INPUT", "ID pertemuan tidak valid.", {
+      status: 400,
+      requestId,
+    })
+  }
+
+  try {
+    const supabase = await createSupabaseServerClient()
+    const {
+      data: { user },
+      error: authError,
+    } = await supabase.auth.getUser()
+
+    if (authError || !user) {
+      return apiError("AUTH_REQUIRED", "Silakan masuk untuk memulai pertemuan.", {
+        status: 401,
+        requestId,
+      })
+    }
+
+    // Fail fast before mutating DB state if LiveKit is not configured.
+    getLiveKitConfig()
+
+    const providerRoom = buildProviderRoomName(id)
+    const { data, error } = await supabase
+      .rpc("start_meeting_with_lock", {
+        p_meeting_id: id,
+        p_provider_room: providerRoom,
+      })
+      .returns<StartMeetingRow[]>()
+
+    if (error) {
+      const msg = error.message ?? ""
+      if (msg.includes("RESOURCE_NOT_FOUND")) {
+        return apiError("RESOURCE_NOT_FOUND", "Pertemuan tidak ditemukan.", {
+          status: 404,
+          requestId,
+        })
+      }
+      if (msg.includes("FORBIDDEN")) {
+        return apiError("FORBIDDEN", "Hanya host yang dapat memulai pertemuan.", {
+          status: 403,
+          requestId,
+        })
+      }
+      if (msg.includes("ROOM_BUSY")) {
+        return apiError(
+          "CONFLICT",
+          "Saat ini sudah ada satu pertemuan Live aktif. Akhiri sesi tersebut terlebih dahulu.",
+          { status: 409, retryable: true, requestId }
+        )
+      }
+      if (msg.includes("ROOM_NOT_ACTIVE")) {
+        return apiError(
+          "ROOM_NOT_ACTIVE",
+          "Pertemuan sudah berakhir atau dibatalkan dan tidak dapat dimulai kembali.",
+          { status: 409, requestId }
+        )
+      }
+      return apiError("INTERNAL_ERROR", "Gagal memulai pertemuan.", {
+        status: 500,
+        retryable: true,
+        requestId,
+      })
+    }
+
+    const row = Array.isArray(data) ? data[0] : null
+    if (!row) {
+      return apiError("INTERNAL_ERROR", "Status pertemuan tidak tersedia.", {
+        status: 500,
+        retryable: true,
+        requestId,
+      })
+    }
+
+    try {
+      await ensureLiveKitRoom(row.provider_room)
+    } catch (lkErr) {
+      // Only roll back to scheduled if this call transitioned the meeting from scheduled -> active.
+      if (!row.was_already_active) {
+        await supabase.rpc("rollback_meeting_start", { p_meeting_id: id })
+      }
+      if (lkErr instanceof LiveKitConfigError) {
+        return apiError(
+          "PROVIDER_UNAVAILABLE",
+          "Layanan LiveKit belum dikonfigurasi pada server.",
+          { status: 503, retryable: true, requestId }
+        )
+      }
+      return apiError(
+        "PROVIDER_UNAVAILABLE",
+        "Gagal menyiapkan ruang LiveKit. Silakan coba lagi.",
+        { status: 503, retryable: true, requestId }
+      )
+    }
+
+    return apiSuccess(
+      {
+        id: row.id,
+        status: row.status,
+        room_epoch: row.room_epoch,
+        context_id: row.context_id,
+        started_at: row.started_at,
+      },
+      { status: 200, requestId }
+    )
+  } catch (err) {
+    if (err instanceof LiveKitConfigError) {
+      return apiError(
+        "PROVIDER_UNAVAILABLE",
+        "Layanan LiveKit belum dikonfigurasi pada server.",
+        { status: 503, retryable: true, requestId }
+      )
+    }
+    if (err instanceof SupabaseConfigError) {
+      return apiError(
+        "PROVIDER_UNAVAILABLE",
+        "Layanan basis data belum dikonfigurasi pada server.",
+        { status: 503, retryable: true, requestId }
+      )
+    }
+    return apiError("INTERNAL_ERROR", "Terjadi gangguan saat memulai pertemuan.", {
+      status: 500,
+      retryable: true,
+      requestId,
+    })
+  }
+}
