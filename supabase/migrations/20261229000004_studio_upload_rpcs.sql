@@ -39,7 +39,7 @@ DECLARE
   v_reserved bigint;
   v_released_bytes bigint := 0;
   v_budget_bytes constant bigint := 15000000000; -- 15 GB media budget (TDD §18.2)
-  v_upload_ttl constant interval := interval '15 minutes';
+  v_upload_ttl constant interval := interval '20 minutes'; -- 5m token start + 10m transfer + 5m buffer
   v_max_active_uploads_per_user constant integer := 3;
   v_active_uploads integer;
   v_worst_case_bytes bigint;
@@ -73,7 +73,7 @@ BEGIN
     RAISE EXCEPTION 'STORAGE_CAPACITY' USING ERRCODE = 'P0001';
   END IF;
 
-  -- Atomically expire stale uploading reservations (>15 min) and return their budget.
+  -- Atomically expire stale uploading reservations (>20 min) and return their budget.
   WITH expired AS (
     UPDATE public.studio_assets a
     SET
@@ -156,7 +156,7 @@ GRANT EXECUTE ON FUNCTION public.reserve_studio_upload(text, text, text, text, t
 
 -- Dedicated reconciler RPC for expired uploading reservations (service_role ONLY).
 CREATE OR REPLACE FUNCTION public.release_expired_studio_uploads(
-  p_ttl_minutes integer DEFAULT 15
+  p_ttl_minutes integer DEFAULT 20
 )
 RETURNS TABLE (
   released_count integer,
@@ -167,7 +167,7 @@ SECURITY DEFINER
 SET search_path = ''
 AS $$
 DECLARE
-  v_ttl_mins integer := greatest(1, coalesce(p_ttl_minutes, 15));
+  v_ttl_mins integer := greatest(1, coalesce(p_ttl_minutes, 20));
   v_count integer := 0;
   v_bytes bigint := 0;
 BEGIN

@@ -17,7 +17,26 @@ export type StudioAssetStatus =
 export const MAX_STUDIO_UPLOAD_BYTES = 150_000_000
 export const MAX_STUDIO_DURATION_MS = 600_000
 export const DEFAULT_MEDIA_BUDGET_BYTES = 15_000_000_000
-export const UPLOAD_TOKEN_TTL_MS = 15 * 60 * 1_000
+// Upload capability token gives a 5-minute window to start PUT /uploads/{asset_id},
+// while DB reservation reaper TTL is 20 minutes (5m start + 10m transfer + 5m buffer).
+export const UPLOAD_TOKEN_TTL_MS = 5 * 60 * 1_000
+
+const ALLOWED_MP4_MAJOR_BRANDS = new Set([
+  "isom",
+  "iso2",
+  "iso3",
+  "iso4",
+  "iso5",
+  "iso6",
+  "mp41",
+  "mp42",
+  "avc1",
+  "M4V ",
+  "M4A ",
+  "dash",
+  "msnv",
+  "f4v ",
+])
 
 const ALLOWED_FORMATS = new Set<StudioSourceFormat>(["mp4", "mp3", "wav"])
 const RETRYABLE_STUDIO_ERRORS = new Set([
@@ -340,28 +359,54 @@ export function detectMagicMediaFormat(
     return "wav"
   }
 
-  // MP4 / ISO BMFF: "ftyp" at offset 4..8
+  // MP4 / ISO BMFF: valid ftyp box size (>= 16, <= 65536), "ftyp" at 4..8, and allowlisted MP4 major brand at 8..12
   if (
-    bytes.length >= 8 &&
+    bytes.length >= 12 &&
     bytes[4] === 0x66 &&
     bytes[5] === 0x74 &&
     bytes[6] === 0x79 &&
     bytes[7] === 0x70
   ) {
-    return "mp4"
+    const boxSize =
+      ((bytes[0]! << 24) | (bytes[1]! << 16) | (bytes[2]! << 8) | bytes[3]!) >>> 0
+    if (boxSize >= 16 && boxSize <= 65_536) {
+      const majorBrand = String.fromCharCode(
+        bytes[8]!,
+        bytes[9]!,
+        bytes[10]!,
+        bytes[11]!
+      )
+      if (ALLOWED_MP4_MAJOR_BRANDS.has(majorBrand)) {
+        return "mp4"
+      }
+    }
   }
 
-  // MP3 with ID3v2 header: "ID3"
-  if (bytes[0] === 0x49 && bytes[1] === 0x44 && bytes[2] === 0x33) {
+  // MP3 with full 10-byte ID3v2 header: "ID3", valid version (2..4, rev != 0xFF), syncsafe size (MSB = 0)
+  if (
+    bytes.length >= 10 &&
+    bytes[0] === 0x49 &&
+    bytes[1] === 0x44 &&
+    bytes[2] === 0x33 &&
+    bytes[3]! >= 2 &&
+    bytes[3]! <= 4 &&
+    bytes[4]! !== 0xff &&
+    (bytes[6]! & 0x80) === 0 &&
+    (bytes[7]! & 0x80) === 0 &&
+    (bytes[8]! & 0x80) === 0 &&
+    (bytes[9]! & 0x80) === 0
+  ) {
     return "mp3"
   }
 
-  // MP3 raw MPEG audio frame sync: 11 set bits (0xFF followed by 0xE0 mask), valid version & Layer III
+  // MP3 raw MPEG audio frame sync: 11 set bits, valid version, Layer III, non-forbidden bitrate (0xF) & sample rate (0x3)
   if (
     bytes[0] === 0xff &&
     (bytes[1]! & 0xe0) === 0xe0 &&
     (bytes[1]! & 0x18) !== 0x08 &&
-    (bytes[1]! & 0x06) === 0x02
+    (bytes[1]! & 0x06) === 0x02 &&
+    (bytes[2]! & 0xf0) !== 0xf0 &&
+    (bytes[2]! & 0x0c) !== 0x0c
   ) {
     return "mp3"
   }

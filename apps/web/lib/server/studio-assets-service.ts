@@ -133,7 +133,7 @@ export async function getStudioAssetDetailForUser(
 
   const canRetry = computeCanRetry({
     status: asset.status,
-    errorCode: latestJob?.error_code ?? null,
+    errorCode: latestJob?.status === "failed" ? latestJob.error_code : null,
     sourceVerified: asset.source_verified_at !== null,
     hasOtherActiveJob: hasActiveJob,
   })

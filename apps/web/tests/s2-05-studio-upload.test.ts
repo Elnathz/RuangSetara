@@ -110,14 +110,38 @@ test("detectMagicMediaFormat verifies MP4, WAV, MP3 headers and rejects spoofed 
   const wav = new Uint8Array([0x52, 0x49, 0x46, 0x46, 0x24, 0x00, 0x00, 0x00, 0x57, 0x41, 0x56, 0x45])
   assert.equal(detectMagicMediaFormat(wav), "wav")
 
-  const mp3Id3 = new Uint8Array([0x49, 0x44, 0x33, 0x03, 0x00, 0x00, 0x00, 0x00])
+  const mp3Id3 = new Uint8Array([0x49, 0x44, 0x33, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00])
   assert.equal(detectMagicMediaFormat(mp3Id3), "mp3")
 
   const mp3Frame = new Uint8Array([0xff, 0xfb, 0x90, 0x64])
   assert.equal(detectMagicMediaFormat(mp3Frame), "mp3")
 
-  const spoofedHtml = new TextEncoder().encode("<html><script>alert(1)</script></html>")
-  assert.equal(detectMagicMediaFormat(spoofedHtml), null)
+  // Spoofed / non-MP4 / malformed headers must all be rejected
+  assert.equal(detectMagicMediaFormat(new TextEncoder().encode("<html><script>alert(1)</script></html>")), null)
+  assert.equal(detectMagicMediaFormat(new TextEncoder().encode("AAAAftypisom")), null)
+  assert.equal(detectMagicMediaFormat(new TextEncoder().encode("<svgftypmp42")), null)
+  // .mov (qt  ), .heic, .avif are ISO BMFF but NOT allowed MP4 brands
+  assert.equal(
+    detectMagicMediaFormat(new Uint8Array([0x00, 0x00, 0x00, 0x14, 0x66, 0x74, 0x79, 0x70, 0x71, 0x74, 0x20, 0x20])),
+    null
+  )
+  assert.equal(
+    detectMagicMediaFormat(new Uint8Array([0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70, 0x68, 0x65, 0x69, 0x63])),
+    null
+  )
+  assert.equal(
+    detectMagicMediaFormat(new Uint8Array([0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70, 0x61, 0x76, 0x69, 0x66])),
+    null
+  )
+  // Truncated/spoofed ID3 & invalid syncsafe MSB
+  assert.equal(detectMagicMediaFormat(new TextEncoder().encode("ID3 ")), null)
+  assert.equal(
+    detectMagicMediaFormat(new Uint8Array([0x49, 0x44, 0x33, 0x03, 0x00, 0x00, 0x80, 0x00, 0x00, 0x00])),
+    null
+  )
+  // Raw MPEG Layer III forbidden bitrate (0xF) and reserved sample rate (0x3)
+  assert.equal(detectMagicMediaFormat(new Uint8Array([0xff, 0xfb, 0xf0, 0x00])), null)
+  assert.equal(detectMagicMediaFormat(new Uint8Array([0xff, 0xfb, 0x9c, 0x00])), null)
 })
 
 test("computeCanRetry is fail-closed and follows studio-v1.md retryable vs non-retryable rules", () => {
