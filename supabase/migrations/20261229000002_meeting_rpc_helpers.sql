@@ -205,11 +205,21 @@ BEGIN
     RETURN;
   END IF;
 
+  -- Never roll back if any participant has reserved/joined or host already joined LiveKit.
+  IF EXISTS (
+    SELECT 1
+    FROM public.meeting_members mm
+    WHERE mm.meeting_id = p_meeting_id
+      AND (mm.user_id <> v_uid OR mm.first_joined_at IS NOT NULL)
+  ) THEN
+    RETURN;
+  END IF;
+
+  -- Preserve room_epoch monotonically so subsequent start attempts always get a strictly higher epoch.
   UPDATE public.meetings m
   SET
     status = 'scheduled',
-    started_at = NULL,
-    room_epoch = greatest(0, m.room_epoch - 1)
+    started_at = NULL
   WHERE m.id = p_meeting_id;
 
   DELETE FROM public.meeting_members mm
@@ -373,6 +383,10 @@ BEGIN
 
   IF v_meeting.host_id <> v_uid THEN
     RAISE EXCEPTION 'FORBIDDEN' USING ERRCODE = '42501';
+  END IF;
+
+  IF v_meeting.status IN ('scheduled', 'cancelled') THEN
+    RAISE EXCEPTION 'ROOM_NOT_ACTIVE' USING ERRCODE = 'P0001';
   END IF;
 
   IF v_meeting.status <> 'ended' THEN

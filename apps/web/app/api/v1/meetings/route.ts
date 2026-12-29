@@ -164,7 +164,6 @@ export async function POST(request: Request): Promise<Response> {
           scheduled_at: validated.data.scheduled_at,
           planned_minutes: validated.data.planned_minutes,
           context_id: validated.data.context_id,
-          status: "scheduled",
         })
         .select(MEETING_SELECT)
         .single<MeetingRow>()

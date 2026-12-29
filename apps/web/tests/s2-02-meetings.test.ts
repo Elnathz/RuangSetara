@@ -38,6 +38,23 @@ test("SQL RPC migration defines all 7 atomic meeting helpers with hardened searc
     assert.match(sql, new RegExp(`GRANT EXECUTE ON FUNCTION ${fn.replace(".", "\\.")}`))
   }
   assert.match(sql, /SET search_path = ''/)
+
+  // Verify rollback preserves monotonic room_epoch and refuses rollback once participants/host joined
+  const rollbackMatch = sql.match(/CREATE OR REPLACE FUNCTION public\.rollback_meeting_start[\s\S]*?\$\$;/i)
+  assert.ok(rollbackMatch, "Missing rollback_meeting_start definition")
+  assert.doesNotMatch(rollbackMatch[0], /room_epoch\s*=/, "rollback_meeting_start must never decrement room_epoch")
+  assert.match(rollbackMatch[0], /mm\.user_id <> v_uid OR mm\.first_joined_at IS NOT NULL/)
+
+  // Verify end_meeting_with_unlock rejects scheduled/cancelled meetings
+  const endMatch = sql.match(/CREATE OR REPLACE FUNCTION public\.end_meeting_with_unlock[\s\S]*?\$\$;/i)
+  assert.ok(endMatch, "Missing end_meeting_with_unlock definition")
+  assert.match(endMatch[0], /v_meeting\.status IN \('scheduled', 'cancelled'\)/)
+
+  // Verify start_meeting_with_lock supports idempotent active start and increments epoch
+  const startMatch = sql.match(/CREATE OR REPLACE FUNCTION public\.start_meeting_with_lock[\s\S]*?\$\$;/i)
+  assert.ok(startMatch, "Missing start_meeting_with_lock definition")
+  assert.match(startMatch[0], /IF v_meeting\.status = 'active'/)
+  assert.match(startMatch[0], /room_epoch = m\.room_epoch \+ 1/)
 })
 
 test("generateMeetingCode produces 8-char unambiguous base32 codes", () => {
