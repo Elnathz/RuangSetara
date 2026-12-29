@@ -54,7 +54,7 @@ class OfflineRoom(rtc.EventEmitter):
         self.packets = asyncio.Queue()
 
     async def publish_data(self, payload, *, reliable, topic):
-        assert reliable == (topic != "rs.heartbeat") and len(payload) <= 12 * 1024
+        assert reliable and len(payload) <= 12 * 1024
         event = json.loads(payload)
         assert event["topic"] == topic
         self.packets.put_nowait(event)

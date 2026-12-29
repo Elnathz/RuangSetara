@@ -320,7 +320,8 @@ class LiveKitBridge:
             try:
                 async with asyncio.timeout(HEARTBEAT_SECONDS if heartbeat else STT_TIMEOUT):
                     await self.room.local_participant.publish_data(
-                        packet, reliable=not heartbeat, topic=topic
+                        # Keep the shared seq on one ordered channel.
+                        packet, reliable=True, topic=topic
                     )
                 self._last_sent = seq
                 return True
