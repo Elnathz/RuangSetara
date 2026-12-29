@@ -3,17 +3,25 @@
 import Image from "next/image"
 import Link from "next/link"
 import { useRouter } from "next/navigation"
-import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react"
+import {
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from "react"
 import {
   Alert,
   Button,
   CameraOffIcon,
   ErrorState,
+  LoadingState,
   MicIcon,
   MicOffIcon,
   RefreshIcon,
   VideoLiveIcon,
 } from "@/components/ui"
+import { buildLoginRedirectHref } from "@/features/api/client"
 import {
   getPreferencesSnapshot,
   getServerPreferencesSnapshot,
@@ -21,13 +29,26 @@ import {
   subscribePreferences,
   type AvatarCharacterOption,
 } from "@/features/auth/accessibility-preferences"
-import { getLearningContextMeta } from "@/features/live/contracts"
 import {
-  getPreviewMeetingsSnapshot,
-  getServerPreviewMeetingsSnapshot,
-  resolvePreviewMeeting,
-  subscribePreviewMeetings,
-} from "@/features/live/preview-meetings-store"
+  getAccountSessionSnapshot,
+  getServerAccountSessionSnapshot,
+  patchMyProfile,
+  refreshAccountSession,
+  subscribeAccountSession,
+} from "@/features/auth/account-session"
+import {
+  getLearningContextMeta,
+  isValidMeetingCode,
+  normalizeMeetingCode,
+} from "@/features/live/contracts"
+import {
+  formatMeetingScheduleLabel,
+  joinMeeting,
+  resolveMeetingByCode,
+  saveMeetingJoinTicket,
+  startMeeting,
+  type ResolvedServerMeeting,
+} from "@/features/live/meetings-api"
 import {
   savePrejoinSelection,
   useMediaDevices,
@@ -50,25 +71,104 @@ function getInitials(name: string): string {
 export function PrejoinView({ code }: PrejoinViewProps) {
   const router = useRouter()
   const videoRef = useRef<HTMLVideoElement>(null)
-  const previewMeetings = useSyncExternalStore(
-    subscribePreviewMeetings,
-    getPreviewMeetingsSnapshot,
-    getServerPreviewMeetingsSnapshot
-  )
-  const meeting = useMemo(
-    () => resolvePreviewMeeting(code, previewMeetings),
-    [code, previewMeetings]
-  )
-  const [recheckNotice, setRecheckNotice] = useState<string | null>(null)
-  const [prefError, setPrefError] = useState<string | null>(null)
+  const normalizedCode = normalizeMeetingCode(code)
+  const isCodeFormatValid = isValidMeetingCode(normalizedCode)
 
+  const session = useSyncExternalStore(
+    subscribeAccountSession,
+    getAccountSessionSnapshot,
+    getServerAccountSessionSnapshot
+  )
   const prefs = useSyncExternalStore(
     subscribePreferences,
     getPreferencesSnapshot,
     getServerPreferencesSnapshot
   )
 
+  const [meeting, setMeeting] = useState<ResolvedServerMeeting | null>(null)
+  const [loading, setLoading] = useState(isCodeFormatValid)
+  const [resolveError, setResolveError] = useState<{
+    code: string
+    message: string
+  } | null>(null)
+
+  const [joining, setJoining] = useState(false)
+  const [actionError, setActionError] = useState<string | null>(null)
+  const [recheckNotice, setRecheckNotice] = useState<string | null>(null)
+  const [prefError, setPrefError] = useState<string | null>(null)
+
   const media = useMediaDevices()
+
+  const applyResolveResult = useCallback(
+    (
+      res: Awaited<ReturnType<typeof resolveMeetingByCode>>,
+      announceRecheck = false
+    ) => {
+      if (!res.ok) {
+        if (res.status === 401 || res.code === "AUTH_REQUIRED") {
+          router.replace(
+            buildLoginRedirectHref(`/join/${encodeURIComponent(normalizedCode)}`)
+          )
+          return
+        }
+        setResolveError({ code: res.code, message: res.message })
+        setMeeting(null)
+        setLoading(false)
+        return
+      }
+
+      setMeeting(res.data)
+      setLoading(false)
+      if (announceRecheck) {
+        if (res.data.status === "active") {
+          setRecheckNotice(
+            "Pertemuan sudah dimulai oleh host. Anda dapat bergabung sekarang."
+          )
+        } else if (res.data.status === "scheduled") {
+          setRecheckNotice(
+            "Status diperbarui: pertemuan masih terjadwal dan menunggu host memulai sesi."
+          )
+        } else {
+          setRecheckNotice("Status pertemuan diperbarui dari server.")
+        }
+      }
+    },
+    [normalizedCode, router]
+  )
+
+  const loadMeeting = useCallback(
+    async (options?: { announceRecheck?: boolean }) => {
+      if (!isCodeFormatValid) {
+        setLoading(false)
+        return
+      }
+      setLoading(true)
+      setResolveError(null)
+      setActionError(null)
+      if (!options?.announceRecheck) {
+        setRecheckNotice(null)
+      }
+
+      const res = await resolveMeetingByCode(normalizedCode)
+      applyResolveResult(res, Boolean(options?.announceRecheck))
+    },
+    [applyResolveResult, isCodeFormatValid, normalizedCode]
+  )
+
+  useEffect(() => {
+    void refreshAccountSession()
+  }, [])
+
+  useEffect(() => {
+    if (!isCodeFormatValid) return
+    let active = true
+    void resolveMeetingByCode(normalizedCode).then((res) => {
+      if (active) applyResolveResult(res, false)
+    })
+    return () => {
+      active = false
+    }
+  }, [applyResolveResult, isCodeFormatValid, normalizedCode])
 
   useEffect(() => {
     const videoEl = videoRef.current
@@ -91,9 +191,62 @@ export function PrejoinView({ code }: PrejoinViewProps) {
         "Preferensi belum dapat disimpan ke penyimpanan browser. Anda tetap dapat menyesuaikannya langsung di dalam ruang pertemuan."
       )
     }
+    if (session.status === "authenticated") {
+      void patchMyProfile(patch)
+    }
   }
 
-  function handleJoinMeeting() {
+  async function handleEnterMeeting() {
+    if (!meeting) return
+    setJoining(true)
+    setActionError(null)
+    setRecheckNotice(null)
+
+    const loginRedirect = buildLoginRedirectHref(
+      `/join/${encodeURIComponent(meeting.code)}`
+    )
+
+    // Host starts a scheduled meeting before reserving a seat & LiveKit token.
+    if (meeting.status === "scheduled" && meeting.role === "host") {
+      const startRes = await startMeeting(meeting.id)
+      if (!startRes.ok) {
+        setJoining(false)
+        if (startRes.status === 401 || startRes.code === "AUTH_REQUIRED") {
+          router.replace(loginRedirect)
+          return
+        }
+        setActionError(startRes.message)
+        if (startRes.code === "ROOM_NOT_ACTIVE") {
+          void loadMeeting()
+        }
+        return
+      }
+    }
+
+    const joinRes = await joinMeeting(meeting.id)
+    if (!joinRes.ok) {
+      setJoining(false)
+      if (joinRes.status === 401 || joinRes.code === "AUTH_REQUIRED") {
+        router.replace(loginRedirect)
+        return
+      }
+      setActionError(joinRes.message)
+      if (
+        joinRes.code === "ROOM_FULL" ||
+        joinRes.code === "ROOM_NOT_ACTIVE"
+      ) {
+        void loadMeeting()
+      }
+      return
+    }
+
+    saveMeetingJoinTicket({
+      ...joinRes.data,
+      code: meeting.code,
+      title: meeting.title,
+      issued_at_ms: Date.now(),
+    })
+
     savePrejoinSelection({
       cameraEnabled: media.cameraEnabled,
       micEnabled: media.micEnabled,
@@ -102,50 +255,83 @@ export function PrejoinView({ code }: PrejoinViewProps) {
     })
     media.stopAllMedia()
     router.push(
-      `/live/${encodeURIComponent(meeting.meetingId)}?code=${encodeURIComponent(meeting.code)}&role=${meeting.defaultRole}`
+      `/live/${encodeURIComponent(meeting.id)}?code=${encodeURIComponent(meeting.code)}`
     )
   }
 
-  function handleRecheckAvailability() {
-    setRecheckNotice(
-      "Status pertemuan diperiksa ulang. Pada integrasi penuh (S2-06), pemeriksaan ini membaca status langsung dari server."
-    )
-  }
-
-  const canEnter = meeting.availability === "active"
-  const contextMeta = getLearningContextMeta(meeting.contextId)
-  const displayName = prefs.displayName || "Pengguna Contoh"
+  const displayName =
+    session.profile?.display_name || prefs.displayName || "Pengguna"
   const initials = getInitials(displayName)
   const avatarCharacterLabel =
     prefs.preferredAvatar === "character_2" ? "Wanita" : "Pria"
   const captionSizeLabel = prefs.captionSize === "large" ? "Besar" : "Normal"
+  const previewStatusText = `${media.cameraEnabled ? "Kamera aktif" : "Kamera mati"} · ${media.micEnabled ? "Mikrofon aktif" : "Mikrofon mati"}`
 
-  const statusPillMeta =
-    meeting.availability === "active"
+  const isFull = Boolean(
+    meeting &&
+      meeting.status === "active" &&
+      meeting.participant_count >= meeting.max_participants
+  )
+  const isHostScheduled = Boolean(
+    meeting && meeting.status === "scheduled" && meeting.role === "host"
+  )
+  const isParticipantWaiting = Boolean(
+    meeting && meeting.status === "scheduled" && meeting.role !== "host"
+  )
+  const isEnded = Boolean(meeting && meeting.status === "ended")
+  const isCancelled = Boolean(meeting && meeting.status === "cancelled")
+  const canEnter = Boolean(
+    meeting && ((meeting.status === "active" && !isFull) || isHostScheduled)
+  )
+
+  const statusPillMeta = !meeting
+    ? {
+        dotClass: "bg-[#6b6b76]",
+        textClass: "text-[#52525b]",
+        label: "MEMERIKSA STATUS",
+      }
+    : meeting.status === "active" && !isFull
       ? {
           dotClass: "bg-[#16a34a]",
           textClass: "text-[#166534]",
-          label: `SESI AKTIF · ${meeting.participantCount}/${meeting.maxParticipants} PESERTA`,
+          label: `SESI AKTIF · ${meeting.participant_count}/${meeting.max_participants} PESERTA`,
         }
-      : meeting.availability === "waiting_host"
+      : isFull
         ? {
-            dotClass: "bg-[#d97706]",
-            textClass: "text-[#92400e]",
-            label: "MENUNGGU HOST MEMULAI",
+            dotClass: "bg-[#dc2626]",
+            textClass: "text-[#b91c1c]",
+            label: `RUANG PENUH · ${meeting.max_participants}/${meeting.max_participants} PESERTA`,
           }
-        : meeting.availability === "full"
+        : isHostScheduled
           ? {
-              dotClass: "bg-[#dc2626]",
-              textClass: "text-[#b91c1c]",
-              label: `RUANG PENUH · ${meeting.maxParticipants}/${meeting.maxParticipants} PESERTA`,
+              dotClass: "bg-[#9312aa]",
+              textClass: "text-[#6f0d82]",
+              label: "TERJADWAL · SIAP DIMULAI HOST",
             }
-          : {
-              dotClass: "bg-[#dc2626]",
-              textClass: "text-[#b91c1c]",
-              label: "SESI TELAH BERAKHIR",
-            }
+          : isParticipantWaiting
+            ? {
+                dotClass: "bg-[#d97706]",
+                textClass: "text-[#92400e]",
+                label: "MENUNGGU HOST MEMULAI",
+              }
+            : isCancelled
+              ? {
+                  dotClass: "bg-[#dc2626]",
+                  textClass: "text-[#b91c1c]",
+                  label: "PERTEMUAN DIBATALKAN",
+                }
+              : {
+                  dotClass: "bg-[#dc2626]",
+                  textClass: "text-[#b91c1c]",
+                  label: "SESI TELAH BERAKHIR",
+                }
 
-  const previewStatusText = `${media.cameraEnabled ? "Kamera aktif" : "Kamera mati"} · ${media.micEnabled ? "Mikrofon aktif" : "Mikrofon mati"}`
+  const contextMeta = meeting
+    ? getLearningContextMeta(meeting.context_id)
+    : null
+  const scheduleLabel = meeting
+    ? formatMeetingScheduleLabel(meeting.scheduled_at, meeting.planned_minutes)
+    : ""
 
   return (
     <div className="min-h-screen bg-[#f8f6fb] text-[#1e1e24]">
@@ -168,7 +354,10 @@ export function PrejoinView({ code }: PrejoinViewProps) {
                 RuangSetara
               </span>
             </Link>
-            <span className="hidden h-4 w-px bg-[#e4dceb] sm:inline-block" aria-hidden="true" />
+            <span
+              className="hidden h-4 w-px bg-[#e4dceb] sm:inline-block"
+              aria-hidden="true"
+            />
             <span className="hidden text-[13px] font-medium text-[#6b6b76] sm:inline">
               Ruang Persiapan
             </span>
@@ -200,12 +389,40 @@ export function PrejoinView({ code }: PrejoinViewProps) {
         id="konten-utama"
         className="mx-auto max-w-[1160px] px-4 py-7 sm:px-6 sm:py-10 lg:py-12"
       >
-        {meeting.availability === "invalid" ? (
+        {!isCodeFormatValid ? (
           <ErrorState
             title="Kode pertemuan tidak valid"
-            description={`Kode "${meeting.code}" tidak sesuai format 6 sampai 12 huruf dan angka. Periksa kembali tautan atau kode dari host pertemuan.`}
+            description={`Kode "${code.trim() || "-"}" tidak sesuai format 6 sampai 12 huruf dan angka. Periksa kembali tautan atau kode dari host pertemuan.`}
             onRetry={() => router.push("/live")}
             retryLabel="Masukkan Kode Lain"
+          />
+        ) : loading ? (
+          <LoadingState label={`Memeriksa pertemuan ${normalizedCode}...`} rows={4} />
+        ) : resolveError || !meeting ? (
+          <ErrorState
+            title={
+              resolveError?.code === "RESOURCE_NOT_FOUND"
+                ? "Kode pertemuan tidak ditemukan"
+                : resolveError?.code === "RATE_LIMITED"
+                  ? "Terlalu banyak pencarian kode"
+                  : "Gagal memuat informasi pertemuan"
+            }
+            description={
+              resolveError?.message ??
+              "Informasi pertemuan tidak dapat dimuat saat ini. Silakan coba lagi."
+            }
+            onRetry={() => {
+              if (resolveError?.code === "RESOURCE_NOT_FOUND") {
+                router.push("/live")
+              } else {
+                void loadMeeting()
+              }
+            }}
+            retryLabel={
+              resolveError?.code === "RESOURCE_NOT_FOUND"
+                ? "Kembali ke RuangSetara Live"
+                : "Coba lagi"
+            }
           />
         ) : (
           <div className="grid items-start gap-7 lg:grid-cols-[minmax(0,1fr)_408px] lg:gap-10">
@@ -225,7 +442,7 @@ export function PrejoinView({ code }: PrejoinViewProps) {
                   />
                 ) : null}
 
-                {/* Top status overlay pills in normal flow so they never collide with avatar on 390px */}
+                {/* Top status overlay pills */}
                 <div className="relative z-10 flex flex-wrap items-center justify-between gap-2">
                   <span className="inline-flex max-w-full items-center gap-2 rounded-full bg-[#262130]/92 px-3 py-1.5 text-[11px] font-semibold text-white backdrop-blur-sm sm:text-[12px]">
                     <span
@@ -403,12 +620,14 @@ export function PrejoinView({ code }: PrejoinViewProps) {
                     <span>{statusPillMeta.label}</span>
                   </span>
 
-                  <span
-                    title={contextMeta.label}
-                    className="inline-flex items-center rounded-full bg-[#f8dcff] px-3 py-1.5 text-[11px] font-bold text-[#6f0d82]"
-                  >
-                    Topik: {contextMeta.shortLabel}
-                  </span>
+                  {contextMeta ? (
+                    <span
+                      title={contextMeta.label}
+                      className="inline-flex items-center rounded-full bg-[#f8dcff] px-3 py-1.5 text-[11px] font-bold text-[#6f0d82]"
+                    >
+                      Topik: {contextMeta.shortLabel}
+                    </span>
+                  ) : null}
                 </div>
 
                 <h1 className="font-display text-[26px] font-bold leading-[1.2] tracking-[-0.02em] text-[#1e1e24] sm:text-[30px]">
@@ -416,36 +635,59 @@ export function PrejoinView({ code }: PrejoinViewProps) {
                 </h1>
 
                 <p className="text-[13px] leading-relaxed text-[#6b6b76]">
-                  {meeting.hostName} · Kode{" "}
+                  Peran Anda:{" "}
+                  <strong className="font-semibold text-[#1e1e24]">
+                    {meeting.role === "host" ? "Host" : "Peserta"}
+                  </strong>{" "}
+                  · Kode{" "}
                   <code className="rounded bg-[#efe9f5] px-1.5 py-0.5 font-semibold text-[#1e1e24]">
                     {meeting.code}
                   </code>{" "}
-                  · {meeting.scheduleLabel}
+                  · {scheduleLabel}
                 </p>
               </div>
 
-              {meeting.availability === "waiting_host" ? (
+              {isHostScheduled ? (
+                <Alert
+                  tone="info"
+                  title="Siap dibuka sebagai host"
+                  description="Menekan tombol di bawah akan membuka ruang pertemuan LiveKit untuk peserta dan langsung mengantar Anda masuk."
+                />
+              ) : null}
+
+              {isParticipantWaiting ? (
                 <Alert
                   tone="warning"
                   title="Pertemuan belum dimulai"
-                  description="Host belum membuka ruang sesi ini. Anda dapat menunggu dan memeriksa ulang status, atau kembali ke daftar jadwal."
+                  description="Host belum membuka ruang sesi ini. Anda dapat menunggu lalu memeriksa ulang status dari server."
                 />
               ) : null}
 
-              {meeting.availability === "full" ? (
+              {isFull ? (
                 <Alert
                   tone="error"
-                  title="Ruang pertemuan penuh (10/10)"
-                  description="Batas maksimal 10 peserta bersamaan termasuk host telah tercapai. Hubungi host atau coba lagi jika ada peserta yang keluar."
+                  title={`Ruang pertemuan penuh (${meeting.max_participants}/${meeting.max_participants})`}
+                  description="Batas maksimal 10 peserta bersamaan termasuk host telah tercapai. Hubungi host atau periksa ulang jika ada kursi kosong."
                 />
               ) : null}
 
-              {meeting.availability === "ended" ||
-              meeting.availability === "cancelled" ? (
+              {isEnded || isCancelled ? (
                 <Alert
                   tone="error"
-                  title="Pertemuan telah berakhir"
+                  title={
+                    isCancelled
+                      ? "Pertemuan telah dibatalkan"
+                      : "Pertemuan telah berakhir"
+                  }
                   description="Tautan pertemuan yang sudah selesai atau dibatalkan tidak dapat dimasuki kembali."
+                />
+              ) : null}
+
+              {actionError ? (
+                <Alert
+                  tone="error"
+                  title="Tidak dapat masuk ke pertemuan"
+                  description={actionError}
                 />
               ) : null}
 
@@ -456,12 +698,6 @@ export function PrejoinView({ code }: PrejoinViewProps) {
                   description={recheckNotice}
                 />
               ) : null}
-
-              <Alert
-                tone="info"
-                title="Mode pratinjau lokal"
-                description="Status ketersediaan dan jumlah peserta pada halaman ini masih berupa data pratinjau sampai sambungan server LiveKit & S2-06 aktif."
-              />
 
               {/* Personal accessibility card matching Figma 497:959 */}
               <div className="space-y-3 rounded-[20px] border border-[#eae4f0] bg-white p-5">
@@ -582,22 +818,29 @@ export function PrejoinView({ code }: PrejoinViewProps) {
                 {canEnter ? (
                   <button
                     type="button"
-                    onClick={handleJoinMeeting}
-                    className="min-h-12 flex-1 rounded-full bg-[#9312aa] px-6 text-[14px] font-semibold text-white transition-colors hover:bg-[#7b0f8f] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#9312aa] focus-visible:ring-offset-2"
+                    disabled={joining}
+                    onClick={() => void handleEnterMeeting()}
+                    className="min-h-12 flex-1 rounded-full bg-[#9312aa] px-6 text-[14px] font-semibold text-white transition-colors hover:bg-[#7b0f8f] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#9312aa] focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-60"
                   >
-                    Gabung sekarang
+                    {joining
+                      ? isHostScheduled
+                        ? "Memulai & masuk..."
+                        : "Menghubungkan..."
+                      : isHostScheduled
+                        ? "Mulai & Gabung Sesi"
+                        : "Gabung sekarang"}
                   </button>
-                ) : (
+                ) : !isEnded && !isCancelled ? (
                   <Button
                     variant="outline"
                     size="lg"
                     fullWidth
-                    onClick={handleRecheckAvailability}
+                    onClick={() => void loadMeeting({ announceRecheck: true })}
                   >
                     <RefreshIcon className="h-4 w-4" />
                     <span>Periksa ulang status</span>
                   </Button>
-                )}
+                ) : null}
 
                 <Link
                   href="/live"

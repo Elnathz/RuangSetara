@@ -3,54 +3,15 @@
 import Link from "next/link"
 import { useRouter, useSearchParams } from "next/navigation"
 import { useState, type FormEvent } from "react"
-import { Alert, Button } from "@/components/ui"
+import { Alert } from "@/components/ui"
+import { sanitizeReturnTo } from "@/features/api/client"
+import {
+  loginWithPassword,
+  signupWithPassword,
+} from "@/features/auth/account-session"
 
 export interface AuthFormProps {
   mode: "login" | "register"
-}
-
-const INTERNAL_ORIGIN = "https://ruangsetara.internal"
-const ALLOWED_EXACT_RETURN_PATHS = new Set([
-  "/",
-  "/dashboard",
-  "/live",
-  "/studio",
-  "/settings",
-])
-const ALLOWED_DYNAMIC_RETURN_PATTERNS = [
-  /^\/join\/[A-Za-z0-9_-]{4,64}$/,
-  /^\/live\/[A-Za-z0-9_-]{1,64}$/,
-  /^\/studio\/[A-Za-z0-9_-]{1,64}$/,
-]
-
-function sanitizeReturnTo(raw: string | null): string {
-  if (!raw) return "/dashboard"
-  const trimmed = raw.trim()
-  if (
-    !trimmed.startsWith("/") ||
-    trimmed.startsWith("//") ||
-    trimmed.includes("\\") ||
-    /[\u0000-\u001f\u007f]/.test(trimmed)
-  ) {
-    return "/dashboard"
-  }
-
-  try {
-    const parsed = new URL(trimmed, INTERNAL_ORIGIN)
-    if (parsed.origin !== INTERNAL_ORIGIN) return "/dashboard"
-    if (parsed.username || parsed.password) return "/dashboard"
-
-    const pathname = parsed.pathname
-    const isAllowed =
-      ALLOWED_EXACT_RETURN_PATHS.has(pathname) ||
-      ALLOWED_DYNAMIC_RETURN_PATTERNS.some((pattern) => pattern.test(pathname))
-
-    if (!isAllowed) return "/dashboard"
-
-    return `${pathname}${parsed.search}${parsed.hash}`
-  } catch {
-    return "/dashboard"
-  }
 }
 
 interface FieldErrors {
@@ -74,9 +35,10 @@ export function AuthForm({ mode }: AuthFormProps) {
   const [fieldErrors, setFieldErrors] = useState<FieldErrors>({})
   const [submitting, setSubmitting] = useState(false)
   const [statusMessage, setStatusMessage] = useState<{
-    tone: "info" | "error"
+    tone: "info" | "success" | "error"
     title: string
     description: string
+    showLoginLink?: boolean
   } | null>(null)
 
   const isRegister = mode === "register"
@@ -121,7 +83,7 @@ export function AuthForm({ mode }: AuthFormProps) {
     return errors
   }
 
-  function handleSubmit(event: FormEvent<HTMLFormElement>) {
+  async function handleSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
     setStatusMessage(null)
 
@@ -132,16 +94,80 @@ export function AuthForm({ mode }: AuthFormProps) {
     }
 
     setSubmitting(true)
-    // TODO(S2-06): Sambungkan ke POST /api/v1/auth/login dan POST /api/v1/auth/signup dari API S1-13.
-    window.setTimeout(() => {
-      setSubmitting(false)
-      setStatusMessage({
-        tone: "info",
-        title: "Validasi formulir berhasil (pratinjau UI)",
-        description:
-          "Tampilan ini masih berada dalam mode pratinjau lokal sebelum penyambungan endpoint autentikasi email dan kata sandi pada tahap integrasi S2-06. Anda tetap dapat meninjau halaman beranda sekarang.",
+    try {
+      if (isRegister) {
+        const result = await signupWithPassword({
+          name: name.trim(),
+          email: email.trim(),
+          password,
+        })
+        if (!result.ok) {
+          const title =
+            result.code === "CONFLICT"
+              ? "Pendaftaran tidak dapat dilanjutkan"
+              : result.code === "RATE_LIMITED"
+                ? "Terlalu banyak percobaan pendaftaran"
+                : result.code === "PROVIDER_UNAVAILABLE"
+                  ? "Layanan autentikasi belum tersedia"
+                  : "Gagal membuat akun"
+          const retryNote =
+            result.code === "RATE_LIMITED" && result.retryAfterSeconds
+              ? ` Coba lagi sekitar ${result.retryAfterSeconds} detik lagi.`
+              : ""
+          setStatusMessage({
+            tone: "error",
+            title,
+            description: `${result.message}${retryNote}`,
+          })
+          return
+        }
+
+        if (result.data.session_active) {
+          router.replace(returnTo)
+          router.refresh()
+          return
+        }
+
+        setStatusMessage({
+          tone: "success",
+          title: "Akun berhasil dibuat",
+          description:
+            "Silakan masuk memakai alamat email dan kata sandi yang baru saja Anda daftarkan.",
+          showLoginLink: true,
+        })
+        return
+      }
+
+      const result = await loginWithPassword({
+        email: email.trim(),
+        password,
       })
-    }, 280)
+      if (!result.ok) {
+        const title =
+          result.status === 401 || result.code === "AUTH_REQUIRED"
+            ? "Gagal masuk ke akun"
+            : result.code === "RATE_LIMITED"
+              ? "Terlalu banyak percobaan masuk"
+              : result.code === "PROVIDER_UNAVAILABLE"
+                ? "Layanan autentikasi belum tersedia"
+                : "Terjadi kendala saat masuk"
+        const retryNote =
+          result.code === "RATE_LIMITED" && result.retryAfterSeconds
+            ? ` Coba lagi sekitar ${result.retryAfterSeconds} detik lagi.`
+            : ""
+        setStatusMessage({
+          tone: "error",
+          title,
+          description: `${result.message}${retryNote}`,
+        })
+        return
+      }
+
+      router.replace(returnTo)
+      router.refresh()
+    } finally {
+      setSubmitting(false)
+    }
   }
 
   const inputBaseClass =
@@ -209,13 +235,14 @@ export function AuthForm({ mode }: AuthFormProps) {
           title={statusMessage.title}
           description={statusMessage.description}
           action={
-            <Button
-              variant="soft"
-              size="sm"
-              onClick={() => router.push(returnTo)}
-            >
-              Lanjut ke tampilan
-            </Button>
+            statusMessage.showLoginLink ? (
+              <Link
+                href={loginHref}
+                className="inline-flex min-h-10 items-center justify-center rounded-full bg-[#9312aa] px-4 text-xs font-semibold text-white transition-colors hover:bg-[#7b0e8f]"
+              >
+                Lanjut ke halaman Masuk
+              </Link>
+            ) : undefined
           }
         />
       ) : null}

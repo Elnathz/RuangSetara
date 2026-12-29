@@ -1,8 +1,8 @@
 "use client"
 
 import Link from "next/link"
-import { usePathname } from "next/navigation"
-import { useState, useSyncExternalStore, type ReactNode } from "react"
+import { usePathname, useRouter } from "next/navigation"
+import { useEffect, useState, useSyncExternalStore, type ReactNode } from "react"
 import {
   CloseIcon,
   HomeIcon,
@@ -16,6 +16,13 @@ import {
   getServerPreferencesSnapshot,
   subscribePreferences,
 } from "@/features/auth/accessibility-preferences"
+import {
+  getAccountSessionSnapshot,
+  getServerAccountSessionSnapshot,
+  logoutAccount,
+  refreshAccountSession,
+  subscribeAccountSession,
+} from "@/features/auth/account-session"
 
 interface SidebarNavItem {
   href: string
@@ -93,15 +100,55 @@ export function AppShell({
   children,
 }: AppShellProps) {
   const pathname = usePathname()
+  const router = useRouter()
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false)
+  const [loggingOut, setLoggingOut] = useState(false)
   const prefs = useSyncExternalStore(
     subscribePreferences,
     getPreferencesSnapshot,
     getServerPreferencesSnapshot
   )
+  const session = useSyncExternalStore(
+    subscribeAccountSession,
+    getAccountSessionSnapshot,
+    getServerAccountSessionSnapshot
+  )
 
-  const displayName = prefs.displayName || "Pengguna Contoh"
-  const initial = displayName.trim().charAt(0).toUpperCase() || "R"
+  useEffect(() => {
+    void refreshAccountSession()
+  }, [])
+
+  const isAuthenticated = session.status === "authenticated" && Boolean(session.profile)
+  const displayName =
+    session.profile?.display_name ||
+    (session.status === "unauthenticated"
+      ? "Belum masuk"
+      : session.status === "error"
+        ? "Sesi belum terhubung"
+        : "Memeriksa sesi")
+  const subLabel =
+    session.profile?.email ||
+    (session.status === "unauthenticated"
+      ? "Masuk untuk sinkronisasi"
+      : session.status === "error"
+        ? "Layanan akun tidak tersedia"
+        : "Menghubungkan ke server...")
+  const initial = isAuthenticated
+    ? displayName.trim().charAt(0).toUpperCase() || "R"
+    : "R"
+
+  async function handleLogout() {
+    if (loggingOut) return
+    setLoggingOut(true)
+    try {
+      await logoutAccount()
+      setMobileMenuOpen(false)
+      router.replace("/login")
+      router.refresh()
+    } finally {
+      setLoggingOut(false)
+    }
+  }
   const accessibilityActive = prefs.avatarEnabled || prefs.captionsEnabled
   const accessibilityPillLabel =
     prefs.avatarEnabled && prefs.captionsEnabled
@@ -184,23 +231,36 @@ export function AppShell({
           </nav>
         </div>
 
-        <Link
-          href="/settings"
-          className="mt-6 flex items-center gap-2.5 rounded-[14px] bg-[#f7f7fa] px-3 py-2.5 shadow-[0_8px_18px_-3px_rgba(36,18,54,0.05),0_2px_4px_0_rgba(36,18,54,0.03)] transition-colors hover:bg-[#fdf4ff]"
-        >
-          <span
-            aria-hidden="true"
-            className="flex h-[34px] w-[34px] shrink-0 items-center justify-center rounded-full bg-[#9312aa] text-[13px] font-bold text-white"
+        <div className="mt-6 space-y-2">
+          <Link
+            href={isAuthenticated ? "/settings" : "/login"}
+            className="flex items-center gap-2.5 rounded-[14px] bg-[#f7f7fa] px-3 py-2.5 shadow-[0_8px_18px_-3px_rgba(36,18,54,0.05),0_2px_4px_0_rgba(36,18,54,0.03)] transition-colors hover:bg-[#fdf4ff]"
           >
-            {initial}
-          </span>
-          <div className="min-w-0 flex-1">
-            <p className="truncate text-[12px] font-semibold text-[#1e1e24]">
-              {displayName}
-            </p>
-            <p className="truncate text-[11px] text-[#6b6b76]">Akun pribadi</p>
-          </div>
-        </Link>
+            <span
+              aria-hidden="true"
+              className="flex h-[34px] w-[34px] shrink-0 items-center justify-center rounded-full bg-[#9312aa] text-[13px] font-bold text-white"
+            >
+              {initial}
+            </span>
+            <div className="min-w-0 flex-1">
+              <p className="truncate text-[12px] font-semibold text-[#1e1e24]">
+                {displayName}
+              </p>
+              <p className="truncate text-[11px] text-[#6b6b76]">{subLabel}</p>
+            </div>
+          </Link>
+
+          {isAuthenticated ? (
+            <button
+              type="button"
+              disabled={loggingOut}
+              onClick={() => void handleLogout()}
+              className="flex min-h-10 w-full items-center justify-center rounded-[12px] border border-[#e3dce7] bg-white px-3 text-[12px] font-semibold text-[#52525b] transition-colors hover:border-[#fca5a5] hover:bg-[#fee2e2] hover:text-[#b91c1c] disabled:opacity-60"
+            >
+              {loggingOut ? "Keluar..." : "Keluar akun"}
+            </button>
+          ) : null}
+        </div>
       </aside>
 
       {/* Main content column */}
@@ -296,13 +356,24 @@ export function AppShell({
                   >
                     Halaman publik
                   </Link>
-                  <Link
-                    href="/login"
-                    onClick={() => setMobileMenuOpen(false)}
-                    className="inline-flex min-h-11 items-center text-sm font-semibold text-[#9312aa] hover:text-[#6f0d82]"
-                  >
-                    Masuk / Daftar
-                  </Link>
+                  {isAuthenticated ? (
+                    <button
+                      type="button"
+                      disabled={loggingOut}
+                      onClick={() => void handleLogout()}
+                      className="inline-flex min-h-11 items-center text-sm font-semibold text-[#b91c1c] hover:underline disabled:opacity-60"
+                    >
+                      {loggingOut ? "Keluar..." : "Keluar akun"}
+                    </button>
+                  ) : (
+                    <Link
+                      href="/login"
+                      onClick={() => setMobileMenuOpen(false)}
+                      className="inline-flex min-h-11 items-center text-sm font-semibold text-[#9312aa] hover:text-[#6f0d82]"
+                    >
+                      Masuk / Daftar
+                    </Link>
+                  )}
                 </div>
               </div>
             </nav>

@@ -14,6 +14,7 @@ import {
 } from "react"
 import {
   AccessibilityIcon,
+  Alert,
   Button,
   CameraOffIcon,
   CaptionIcon,
@@ -33,6 +34,7 @@ import {
   UsersIcon,
   VideoLiveIcon,
 } from "@/components/ui"
+import { buildLoginRedirectHref } from "@/features/api/client"
 import {
   getPreferencesSnapshot,
   getServerPreferencesSnapshot,
@@ -41,14 +43,24 @@ import {
   type AvatarCharacterOption,
 } from "@/features/auth/accessibility-preferences"
 import {
+  getAccountSessionSnapshot,
+  getServerAccountSessionSnapshot,
+  patchMyProfile,
+  refreshAccountSession,
+  subscribeAccountSession,
+} from "@/features/auth/account-session"
+import {
   CHAT_RATE_LIMIT_COUNT,
   CHAT_RATE_LIMIT_WINDOW_MS,
+  DEFAULT_LEARNING_CONTEXT,
   getLearningContextMeta,
   getPreviewRoomSamples,
   INITIAL_ROOM_PARTICIPANTS,
   LIVE_STATUS_META,
   MAX_CHAT_LENGTH,
   MAX_LIVE_PARTICIPANTS,
+  resolveFixtureMeetingByCode,
+  type LearningContextId,
   type LiveChatMessage,
   type LiveConnectionState,
   type LiveParticipant,
@@ -57,12 +69,14 @@ import {
   type LiveTranslationStatus,
 } from "@/features/live/contracts"
 import {
-  getPreviewMeetingsSnapshot,
-  getServerPreviewMeetingsSnapshot,
-  markPreviewMeetingEnded,
-  resolvePreviewMeeting,
-  subscribePreviewMeetings,
-} from "@/features/live/preview-meetings-store"
+  clearMeetingJoinTicket,
+  endMeeting,
+  isUuidString,
+  leaveMeeting,
+  loadMeetingJoinTicket,
+  resolveMeetingByCode,
+  type StoredMeetingJoinTicket,
+} from "@/features/live/meetings-api"
 import {
   loadPrejoinSelection,
   useMediaDevices,
@@ -101,17 +115,51 @@ export function LiveRoomView({
   const router = useRouter()
   const localVideoRef = useRef<HTMLVideoElement>(null)
   const screenVideoRef = useRef<HTMLVideoElement>(null)
+  const isServerMeeting = isUuidString(meetingId)
 
-  const previewMeetings = useSyncExternalStore(
-    subscribePreviewMeetings,
-    getPreviewMeetingsSnapshot,
-    getServerPreviewMeetingsSnapshot
+  const session = useSyncExternalStore(
+    subscribeAccountSession,
+    getAccountSessionSnapshot,
+    getServerAccountSessionSnapshot
+  )
+  const prefs = useSyncExternalStore(
+    subscribePreferences,
+    getPreferencesSnapshot,
+    getServerPreferencesSnapshot
   )
 
-  const meetingMeta = useMemo(
-    () => resolvePreviewMeeting(code ?? meetingId, previewMeetings),
-    [code, meetingId, previewMeetings]
+  const [joinTicket, setJoinTicket] = useState<StoredMeetingJoinTicket | null>(
+    null
   )
+  const [serverMeta, setServerMeta] = useState<{
+    title: string
+    code: string
+    contextId: LearningContextId
+    role: LiveRole
+  } | null>(null)
+
+  const meetingMeta = useMemo(() => {
+    if (serverMeta) {
+      return {
+        meetingId,
+        code: serverMeta.code,
+        title: serverMeta.title,
+        contextId: serverMeta.contextId,
+        defaultRole: serverMeta.role,
+      }
+    }
+    if (isServerMeeting) {
+      return {
+        meetingId,
+        code: (code ?? "").trim().toUpperCase() || meetingId.slice(0, 8).toUpperCase(),
+        title: "Pertemuan RuangSetara Live",
+        contextId: DEFAULT_LEARNING_CONTEXT,
+        defaultRole: initialRole,
+      }
+    }
+    return resolveFixtureMeetingByCode(code ?? meetingId)
+  }, [code, initialRole, isServerMeeting, meetingId, serverMeta])
+
   const contextMeta = useMemo(
     () => getLearningContextMeta(meetingMeta.contextId),
     [meetingMeta.contextId]
@@ -119,12 +167,6 @@ export function LiveRoomView({
   const previewSamples = useMemo(
     () => getPreviewRoomSamples(meetingMeta.contextId),
     [meetingMeta.contextId]
-  )
-
-  const prefs = useSyncExternalStore(
-    subscribePreferences,
-    getPreferencesSnapshot,
-    getServerPreferencesSnapshot
   )
 
   const [role, setRole] = useState<LiveRole>(initialRole)
@@ -168,6 +210,9 @@ export function LiveRoomView({
   const [endDialogOpen, setEndDialogOpen] = useState(false)
   const [ejectTarget, setEjectTarget] = useState<LiveParticipant | null>(null)
   const [sessionEnded, setSessionEnded] = useState(false)
+  const [leaving, setLeaving] = useState(false)
+  const [ending, setEnding] = useState(false)
+  const [endError, setEndError] = useState<string | null>(null)
 
   const [localAvatarEnabled, setLocalAvatarEnabled] = useState<boolean | null>(
     null
@@ -196,6 +241,65 @@ export function LiveRoomView({
   useEffect(() => {
     applyMediaRef.current = media.applyMediaRequest
   }, [media.applyMediaRequest])
+
+  useEffect(() => {
+    void refreshAccountSession()
+  }, [])
+
+  useEffect(() => {
+    if (!isServerMeeting) return
+    let active = true
+
+    void Promise.resolve().then(async () => {
+      if (!active) return
+      const ticket = loadMeetingJoinTicket(meetingId)
+      if (ticket) {
+        setJoinTicket(ticket)
+        setServerMeta({
+          title: ticket.title,
+          code: ticket.code,
+          contextId: ticket.context_id,
+          role: ticket.role,
+        })
+        setRole(ticket.role)
+        setParticipants((prev) =>
+          prev.map((p) => (p.isSelf ? { ...p, role: ticket.role } : p))
+        )
+        return
+      }
+
+      if (!code) return
+      const res = await resolveMeetingByCode(code)
+      if (!active) return
+      if (!res.ok) {
+        if (res.status === 401 || res.code === "AUTH_REQUIRED") {
+          router.replace(
+            buildLoginRedirectHref(
+              `/live/${encodeURIComponent(meetingId)}?code=${encodeURIComponent(code)}`
+            )
+          )
+        }
+        return
+      }
+      setServerMeta({
+        title: res.data.title,
+        code: res.data.code,
+        contextId: res.data.context_id,
+        role: res.data.role,
+      })
+      setRole(res.data.role)
+      setParticipants((prev) =>
+        prev.map((p) => (p.isSelf ? { ...p, role: res.data.role } : p))
+      )
+      if (res.data.status === "ended" || res.data.status === "cancelled") {
+        setSessionEnded(true)
+      }
+    })
+
+    return () => {
+      active = false
+    }
+  }, [code, isServerMeeting, meetingId, router])
 
   useEffect(() => {
     const saved = loadPrejoinSelection()
@@ -239,7 +343,8 @@ export function LiveRoomView({
   const latestPendingRepeat = pendingRepeatRequests[0] ?? null
 
   const statusMeta = LIVE_STATUS_META[translationStatus]
-  const displayName = prefs.displayName || "Pengguna Contoh"
+  const displayName =
+    session.profile?.display_name || prefs.displayName || "Pengguna Contoh"
   const activeVrmFile =
     preferredAvatar === "character_2"
       ? "bisindo-female.vrm"
@@ -276,6 +381,9 @@ export function LiveRoomView({
       setLiveAnnouncement(
         "Tampilan diperbarui untuk sesi ini, tetapi penyimpanan lokal browser sedang tidak tersedia."
       )
+    }
+    if (session.status === "authenticated") {
+      void patchMyProfile(patch)
     }
   }
 
@@ -419,15 +527,43 @@ export function LiveRoomView({
     setEjectTarget(null)
   }
 
-  function handleLeaveOnly() {
+  async function handleLeaveOnly() {
+    if (leaving || ending) return
+    setLeaving(true)
+    setEndError(null)
+    if (isServerMeeting) {
+      await leaveMeeting(meetingId)
+      clearMeetingJoinTicket(meetingId)
+    }
     media.stopAllMedia()
+    setLeaving(false)
     setEndDialogOpen(false)
     router.push("/live")
   }
 
-  function handleEndForAll() {
+  async function handleEndForAll() {
+    if (leaving || ending) return
+    setEnding(true)
+    setEndError(null)
+    if (isServerMeeting) {
+      const res = await endMeeting(meetingId)
+      if (!res.ok) {
+        setEnding(false)
+        if (res.status === 401 || res.code === "AUTH_REQUIRED") {
+          router.replace(
+            buildLoginRedirectHref(
+              `/live/${encodeURIComponent(meetingId)}${code ? `?code=${encodeURIComponent(code)}` : ""}`
+            )
+          )
+          return
+        }
+        setEndError(res.message)
+        return
+      }
+      clearMeetingJoinTicket(meetingId)
+    }
     media.stopAllMedia()
-    markPreviewMeetingEnded(meetingMeta.code)
+    setEnding(false)
     setEndDialogOpen(false)
     setSessionEnded(true)
   }
@@ -572,7 +708,11 @@ export function LiveRoomView({
               />
               <span>
                 {connectionState === "connected"
-                  ? "Pratinjau lokal"
+                  ? joinTicket
+                    ? "Tiket sesi siap · S2-12"
+                    : isServerMeeting
+                      ? "Sesi server"
+                      : "Pratinjau lokal"
                   : connectionState === "reconnecting"
                     ? "Menyambung..."
                     : "Terputus"}
@@ -1485,14 +1625,16 @@ export function LiveRoomView({
 
           <button
             type="button"
+            disabled={leaving || ending}
             onClick={() => {
               if (role === "host") {
+                setEndError(null)
                 setEndDialogOpen(true)
               } else {
-                handleLeaveOnly()
+                void handleLeaveOnly()
               }
             }}
-            className="flex min-h-11 flex-col items-center justify-center gap-0.5 rounded-[12px] bg-[#dc2626] px-1 text-[11px] font-bold text-white"
+            className="flex min-h-11 flex-col items-center justify-center gap-0.5 rounded-[12px] bg-[#dc2626] px-1 text-[11px] font-bold text-white disabled:opacity-60"
           >
             <PhoneOffIcon className="h-4 w-4" />
             <span>Keluar</span>
@@ -1637,17 +1779,25 @@ export function LiveRoomView({
 
           <button
             type="button"
+            disabled={leaving || ending}
             onClick={() => {
               if (role === "host") {
+                setEndError(null)
                 setEndDialogOpen(true)
               } else {
-                handleLeaveOnly()
+                void handleLeaveOnly()
               }
             }}
-            className="inline-flex min-h-[42px] shrink-0 items-center gap-1.5 rounded-full bg-[#dc2626] px-4 text-[12px] font-bold text-white transition-colors hover:bg-[#b91c1c] lg:gap-2 lg:px-5 lg:text-[13px]"
+            className="inline-flex min-h-[42px] shrink-0 items-center gap-1.5 rounded-full bg-[#dc2626] px-4 text-[12px] font-bold text-white transition-colors hover:bg-[#b91c1c] disabled:opacity-60 lg:gap-2 lg:px-5 lg:text-[13px]"
           >
             <PhoneOffIcon className="h-4 w-4" />
-            <span>{role === "host" ? "Keluar Panggilan" : "Keluar"}</span>
+            <span>
+              {leaving
+                ? "Keluar..."
+                : role === "host"
+                  ? "Keluar Panggilan"
+                  : "Keluar"}
+            </span>
           </button>
         </div>
       </footer>
@@ -1655,7 +1805,9 @@ export function LiveRoomView({
       {/* Host confirmation dialog: Leave vs End for all */}
       <Dialog
         open={endDialogOpen}
-        onClose={() => setEndDialogOpen(false)}
+        onClose={() => {
+          if (!leaving && !ending) setEndDialogOpen(false)
+        }}
         title="Akhiri atau keluar dari pertemuan?"
         description="Sebagai host, Anda dapat mengakhiri sesi untuk seluruh peserta atau keluar sementara tanpa menutup ruangan."
         footer={
@@ -1663,22 +1815,42 @@ export function LiveRoomView({
             <Button
               variant="ghost"
               size="sm"
+              disabled={leaving || ending}
               onClick={() => setEndDialogOpen(false)}
             >
               Batal
             </Button>
-            <Button variant="outline" size="sm" onClick={handleLeaveOnly}>
-              Keluar Saja
+            <Button
+              variant="outline"
+              size="sm"
+              disabled={leaving || ending}
+              onClick={() => void handleLeaveOnly()}
+            >
+              {leaving ? "Keluar..." : "Keluar Saja"}
             </Button>
-            <Button variant="danger" size="sm" onClick={handleEndForAll}>
-              Akhiri untuk Semua
+            <Button
+              variant="danger"
+              size="sm"
+              disabled={leaving || ending}
+              onClick={() => void handleEndForAll()}
+            >
+              {ending ? "Mengakhiri..." : "Akhiri untuk Semua"}
             </Button>
           </>
         }
       >
-        <p className="text-sm leading-relaxed text-[#6b6b76]">
-          Jika pertemuan diakhiri untuk semua peserta, tautan sesi ini tidak dapat dimasuki kembali.
-        </p>
+        <div className="space-y-3">
+          {endError ? (
+            <Alert
+              tone="error"
+              title="Gagal mengakhiri pertemuan"
+              description={endError}
+            />
+          ) : null}
+          <p className="text-sm leading-relaxed text-[#6b6b76]">
+            Jika pertemuan diakhiri untuk semua peserta, tautan sesi ini tidak dapat dimasuki kembali.
+          </p>
+        </div>
       </Dialog>
 
       {/* Host confirmation dialog: Eject participant */}
