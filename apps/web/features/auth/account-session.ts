@@ -88,6 +88,7 @@ const INITIAL_SNAPSHOT: AccountSessionSnapshot = {
 
 let currentSnapshot: AccountSessionSnapshot = INITIAL_SNAPSHOT
 let inFlightRefresh: Promise<AccountSessionSnapshot> | null = null
+let sessionEpoch = 0
 const listeners = new Set<() => void>()
 
 function emitChange() {
@@ -99,6 +100,16 @@ function emitChange() {
 function setSnapshot(next: AccountSessionSnapshot) {
   currentSnapshot = next
   emitChange()
+}
+
+function advanceSessionEpoch(): number {
+  sessionEpoch += 1
+  inFlightRefresh = null
+  return sessionEpoch
+}
+
+export function isLogoutConfirmed(result: ApiResult<void>): boolean {
+  return result.ok || result.status === 401 || result.code === "AUTH_REQUIRED"
 }
 
 export function visualSizeToServer(size: VisualScaleOption): ServerVisualSize {
@@ -181,6 +192,7 @@ export function applyAuthenticatedProfile(profile: ServerUserProfile): void {
 }
 
 export function markSessionUnauthenticated(): void {
+  advanceSessionEpoch()
   setSnapshot({
     status: "unauthenticated",
     profile: null,
@@ -200,6 +212,8 @@ export async function refreshAccountSession(options?: {
     return inFlightRefresh
   }
 
+  const requestEpoch = sessionEpoch
+
   if (currentSnapshot.status === "idle") {
     setSnapshot({
       status: "loading",
@@ -214,6 +228,11 @@ export async function refreshAccountSession(options?: {
       method: "GET",
       fetchImpl: options?.fetchImpl,
     })
+
+    // Discard stale responses from an earlier session (e.g. after logout or account switch).
+    if (requestEpoch !== sessionEpoch) {
+      return currentSnapshot
+    }
 
     if (result.ok) {
       applyAuthenticatedProfile(result.data)
@@ -258,7 +277,14 @@ export async function loginWithPassword(
   })
 
   if (result.ok) {
-    // Hydrate full profile & preferences right away (best-effort)
+    // Advance epoch and drop any previous account profile before hydrating the new session.
+    advanceSessionEpoch()
+    setSnapshot({
+      status: "loading",
+      profile: null,
+      errorCode: null,
+      errorMessage: null,
+    })
     await refreshAccountSession({ force: true, fetchImpl })
   }
 
@@ -280,6 +306,13 @@ export async function signupWithPassword(
   })
 
   if (result.ok && result.data.session_active) {
+    advanceSessionEpoch()
+    setSnapshot({
+      status: "loading",
+      profile: null,
+      errorCode: null,
+      errorMessage: null,
+    })
     await refreshAccountSession({ force: true, fetchImpl })
   }
 
@@ -290,12 +323,25 @@ export async function patchMyProfile(
   patch: Partial<AccessibilityPreferences>,
   fetchImpl?: typeof fetch
 ): Promise<ApiResult<ServerUserProfile>> {
+  const requestEpoch = sessionEpoch
   const payload = preferencesToServerPatch(patch)
   const result = await apiRequest<ServerUserProfile>("/api/v1/me", {
     method: "PATCH",
     body: payload,
     fetchImpl,
   })
+
+  // Never let a stale PATCH response overwrite state or localStorage after logout/account switch.
+  if (requestEpoch !== sessionEpoch) {
+    return {
+      ok: false,
+      status: 409,
+      code: "SESSION_CHANGED",
+      message: "Sesi akun telah berubah sebelum pembaruan profil selesai.",
+      retryable: false,
+      requestId: result.requestId,
+    }
+  }
 
   if (result.ok) {
     applyAuthenticatedProfile(result.data)
@@ -314,7 +360,7 @@ export async function logoutAccount(
     fetchImpl,
   })
 
-  if (result.ok || result.status === 401) {
+  if (isLogoutConfirmed(result)) {
     markSessionUnauthenticated()
     if (typeof window !== "undefined") {
       try {
@@ -336,5 +382,6 @@ export async function logoutAccount(
 export function resetAccountSessionForTests(): void {
   currentSnapshot = INITIAL_SNAPSHOT
   inFlightRefresh = null
+  sessionEpoch = 0
   listeners.clear()
 }

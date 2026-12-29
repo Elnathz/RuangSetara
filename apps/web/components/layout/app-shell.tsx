@@ -19,6 +19,7 @@ import {
 import {
   getAccountSessionSnapshot,
   getServerAccountSessionSnapshot,
+  isLogoutConfirmed,
   logoutAccount,
   refreshAccountSession,
   subscribeAccountSession,
@@ -103,6 +104,7 @@ export function AppShell({
   const router = useRouter()
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false)
   const [loggingOut, setLoggingOut] = useState(false)
+  const [logoutError, setLogoutError] = useState<string | null>(null)
   const prefs = useSyncExternalStore(
     subscribePreferences,
     getPreferencesSnapshot,
@@ -140,8 +142,16 @@ export function AppShell({
   async function handleLogout() {
     if (loggingOut) return
     setLoggingOut(true)
+    setLogoutError(null)
     try {
-      await logoutAccount()
+      const result = await logoutAccount()
+      if (!result.ok && !isLogoutConfirmed(result)) {
+        setLogoutError(
+          result.message ||
+            "Server belum mengonfirmasi sesi keluar. Periksa koneksi Anda lalu coba lagi."
+        )
+        return
+      }
       setMobileMenuOpen(false)
       router.replace("/login")
       router.refresh()
@@ -260,6 +270,24 @@ export function AppShell({
               {loggingOut ? "Keluar..." : "Keluar akun"}
             </button>
           ) : null}
+
+          {logoutError ? (
+            <div
+              role="alert"
+              className="space-y-2 rounded-[12px] border border-[#fecaca] bg-[#fef2f2] p-2.5 text-[11px] leading-relaxed text-[#991b1b]"
+            >
+              <p className="font-semibold">Belum dapat keluar dari akun</p>
+              <p>{logoutError}</p>
+              <button
+                type="button"
+                disabled={loggingOut}
+                onClick={() => void handleLogout()}
+                className="inline-flex min-h-8 items-center rounded-full border border-[#fca5a5] bg-white px-3 text-[11px] font-semibold text-[#991b1b] transition-colors hover:bg-[#fee2e2] disabled:opacity-60"
+              >
+                {loggingOut ? "Mencoba keluar..." : "Coba keluar lagi"}
+              </button>
+            </div>
+          ) : null}
         </div>
       </aside>
 
@@ -375,6 +403,23 @@ export function AppShell({
                     </Link>
                   )}
                 </div>
+                {logoutError ? (
+                  <div
+                    role="alert"
+                    className="mt-2 space-y-2 rounded-[12px] border border-[#fecaca] bg-[#fef2f2] p-3 text-xs leading-relaxed text-[#991b1b]"
+                  >
+                    <p className="font-semibold">Belum dapat keluar dari akun</p>
+                    <p>{logoutError}</p>
+                    <button
+                      type="button"
+                      disabled={loggingOut}
+                      onClick={() => void handleLogout()}
+                      className="inline-flex min-h-9 items-center rounded-full border border-[#fca5a5] bg-white px-3.5 text-xs font-semibold text-[#991b1b] transition-colors hover:bg-[#fee2e2] disabled:opacity-60"
+                    >
+                      {loggingOut ? "Mencoba keluar..." : "Coba keluar lagi"}
+                    </button>
+                  </div>
+                ) : null}
               </div>
             </nav>
           ) : null}

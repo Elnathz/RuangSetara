@@ -213,6 +213,7 @@ export function LiveRoomView({
   const [leaving, setLeaving] = useState(false)
   const [ending, setEnding] = useState(false)
   const [endError, setEndError] = useState<string | null>(null)
+  const [leaveError, setLeaveError] = useState<string | null>(null)
 
   const [localAvatarEnabled, setLocalAvatarEnabled] = useState<boolean | null>(
     null
@@ -527,15 +528,51 @@ export function LiveRoomView({
     setEjectTarget(null)
   }
 
+  function handleForceExitToLive() {
+    media.stopAllMedia()
+    if (isServerMeeting) {
+      clearMeetingJoinTicket(meetingId)
+    }
+    setLeaveError(null)
+    setEndError(null)
+    setEndDialogOpen(false)
+    router.push("/live")
+  }
+
   async function handleLeaveOnly() {
     if (leaving || ending) return
     setLeaving(true)
     setEndError(null)
+    setLeaveError(null)
+    // Always stop local camera, microphone, and screen share immediately.
+    media.stopAllMedia()
+
     if (isServerMeeting) {
-      await leaveMeeting(meetingId)
+      const res = await leaveMeeting(meetingId)
+      if (!res.ok) {
+        setLeaving(false)
+        if (res.status === 401 || res.code === "AUTH_REQUIRED") {
+          clearMeetingJoinTicket(meetingId)
+          setEndDialogOpen(false)
+          router.replace(
+            buildLoginRedirectHref(
+              `/live/${encodeURIComponent(meetingId)}${code ? `?code=${encodeURIComponent(code)}` : ""}`
+            )
+          )
+          return
+        }
+        setLeaveError(
+          res.message ||
+            "Server belum mengonfirmasi Anda keluar dari pertemuan. Periksa koneksi lalu coba lagi."
+        )
+        setLiveAnnouncement(
+          "Kamera dan mikrofon telah dimatikan, tetapi server belum mengonfirmasi Anda keluar. Silakan coba lagi."
+        )
+        return
+      }
       clearMeetingJoinTicket(meetingId)
     }
-    media.stopAllMedia()
+
     setLeaving(false)
     setEndDialogOpen(false)
     router.push("/live")
@@ -869,6 +906,39 @@ export function LiveRoomView({
           >
             <strong className="font-bold">Berbagi layar tidak aktif:</strong>{" "}
             {media.screenError}
+          </div>
+        ) : null}
+
+        {leaveError && !endDialogOpen ? (
+          <div
+            role="alert"
+            className="flex shrink-0 flex-wrap items-center justify-between gap-2.5 rounded-[14px] border border-[#f87171]/40 bg-[#3a1820] px-4 py-2.5 text-white"
+          >
+            <p className="text-[12px] text-[#fee2e2]">
+              <strong className="font-bold text-[#fecaca]">
+                Kamera &amp; mikrofon dimatikan, tetapi server belum mengonfirmasi keluar.
+              </strong>{" "}
+              {leaveError}
+            </p>
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                disabled={leaving}
+                onClick={() => void handleLeaveOnly()}
+                className="inline-flex min-h-8 items-center gap-1.5 rounded-full bg-white px-3.5 text-[11px] font-bold text-[#991b1b] hover:bg-[#fee2e2] disabled:opacity-60"
+              >
+                <RefreshIcon className="h-3.5 w-3.5" />
+                <span>{leaving ? "Mencoba keluar..." : "Coba Keluar Lagi"}</span>
+              </button>
+              <button
+                type="button"
+                disabled={leaving}
+                onClick={handleForceExitToLive}
+                className="inline-flex min-h-8 items-center rounded-full border border-[#fecaca]/50 bg-transparent px-3 text-[11px] font-semibold text-[#fee2e2] hover:bg-[#4c1d28] disabled:opacity-60"
+              >
+                Kembali ke /live
+              </button>
+            </div>
           </div>
         ) : null}
 
@@ -1820,13 +1890,27 @@ export function LiveRoomView({
             >
               Batal
             </Button>
+            {leaveError ? (
+              <Button
+                variant="ghost"
+                size="sm"
+                disabled={leaving || ending}
+                onClick={handleForceExitToLive}
+              >
+                Kembali ke /live
+              </Button>
+            ) : null}
             <Button
               variant="outline"
               size="sm"
               disabled={leaving || ending}
               onClick={() => void handleLeaveOnly()}
             >
-              {leaving ? "Keluar..." : "Keluar Saja"}
+              {leaving
+                ? "Keluar..."
+                : leaveError
+                  ? "Coba Keluar Lagi"
+                  : "Keluar Saja"}
             </Button>
             <Button
               variant="danger"
@@ -1845,6 +1929,13 @@ export function LiveRoomView({
               tone="error"
               title="Gagal mengakhiri pertemuan"
               description={endError}
+            />
+          ) : null}
+          {leaveError ? (
+            <Alert
+              tone="error"
+              title="Server belum mengonfirmasi keluar"
+              description={`Kamera dan mikrofon lokal sudah dimatikan. ${leaveError}`}
             />
           ) : null}
           <p className="text-sm leading-relaxed text-[#6b6b76]">

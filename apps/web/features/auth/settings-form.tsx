@@ -23,6 +23,7 @@ import {
 import {
   getAccountSessionSnapshot,
   getServerAccountSessionSnapshot,
+  isLogoutConfirmed,
   logoutAccount,
   patchMyProfile,
   refreshAccountSession,
@@ -61,6 +62,7 @@ export function SettingsForm() {
     tone: "success" | "error"
     title: string
     description: string
+    retryLogout?: boolean
   } | null>(null)
 
   useEffect(() => {
@@ -157,9 +159,22 @@ export function SettingsForm() {
   }
 
   async function handleLogout() {
+    if (loggingOut) return
     setLoggingOut(true)
+    setStatusNotice(null)
     try {
-      await logoutAccount()
+      const result = await logoutAccount()
+      if (!result.ok && !isLogoutConfirmed(result)) {
+        setStatusNotice({
+          tone: "error",
+          title: "Belum dapat keluar dari akun",
+          description:
+            result.message ||
+            "Server belum mengonfirmasi sesi Anda berakhir. Periksa koneksi lalu coba lagi.",
+          retryLogout: true,
+        })
+        return
+      }
       router.replace("/login")
       router.refresh()
     } finally {
@@ -230,6 +245,19 @@ export function SettingsForm() {
             tone={statusNotice.tone}
             title={statusNotice.title}
             description={statusNotice.description}
+            action={
+              statusNotice.retryLogout ? (
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  disabled={loggingOut}
+                  onClick={() => void handleLogout()}
+                >
+                  {loggingOut ? "Mencoba keluar..." : "Coba keluar lagi"}
+                </Button>
+              ) : undefined
+            }
           />
         ) : null}
 

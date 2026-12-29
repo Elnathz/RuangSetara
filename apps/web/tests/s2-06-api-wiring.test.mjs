@@ -42,6 +42,7 @@ const { apiRequest, buildLoginRedirectHref, sanitizeReturnTo } = await import(
 )
 const {
   getAccountSessionSnapshot,
+  isLogoutConfirmed,
   loginWithPassword,
   logoutAccount,
   patchMyProfile,
@@ -53,6 +54,10 @@ const {
   signupWithPassword,
   visualSizeToServer,
 } = await import("../features/auth/account-session.ts")
+const {
+  getPreferencesSnapshot,
+  saveLocalPreferences,
+} = await import("../features/auth/accessibility-preferences.ts")
 const {
   cancelMeeting,
   clearMeetingJoinTicket,
@@ -653,6 +658,268 @@ test("meetings-api covers all 9 S2-02 endpoints, Studio assets, and join ticket 
     assert.equal(assets.data.length, 1)
     assert.equal(assets.data[0].title, "Ringkasan IPA")
   } finally {
+    if (prevWindow === undefined) {
+      delete globalThis.window
+    } else {
+      globalThis.window = prevWindow
+    }
+  }
+})
+
+function createDeferred() {
+  let resolve
+  let reject
+  const promise = new Promise((res, rej) => {
+    resolve = res
+    reject = rej
+  })
+  return { promise, resolve, reject }
+}
+
+test("logoutAccount distinguishes confirmed 204/401 from network/server failure without dropping session on failure", async () => {
+  const prevWindow = globalThis.window
+  const localStorage = createMockBrowserStorage()
+  const sessionStorage = createMockBrowserStorage()
+  sessionStorage.setItem("ruangsetara.join_ticket.m1", "{\"token\":\"t1\"}")
+
+  globalThis.window = {
+    localStorage,
+    sessionStorage,
+    addEventListener() {},
+    removeEventListener() {},
+    dispatchEvent() {
+      return true
+    },
+  }
+
+  try {
+    resetAccountSessionForTests()
+
+    const profileA = {
+      id: "user-a",
+      email: "a@example.com",
+      display_name: "Akun A",
+      avatar_path: null,
+      preferred_avatar: "character_1",
+      avatar_enabled: true,
+      captions_enabled: true,
+      avatar_size: 1,
+      caption_size: 1,
+      sound_enabled: true,
+      updated_at: "2026-12-30T00:00:00Z",
+    }
+
+    await refreshAccountSession({
+      force: true,
+      fetchImpl: async () => jsonResponse({ data: profileA, request_id: "r-a" }, 200),
+    })
+    assert.equal(getAccountSessionSnapshot().status, "authenticated")
+
+    // Network failure on logout: NOT confirmed, session stays authenticated, join ticket preserved
+    const netFail = await logoutAccount(async () => {
+      throw new TypeError("network down")
+    })
+    assert.equal(netFail.ok, false)
+    assert.equal(netFail.code, "NETWORK_ERROR")
+    assert.equal(isLogoutConfirmed(netFail), false)
+    assert.equal(getAccountSessionSnapshot().status, "authenticated")
+    assert.equal(getAccountSessionSnapshot().profile?.id, "user-a")
+    assert.equal(sessionStorage.getItem("ruangsetara.join_ticket.m1"), "{\"token\":\"t1\"}")
+
+    // 401 on logout: server already has no session -> confirmed ended, local session & tickets cleared
+    const alreadyExpired = await logoutAccount(async () =>
+      jsonResponse(
+        {
+          error: { code: "AUTH_REQUIRED", message: "Sesi berakhir.", retryable: false },
+          request_id: "r-401",
+        },
+        401
+      )
+    )
+    assert.equal(alreadyExpired.ok, false)
+    assert.equal(alreadyExpired.status, 401)
+    assert.equal(isLogoutConfirmed(alreadyExpired), true)
+    assert.equal(getAccountSessionSnapshot().status, "unauthenticated")
+    assert.equal(getAccountSessionSnapshot().profile, null)
+    assert.equal(sessionStorage.getItem("ruangsetara.join_ticket.m1"), null)
+  } finally {
+    resetAccountSessionForTests()
+    if (prevWindow === undefined) {
+      delete globalThis.window
+    } else {
+      globalThis.window = prevWindow
+    }
+  }
+})
+
+test("stale GET /me and PATCH /me responses are ignored after logout and after switching accounts", async () => {
+  const prevWindow = globalThis.window
+  const localStorage = createMockBrowserStorage()
+  const sessionStorage = createMockBrowserStorage()
+
+  globalThis.window = {
+    localStorage,
+    sessionStorage,
+    addEventListener() {},
+    removeEventListener() {},
+    dispatchEvent() {
+      return true
+    },
+  }
+
+  try {
+    resetAccountSessionForTests()
+
+    const profileA = {
+      id: "user-a",
+      email: "a@example.com",
+      display_name: "Pengguna A",
+      avatar_path: null,
+      preferred_avatar: "character_1",
+      avatar_enabled: true,
+      captions_enabled: true,
+      avatar_size: 1,
+      caption_size: 1,
+      sound_enabled: true,
+      updated_at: "2026-12-30T00:00:00Z",
+    }
+    const profileB = {
+      id: "user-b",
+      email: "b@example.com",
+      display_name: "Pengguna B",
+      avatar_path: null,
+      preferred_avatar: "character_2",
+      avatar_enabled: false,
+      captions_enabled: true,
+      avatar_size: 2,
+      caption_size: 2,
+      sound_enabled: false,
+      updated_at: "2026-12-30T01:00:00Z",
+    }
+
+    // 1. Start authenticated as User A
+    await refreshAccountSession({
+      force: true,
+      fetchImpl: async () => jsonResponse({ data: profileA, request_id: "r-init" }, 200),
+    })
+    assert.equal(getAccountSessionSnapshot().profile?.display_name, "Pengguna A")
+
+    // 2. Hold a forced GET /me AND a PATCH /me from User A's session
+    const heldRefreshAfterLogout = createDeferred()
+    const staleRefreshPromise = refreshAccountSession({
+      force: true,
+      fetchImpl: async () => heldRefreshAfterLogout.promise,
+    })
+
+    const heldPatchAfterLogout = createDeferred()
+    const stalePatchPromise = patchMyProfile(
+      { displayName: "Pengguna A Lama" },
+      async () => heldPatchAfterLogout.promise
+    )
+
+    // 3. Complete logout 204 BEFORE those two old responses arrive
+    const logoutRes = await logoutAccount(async () => new Response(null, { status: 204 }))
+    assert.equal(logoutRes.ok, true)
+    assert.equal(getAccountSessionSnapshot().status, "unauthenticated")
+
+    // Overwrite local preferences marker so we can verify stale responses don't touch localStorage
+    saveLocalPreferences({
+      displayName: "Tamu",
+      avatarEnabled: false,
+      captionsEnabled: true,
+      soundEnabled: false,
+      avatarSize: "normal",
+      captionSize: "normal",
+      preferredAvatar: "character_2",
+    })
+
+    // 4. Release stale GET /me 200 and stale PATCH /me 200
+    heldRefreshAfterLogout.resolve(
+      jsonResponse({ data: profileA, request_id: "r-stale-get" }, 200)
+    )
+    heldPatchAfterLogout.resolve(
+      jsonResponse(
+        { data: { ...profileA, display_name: "Pengguna A Lama" }, request_id: "r-stale-patch" },
+        200
+      )
+    )
+
+    await staleRefreshPromise
+    const patchOutcome = await stalePatchPromise
+    assert.equal(patchOutcome.ok, false)
+    assert.equal(patchOutcome.code, "SESSION_CHANGED")
+    assert.equal(getAccountSessionSnapshot().status, "unauthenticated")
+    assert.equal(getAccountSessionSnapshot().profile, null)
+    assert.equal(getPreferencesSnapshot().displayName, "Tamu")
+
+    // 5. Account switch: start slow GET/PATCH as User A, switch to User B, then release User A responses
+    await loginWithPassword(
+      { email: "a@example.com", password: "Password123!" },
+      async (url) => {
+        if (url === "/api/v1/auth/login") {
+          return jsonResponse(
+            {
+              data: { user: { id: "user-a", email: "a@example.com", display_name: "Pengguna A" } },
+              request_id: "r-la",
+            },
+            200
+          )
+        }
+        return jsonResponse({ data: profileA, request_id: "r-ma" }, 200)
+      }
+    )
+    assert.equal(getAccountSessionSnapshot().profile?.id, "user-a")
+
+    const heldGetA = createDeferred()
+    const staleGetAPromise = refreshAccountSession({
+      force: true,
+      fetchImpl: async () => heldGetA.promise,
+    })
+
+    const heldPatchA = createDeferred()
+    const stalePatchAPromise = patchMyProfile(
+      { displayName: "Pengguna A Nyangkut" },
+      async () => heldPatchA.promise
+    )
+
+    // Switch directly to User B
+    const loginB = await loginWithPassword(
+      { email: "b@example.com", password: "Password123!" },
+      async (url) => {
+        if (url === "/api/v1/auth/login") {
+          return jsonResponse(
+            {
+              data: { user: { id: "user-b", email: "b@example.com", display_name: "Pengguna B" } },
+              request_id: "r-lb",
+            },
+            200
+          )
+        }
+        return jsonResponse({ data: profileB, request_id: "r-mb" }, 200)
+      }
+    )
+    assert.equal(loginB.ok, true)
+    assert.equal(getAccountSessionSnapshot().profile?.id, "user-b")
+    assert.equal(getPreferencesSnapshot().displayName, "Pengguna B")
+
+    // Release stale User A GET (200) & PATCH (401) -> neither may overwrite or log out User B!
+    heldGetA.resolve(jsonResponse({ data: profileA, request_id: "r-stale-a-get" }, 200))
+    heldPatchA.resolve(
+      jsonResponse(
+        { error: { code: "AUTH_REQUIRED", message: "Sesi lama habis.", retryable: false }, request_id: "r-stale-a-401" },
+        401
+      )
+    )
+    await staleGetAPromise
+    const stalePatchAResult = await stalePatchAPromise
+    assert.equal(stalePatchAResult.ok, false)
+    assert.equal(stalePatchAResult.code, "SESSION_CHANGED")
+    assert.equal(getAccountSessionSnapshot().status, "authenticated")
+    assert.equal(getAccountSessionSnapshot().profile?.id, "user-b")
+    assert.equal(getAccountSessionSnapshot().profile?.display_name, "Pengguna B")
+    assert.equal(getPreferencesSnapshot().displayName, "Pengguna B")
+  } finally {
+    resetAccountSessionForTests()
     if (prevWindow === undefined) {
       delete globalThis.window
     } else {
