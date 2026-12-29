@@ -211,3 +211,84 @@ test("SmartRepeatStore supports idempotent request_id, ack/close transitions, an
     host_queue: [],
   })
 })
+
+test("SmartRepeatStore protects active items at 200 cap, evicts closed history first, and preserves oldest pending for host", () => {
+  const store = new SmartRepeatStore()
+  const t0 = 1_700_000_000_000
+  const ids: string[] = []
+
+  for (let i = 0; i < 200; i++) {
+    const reqId = `00000000-0000-4000-8000-${String(i).padStart(12, "0")}`
+    const segId = `00000000-0000-4000-9000-${String(i).padStart(12, "0")}`
+    const res = store.createOrDedupe(
+      {
+        roomId: ROOM_ID,
+        requesterId: USER_A,
+        requesterName: "Peserta A",
+        requestId: reqId,
+        segmentId: segId,
+      },
+      t0 + i * 6_000
+    )
+    assert.equal(res.kind, "created")
+    ids.push(reqId)
+  }
+
+  // 201st distinct request while all 200 are active must return queue_full without dropping r0
+  const req201 = "00000000-0000-4000-8000-000000000200"
+  const seg201 = "00000000-0000-4000-9000-000000000200"
+  const blocked = store.createOrDedupe(
+    {
+      roomId: ROOM_ID,
+      requesterId: USER_A,
+      requesterName: "Peserta A",
+      requestId: req201,
+      segmentId: seg201,
+    },
+    t0 + 200 * 6_000
+  )
+  assert.equal(blocked.kind, "queue_full")
+
+  // Host queue still starts at r0 and host can acknowledge r0
+  const snapBefore = store.getSnapshotState(ROOM_ID, HOST_ID, true)
+  assert.equal(snapBefore.host_queue.length, 200)
+  assert.equal(snapBefore.host_queue[0]?.request_id, ids[0])
+
+  const ack0 = store.acknowledge(ROOM_ID, ids[0]!, t0 + 200 * 6_000 + 1_000)
+  assert.equal(ack0.ok, true)
+  if (ack0.ok) assert.equal(ack0.item.status, "acknowledged")
+
+  // Still full because r0 is acknowledged (still active)
+  const stillBlocked = store.createOrDedupe(
+    {
+      roomId: ROOM_ID,
+      requesterId: USER_A,
+      requesterName: "Peserta A",
+      requestId: req201,
+      segmentId: seg201,
+    },
+    t0 + 201 * 6_000
+  )
+  assert.equal(stillBlocked.kind, "queue_full")
+
+  // Closing r0 frees 1 slot by evicting closed history first; 201st request succeeds and r1 remains intact
+  const close0 = store.close(ROOM_ID, ids[0]!, t0 + 201 * 6_000 + 1_000)
+  assert.equal(close0.ok, true)
+
+  const accepted = store.createOrDedupe(
+    {
+      roomId: ROOM_ID,
+      requesterId: USER_A,
+      requesterName: "Peserta A",
+      requestId: req201,
+      segmentId: seg201,
+    },
+    t0 + 202 * 6_000
+  )
+  assert.equal(accepted.kind, "created")
+
+  const snapAfter = store.getSnapshotState(ROOM_ID, HOST_ID, true)
+  assert.equal(snapAfter.host_queue.length, 200)
+  assert.equal(snapAfter.host_queue[0]?.request_id, ids[1])
+  assert.equal(snapAfter.host_queue[199]?.request_id, req201)
+})

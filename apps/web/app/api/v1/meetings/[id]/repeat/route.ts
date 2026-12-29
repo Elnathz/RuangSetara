@@ -204,6 +204,14 @@ export async function POST(
       )
     }
 
+    if (outcome.kind === "queue_full") {
+      return apiError(
+        "CONFLICT",
+        "Antrean Minta Ulang aktif pada ruang ini sudah penuh (maksimal 200). Tunggu host menutup permintaan sebelumnya.",
+        { status: 409, retryable: true, requestId }
+      )
+    }
+
     return apiSuccess(
       {
         ...outcome.item,

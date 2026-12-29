@@ -35,6 +35,7 @@ export type CreateRepeatOutcome =
   | { kind: "deduped"; item: RepeatPublicItem }
   | { kind: "conflict" }
   | { kind: "cooldown"; retryAfterSeconds: number }
+  | { kind: "queue_full" }
 
 export type TransitionRepeatOutcome =
   | { ok: true; item: RepeatPublicItem }
@@ -128,6 +129,18 @@ export class SmartRepeatStore {
       return { kind: "cooldown", retryAfterSeconds: Math.ceil(retryMs / 1_000) }
     }
 
+    // Protect active (pending/acknowledged) items at capacity: evict oldest closed item first;
+    // if all 200 slots are active, reject cleanly without dropping any active request.
+    if (bucket.requests.length >= MAX_REQUESTS_PER_ROOM) {
+      const oldestClosedIndex = bucket.requests.findIndex(
+        (item) => item.status === "closed"
+      )
+      if (oldestClosedIndex === -1) {
+        return { kind: "queue_full" }
+      }
+      bucket.requests.splice(oldestClosedIndex, 1)
+    }
+
     const record: RepeatRequestRecord = {
       request_id: requestedId ?? randomUUID(),
       room_id: params.roomId,
@@ -144,9 +157,6 @@ export class SmartRepeatStore {
     }
 
     bucket.requests.push(record)
-    if (bucket.requests.length > MAX_REQUESTS_PER_ROOM) {
-      bucket.requests.splice(0, bucket.requests.length - MAX_REQUESTS_PER_ROOM)
-    }
     bucket.lastCreatedByUser.set(params.requesterId, nowMs)
 
     return { kind: "created", item: toPublicItem(record) }
@@ -265,4 +275,10 @@ export class SmartRepeatStore {
   }
 }
 
-export const smartRepeatStore = new SmartRepeatStore()
+const globalForRepeatStore = globalThis as typeof globalThis & {
+  __rsSmartRepeatStore?: SmartRepeatStore
+}
+
+export const smartRepeatStore =
+  globalForRepeatStore.__rsSmartRepeatStore ??
+  (globalForRepeatStore.__rsSmartRepeatStore = new SmartRepeatStore())
