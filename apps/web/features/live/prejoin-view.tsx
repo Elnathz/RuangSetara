@@ -457,6 +457,12 @@ export function PrejoinView({ code }: PrejoinViewProps) {
                 />
               ) : null}
 
+              <Alert
+                tone="info"
+                title="Mode pratinjau lokal"
+                description="Status ketersediaan dan jumlah peserta pada halaman ini masih berupa data pratinjau sampai sambungan server LiveKit & S2-06 aktif."
+              />
+
               {/* Personal accessibility card matching Figma 497:959 */}
               <div className="space-y-3 rounded-[20px] border border-[#eae4f0] bg-white p-5">
                 <div className="space-y-1">

@@ -2,7 +2,13 @@
 
 import Link from "next/link"
 import { useRouter } from "next/navigation"
-import { useState, useSyncExternalStore, type FormEvent } from "react"
+import {
+  useRef,
+  useState,
+  useSyncExternalStore,
+  type FormEvent,
+  type KeyboardEvent as ReactKeyboardEvent,
+} from "react"
 import { AppShell } from "@/components/layout/app-shell"
 import { Alert, EmptyState } from "@/components/ui"
 import {
@@ -18,11 +24,33 @@ import {
   generatePreviewMeetingCode,
   getPreviewMeetingsSnapshot,
   getServerPreviewMeetingsSnapshot,
+  isPreviewStorageDegraded,
   removePreviewMeeting,
   subscribePreviewMeetings,
 } from "@/features/live/preview-meetings-store"
 
 type ScheduleTab = "upcoming" | "history"
+
+function pickAvailableDraftCode(
+  seed: string,
+  meetings: ReadonlyArray<{ code: string }>
+): string {
+  const taken = new Set<string>(["RS7K4M2P", "RSWAIT01", "RSFULL10", "RS9N3T8Q"])
+  for (const item of meetings) {
+    taken.add(normalizeMeetingCode(item.code))
+  }
+  const normalizedSeed = normalizeMeetingCode(seed)
+  if (isValidMeetingCode(normalizedSeed) && !taken.has(normalizedSeed)) {
+    return normalizedSeed
+  }
+  for (let counter = 401; counter <= 9999; counter += 1) {
+    const candidate = `RS${String(counter).padStart(6, "2")}`
+    if (!taken.has(candidate)) {
+      return candidate
+    }
+  }
+  return `RS${String(meetings.length + 100001).slice(-6)}`
+}
 
 export function LiveEntryView() {
   const router = useRouter()
@@ -32,6 +60,8 @@ export function LiveEntryView() {
     getServerPreviewMeetingsSnapshot
   )
   const [activeTab, setActiveTab] = useState<ScheduleTab>("upcoming")
+  const tabRefs = useRef<Partial<Record<ScheduleTab, HTMLButtonElement | null>>>({})
+  const [storageWarning, setStorageWarning] = useState(false)
 
   // Schedule form state (matching Figma 535:1355 + FR-13 context_id)
   const [title, setTitle] = useState("")
@@ -46,11 +76,7 @@ export function LiveEntryView() {
   const [formNotice, setFormNotice] = useState<string | null>(null)
   const [copiedKey, setCopiedKey] = useState<string | null>(null)
 
-  const draftCode = meetings.some(
-    (item) => normalizeMeetingCode(item.code) === draftCodeSeed
-  )
-    ? `RS${String(meetings.length + 401).padStart(6, "2")}`
-    : draftCodeSeed
+  const draftCode = pickAvailableDraftCode(draftCodeSeed, meetings)
 
   // Quick join by code state
   const [joinCode, setJoinCode] = useState("")
@@ -60,6 +86,32 @@ export function LiveEntryView() {
   const historyMeetings = meetings.filter((item) => item.status === "Selesai")
   const visibleMeetings =
     activeTab === "upcoming" ? upcomingMeetings : historyMeetings
+  const quickStartMeeting =
+    upcomingMeetings.find((item) => item.status === "Berlangsung") ??
+    upcomingMeetings.find((item) => item.role === "Host") ??
+    null
+
+  function handleScheduleTabKeyDown(
+    event: ReactKeyboardEvent<HTMLButtonElement>,
+    currentIndex: number
+  ) {
+    const order: ScheduleTab[] = ["upcoming", "history"]
+    let nextIndex: number | null = null
+    if (event.key === "ArrowRight") {
+      nextIndex = (currentIndex + 1) % order.length
+    } else if (event.key === "ArrowLeft") {
+      nextIndex = (currentIndex - 1 + order.length) % order.length
+    } else if (event.key === "Home") {
+      nextIndex = 0
+    } else if (event.key === "End") {
+      nextIndex = order.length - 1
+    }
+    if (nextIndex === null) return
+    event.preventDefault()
+    const nextTab = order[nextIndex]
+    setActiveTab(nextTab)
+    tabRefs.current[nextTab]?.focus()
+  }
 
   function handleJoin(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
@@ -107,6 +159,7 @@ export function LiveEntryView() {
     })
 
     setActiveTab("upcoming")
+    setStorageWarning(isPreviewStorageDegraded())
     setTitle("")
     setDescription("")
     setContextId(DEFAULT_LEARNING_CONTEXT)
@@ -137,7 +190,7 @@ export function LiveEntryView() {
     <AppShell
       title="Jadwal & Riwayat Pertemuan"
       breadcrumb="RuangSetara Live / Jadwal & Riwayat"
-      activeNav="/live#jadwal"
+      hidePageHeader
     >
       <div id="jadwal" className="space-y-6">
         {/* Page Header matching Figma 535:1346 */}
@@ -151,22 +204,54 @@ export function LiveEntryView() {
             </p>
           </div>
 
-          <Link
-            href="/join/RS7K4M2P"
-            className="inline-flex min-h-11 items-center gap-2 rounded-full bg-[#9312aa] px-5 text-[13px] font-semibold text-white shadow-[0_2px_4px_0_rgba(147,18,170,0.08),0_6px_16px_-2px_rgba(147,18,170,0.16)] transition-colors hover:bg-[#7b0e8f]"
-          >
-            {/* eslint-disable-next-line @next/next/no-img-element */}
-            <img
-              src="/images/app/icon-plus.svg"
-              alt=""
-              aria-hidden="true"
-              width={16}
-              height={16}
-              className="h-4 w-4 shrink-0"
-            />
-            <span>Mulai sesi sekarang</span>
-          </Link>
+          {quickStartMeeting ? (
+            <Link
+              href={`/join/${encodeURIComponent(quickStartMeeting.code)}`}
+              className="inline-flex min-h-11 items-center gap-2 rounded-full bg-[#9312aa] px-5 text-[13px] font-semibold text-white shadow-[0_2px_4px_0_rgba(147,18,170,0.08),0_6px_16px_-2px_rgba(147,18,170,0.16)] transition-colors hover:bg-[#7b0e8f]"
+            >
+              {/* eslint-disable-next-line @next/next/no-img-element */}
+              <img
+                src="/images/app/icon-plus.svg"
+                alt=""
+                aria-hidden="true"
+                width={16}
+                height={16}
+                className="h-4 w-4 shrink-0"
+              />
+              <span>Mulai sesi sekarang</span>
+            </Link>
+          ) : (
+            <a
+              href="#schedule-title"
+              className="inline-flex min-h-11 items-center gap-2 rounded-full bg-[#9312aa] px-5 text-[13px] font-semibold text-white shadow-[0_2px_4px_0_rgba(147,18,170,0.08),0_6px_16px_-2px_rgba(147,18,170,0.16)] transition-colors hover:bg-[#7b0e8f]"
+            >
+              {/* eslint-disable-next-line @next/next/no-img-element */}
+              <img
+                src="/images/app/icon-plus.svg"
+                alt=""
+                aria-hidden="true"
+                width={16}
+                height={16}
+                className="h-4 w-4 shrink-0"
+              />
+              <span>Buat sesi baru</span>
+            </a>
+          )}
         </header>
+
+        <Alert
+          tone="info"
+          title="Mode pratinjau lokal RuangSetara Live"
+          description="Jadwal dan kode pertemuan di halaman ini disimpan sementara di browser Anda untuk verifikasi alur UI sebelum sambungan API pertemuan diaktifkan."
+        />
+
+        {storageWarning ? (
+          <Alert
+            tone="warning"
+            title="Penyimpanan lokal browser penuh"
+            description="Jadwal baru tetap tersedia di tab ini selama halaman terbuka, tetapi belum tersimpan permanen ke localStorage browser."
+          />
+        ) : null}
 
         {formNotice ? (
           <Alert tone="success" title="Pembaruan jadwal" description={formNotice} />
@@ -209,7 +294,7 @@ export function LiveEntryView() {
                     setTitle(event.target.value)
                     if (formError) setFormError(null)
                   }}
-                  className="min-h-11 w-full rounded-[12px] border border-transparent bg-[#f4f1f8] px-3.5 text-[13px] text-[#1e1e24] placeholder:text-[#6b6b76] focus:border-[#9312aa] focus:bg-white focus:outline-none"
+                  className="min-h-11 w-full rounded-[12px] border border-transparent bg-[#f4f1f8] px-3.5 text-[13px] text-[#1e1e24] placeholder:text-[#6b6b76] focus:border-[#9312aa] focus:bg-white focus-visible:outline-[3px] focus-visible:outline-offset-2 focus-visible:outline-[#9312aa]"
                 />
               </div>
 
@@ -227,7 +312,7 @@ export function LiveEntryView() {
                     required
                     value={date}
                     onChange={(event) => setDate(event.target.value)}
-                    className="min-h-11 w-full rounded-[12px] border border-transparent bg-[#f4f1f8] px-3.5 text-[13px] text-[#1e1e24] focus:border-[#9312aa] focus:bg-white focus:outline-none"
+                    className="min-h-11 w-full rounded-[12px] border border-transparent bg-[#f4f1f8] px-3.5 text-[13px] text-[#1e1e24] focus:border-[#9312aa] focus:bg-white focus-visible:outline-[3px] focus-visible:outline-offset-2 focus-visible:outline-[#9312aa]"
                   />
                 </div>
 
@@ -244,7 +329,7 @@ export function LiveEntryView() {
                     required
                     value={startTime}
                     onChange={(event) => setStartTime(event.target.value)}
-                    className="min-h-11 w-full rounded-[12px] border border-transparent bg-[#f4f1f8] px-3.5 text-[13px] text-[#1e1e24] focus:border-[#9312aa] focus:bg-white focus:outline-none"
+                    className="min-h-11 w-full rounded-[12px] border border-transparent bg-[#f4f1f8] px-3.5 text-[13px] text-[#1e1e24] focus:border-[#9312aa] focus:bg-white focus-visible:outline-[3px] focus-visible:outline-offset-2 focus-visible:outline-[#9312aa]"
                   />
                 </div>
               </div>
@@ -263,7 +348,7 @@ export function LiveEntryView() {
                   onChange={(event) =>
                     setContextId(event.target.value as LearningContextId)
                   }
-                  className="min-h-11 w-full rounded-[12px] border border-transparent bg-[#f4f1f8] px-3.5 text-[13px] text-[#1e1e24] focus:border-[#9312aa] focus:bg-white focus:outline-none"
+                  className="min-h-11 w-full rounded-[12px] border border-transparent bg-[#f4f1f8] px-3.5 text-[13px] text-[#1e1e24] focus:border-[#9312aa] focus:bg-white focus-visible:outline-[3px] focus-visible:outline-offset-2 focus-visible:outline-[#9312aa]"
                 >
                   {LEARNING_CONTEXT_OPTIONS.map((option) => (
                     <option key={option.id} value={option.id}>
@@ -289,7 +374,7 @@ export function LiveEntryView() {
                   placeholder="45 menit, membahas mencair, membeku, menguap."
                   value={description}
                   onChange={(event) => setDescription(event.target.value)}
-                  className="min-h-11 w-full rounded-[12px] border border-transparent bg-[#f4f1f8] px-3.5 text-[13px] text-[#1e1e24] placeholder:text-[#6b6b76] focus:border-[#9312aa] focus:bg-white focus:outline-none"
+                  className="min-h-11 w-full rounded-[12px] border border-transparent bg-[#f4f1f8] px-3.5 text-[13px] text-[#1e1e24] placeholder:text-[#6b6b76] focus:border-[#9312aa] focus:bg-white focus-visible:outline-[3px] focus-visible:outline-offset-2 focus-visible:outline-[#9312aa]"
                 />
               </div>
 
@@ -349,7 +434,7 @@ export function LiveEntryView() {
                     setJoinCode(event.target.value.toUpperCase())
                     if (joinError) setJoinError(null)
                   }}
-                  className="min-h-10 min-w-0 flex-1 rounded-full bg-[#f4f1f8] px-4 text-[13px] text-[#1e1e24] placeholder:text-[#6b6b76] focus:border focus:border-[#9312aa] focus:bg-white focus:outline-none"
+                  className="min-h-10 min-w-0 flex-1 rounded-full bg-[#f4f1f8] px-4 text-[13px] text-[#1e1e24] placeholder:text-[#6b6b76] focus:border focus:border-[#9312aa] focus:bg-white focus-visible:outline-[3px] focus-visible:outline-offset-2 focus-visible:outline-[#9312aa]"
                 />
                 <button
                   type="submit"
@@ -376,10 +461,17 @@ export function LiveEntryView() {
                 className="flex flex-wrap items-center gap-2"
               >
                 <button
+                  ref={(el) => {
+                    tabRefs.current.upcoming = el
+                  }}
                   type="button"
                   role="tab"
+                  id="schedule-tab-upcoming"
                   aria-selected={activeTab === "upcoming"}
+                  aria-controls="schedule-tabpanel-upcoming"
+                  tabIndex={activeTab === "upcoming" ? 0 : -1}
                   onClick={() => setActiveTab("upcoming")}
+                  onKeyDown={(event) => handleScheduleTabKeyDown(event, 0)}
                   className={[
                     "inline-flex min-h-9 items-center rounded-full px-3.5 text-[12px] font-semibold transition-colors",
                     activeTab === "upcoming"
@@ -390,10 +482,17 @@ export function LiveEntryView() {
                   Mendatang ({upcomingMeetings.length})
                 </button>
                 <button
+                  ref={(el) => {
+                    tabRefs.current.history = el
+                  }}
                   type="button"
                   role="tab"
+                  id="schedule-tab-history"
                   aria-selected={activeTab === "history"}
+                  aria-controls="schedule-tabpanel-history"
+                  tabIndex={activeTab === "history" ? 0 : -1}
                   onClick={() => setActiveTab("history")}
+                  onKeyDown={(event) => handleScheduleTabKeyDown(event, 1)}
                   className={[
                     "inline-flex min-h-9 items-center rounded-full px-3.5 text-[12px] font-semibold transition-colors",
                     activeTab === "history"
@@ -405,6 +504,19 @@ export function LiveEntryView() {
                 </button>
               </div>
 
+              <div
+                role="tabpanel"
+                id={
+                  activeTab === "upcoming"
+                    ? "schedule-tabpanel-upcoming"
+                    : "schedule-tabpanel-history"
+                }
+                aria-labelledby={
+                  activeTab === "upcoming"
+                    ? "schedule-tab-upcoming"
+                    : "schedule-tab-history"
+                }
+              >
               {visibleMeetings.length === 0 ? (
                 <EmptyState
                   title={
@@ -503,6 +615,7 @@ export function LiveEntryView() {
                   })}
                 </div>
               )}
+              </div>
             </section>
           </div>
         </div>

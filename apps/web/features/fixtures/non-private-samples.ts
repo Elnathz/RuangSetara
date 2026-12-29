@@ -54,7 +54,7 @@ export const FIXTURE_MEETINGS: FixtureMeeting[] = [
     title: "Tutorial Matematika: Bangun Datar",
     contextId: "math_bangun_datar",
     scheduleLabel: "Besok, 10.00 WIB",
-    role: "Host",
+    role: "Peserta",
     status: "Dijadwalkan",
     statusTone: "waiting",
     participantNote: "Menunggu host memulai sesi",
@@ -105,42 +105,5 @@ export const FIXTURE_STUDIO_ASSETS: FixtureStudioAsset[] = [
     status: "Gagal",
     statusTone: "error",
     note: "Gagal: ucapan tidak terdeteksi",
-  },
-]
-
-export const LIVE_STATUS_LEGEND: ReadonlyArray<{
-  label: string
-  tone: StatusTone
-  meaning: string
-}> = [
-  {
-    label: "Mendengarkan...",
-    tone: "processing",
-    meaning: "Sistem menerima ucapan pembicara aktif.",
-  },
-  {
-    label: "Menyusun isyarat...",
-    tone: "processing",
-    meaning: "Ucapan dikenali dan padanan gerak sedang disiapkan.",
-  },
-  {
-    label: "Menampilkan isyarat",
-    tone: "active",
-    meaning: "Avatar menampilkan padanan BISINDO yang tersedia.",
-  },
-  {
-    label: "Teks ditampilkan",
-    tone: "warning",
-    meaning: "Padanan isyarat belum tersedia, subtitle tetap tampil dan avatar netral.",
-  },
-  {
-    label: "Menunggu ucapan",
-    tone: "waiting",
-    meaning: "Tidak ada ucapan baru yang sedang diproses.",
-  },
-  {
-    label: "Terjemahan terganggu",
-    tone: "error",
-    meaning: "Layanan terjemahan bermasalah; suara, video, dan chat tetap dapat digunakan.",
   },
 ]

@@ -53,36 +53,6 @@ function sanitizeReturnTo(raw: string | null): string {
   }
 }
 
-function GoogleLogoMark() {
-  return (
-    <svg
-      width="18"
-      height="18"
-      viewBox="0 0 18 18"
-      fill="none"
-      aria-hidden="true"
-      className="h-[18px] w-[18px] shrink-0"
-    >
-      <path
-        d="M17.64 9.205c0-.639-.057-1.252-.164-1.841H9v3.481h4.844a4.14 4.14 0 0 1-1.796 2.716v2.259h2.908c1.702-1.567 2.684-3.875 2.684-6.615Z"
-        fill="#4285F4"
-      />
-      <path
-        d="M9 18c2.43 0 4.467-.806 5.956-2.18l-2.908-2.259c-.806.54-1.837.86-3.048.86-2.344 0-4.328-1.584-5.036-3.711H.957v2.332A8.997 8.997 0 0 0 9 18Z"
-        fill="#34A853"
-      />
-      <path
-        d="M3.964 10.71A5.41 5.41 0 0 1 3.682 9c0-.593.102-1.17.282-1.71V4.958H.957A8.996 8.996 0 0 0 0 9c0 1.452.348 2.827.957 4.042l3.007-2.332Z"
-        fill="#FBBC05"
-      />
-      <path
-        d="M9 3.58c1.321 0 2.508.454 3.44 1.345l2.582-2.58C13.463.891 11.426 0 9 0A8.997 8.997 0 0 0 .957 4.958L3.964 7.29C4.672 5.163 6.656 3.58 9 3.58Z"
-        fill="#EA4335"
-      />
-    </svg>
-  )
-}
-
 interface FieldErrors {
   name?: string
   email?: string
@@ -162,33 +132,20 @@ export function AuthForm({ mode }: AuthFormProps) {
     }
 
     setSubmitting(true)
-    // TODO(S2-06): Sambungkan ke POST /api/v1/auth/login dan POST /api/v1/auth/signup setelah S1-13 selesai.
+    // TODO(S2-06): Sambungkan ke POST /api/v1/auth/login dan POST /api/v1/auth/signup dari API S1-13.
     window.setTimeout(() => {
       setSubmitting(false)
       setStatusMessage({
         tone: "info",
         title: "Validasi formulir berhasil (pratinjau UI)",
         description:
-          "Layanan autentikasi Supabase sedang disiapkan pada WBS S1-13 dan akan dihubungkan di S2-06. Anda tetap dapat meninjau tampilan beranda sekarang.",
+          "Tampilan ini masih berada dalam mode pratinjau lokal sebelum penyambungan endpoint autentikasi email dan kata sandi pada tahap integrasi S2-06. Anda tetap dapat meninjau halaman beranda sekarang.",
       })
     }, 280)
   }
 
-  function handleGoogleAuth() {
-    setFieldErrors({})
-    // TODO(S2-06): Sambungkan ke OAuth Google Supabase Auth setelah konfigurasi provider S1-13 aktif.
-    setStatusMessage({
-      tone: "info",
-      title: isRegister
-        ? "Daftar dengan Google menunggu aktivasi server"
-        : "Masuk dengan Google menunggu aktivasi server",
-      description:
-        "Tautan OAuth Google akan aktif otomatis setelah konfigurasi Supabase Auth selesai di WBS S1-13 & S2-06. Sementara itu Anda dapat mencoba tampilan beranda.",
-    })
-  }
-
   const inputBaseClass =
-    "w-full min-h-12 rounded-[14px] bg-[#f4f1f8] px-4 py-3 text-[13px] text-[#1e1e24] placeholder:text-[#6b6b76] border border-transparent transition-colors focus:border-[#9312aa] focus:bg-white focus:outline-none"
+    "w-full min-h-12 rounded-[14px] bg-[#f4f1f8] px-4 py-3 text-[13px] text-[#1e1e24] placeholder:text-[#6b6b76] border border-transparent transition-colors focus:border-[#9312aa] focus:bg-white focus-visible:outline-[3px] focus-visible:outline-offset-2 focus-visible:outline-[#9312aa]"
 
   return (
     <section
@@ -263,29 +220,7 @@ export function AuthForm({ mode }: AuthFormProps) {
         />
       ) : null}
 
-      {/* Google OAuth button */}
-      <div className="space-y-4">
-        <button
-          type="button"
-          onClick={handleGoogleAuth}
-          className="inline-flex min-h-12 w-full items-center justify-center gap-2.5 rounded-full border border-[#e3dce9] bg-white px-5 text-[13px] font-semibold text-[#1e1e24] shadow-[0_2px_6px_rgba(36,18,54,0.04)] transition-colors hover:border-[#d0b6df] hover:bg-[#faf7fd]"
-        >
-          <GoogleLogoMark />
-          <span>
-            {isRegister ? "Daftar dengan Google" : "Masuk dengan Google"}
-          </span>
-        </button>
-
-        <div className="flex items-center gap-3" aria-hidden="true">
-          <span className="h-px flex-1 bg-[#eae4f0]" />
-          <span className="text-[11px] font-medium text-[#6b6b76]">
-            atau dengan email
-          </span>
-          <span className="h-px flex-1 bg-[#eae4f0]" />
-        </div>
-      </div>
-
-      {/* Email / Password form */}
+      {/* Email / Password form (P0 email + password auth per PRD §2.1.1 & S1-13) */}
       <form onSubmit={handleSubmit} noValidate className="flex flex-col gap-4">
         {isRegister ? (
           <div className="flex flex-col gap-1.5">
@@ -501,6 +436,22 @@ export function AuthForm({ mode }: AuthFormProps) {
               : "Masuk"}
         </button>
       </form>
+
+      {!isRegister ? (
+        <div className="rounded-[16px] border border-[#eae4f0] bg-[#faf8fc] px-4 py-3 text-[12px] leading-relaxed text-[#52525b]">
+          <p className="font-semibold text-[#1e1e24]">Kendala kata sandi?</p>
+          <p className="mt-0.5">
+            Pada rilis awal ini, bantuan pemulihan kata sandi ditangani langsung melalui dukungan tim di{" "}
+            <a
+              href="mailto:halo@ruangsetara.id"
+              className="font-semibold text-[#9312aa] underline underline-offset-2 hover:text-[#6f0d82]"
+            >
+              halo@ruangsetara.id
+            </a>
+            .
+          </p>
+        </div>
+      ) : null}
 
       {/* Bottom switch link matching Figma 502:989 */}
       <p className="text-center text-[12px] text-[#5f5f6b]">

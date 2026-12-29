@@ -44,10 +44,8 @@ import {
   CHAT_RATE_LIMIT_COUNT,
   CHAT_RATE_LIMIT_WINDOW_MS,
   getLearningContextMeta,
-  INITIAL_REPEAT_REQUESTS,
-  INITIAL_ROOM_CHAT,
+  getPreviewRoomSamples,
   INITIAL_ROOM_PARTICIPANTS,
-  INITIAL_ROOM_SEGMENTS,
   LIVE_STATUS_META,
   MAX_CHAT_LENGTH,
   MAX_LIVE_PARTICIPANTS,
@@ -61,6 +59,7 @@ import {
 import {
   getPreviewMeetingsSnapshot,
   getServerPreviewMeetingsSnapshot,
+  markPreviewMeetingEnded,
   resolvePreviewMeeting,
   subscribePreviewMeetings,
 } from "@/features/live/preview-meetings-store"
@@ -117,6 +116,10 @@ export function LiveRoomView({
     () => getLearningContextMeta(meetingMeta.contextId),
     [meetingMeta.contextId]
   )
+  const previewSamples = useMemo(
+    () => getPreviewRoomSamples(meetingMeta.contextId),
+    [meetingMeta.contextId]
+  )
 
   const prefs = useSyncExternalStore(
     subscribePreferences,
@@ -128,22 +131,29 @@ export function LiveRoomView({
   const [connectionState, setConnectionState] =
     useState<LiveConnectionState>("connected")
   const [translationStatus, setTranslationStatus] =
-    useState<LiveTranslationStatus>("signing")
+    useState<LiveTranslationStatus>("idle")
   const [participants, setParticipants] = useState<LiveParticipant[]>(() =>
     INITIAL_ROOM_PARTICIPANTS.map((p) =>
       p.isSelf ? { ...p, role: initialRole } : p
     )
   )
-  const [activeSegment] = useState(INITIAL_ROOM_SEGMENTS[0])
-  const [chatMessages, setChatMessages] =
-    useState<LiveChatMessage[]>(INITIAL_ROOM_CHAT)
+  const activeSegment = previewSamples.segment
+  const [sampleContextId, setSampleContextId] = useState(meetingMeta.contextId)
+  const [chatMessages, setChatMessages] = useState<LiveChatMessage[]>(
+    () => previewSamples.chat
+  )
   const [chatDraft, setChatDraft] = useState("")
   const [chatError, setChatError] = useState<string | null>(null)
   const chatTimestampsRef = useRef<number[]>([])
 
   const [repeatRequests, setRepeatRequests] = useState<LiveRepeatRequest[]>(
-    INITIAL_REPEAT_REQUESTS
+    () => previewSamples.repeatRequests
   )
+  if (sampleContextId !== meetingMeta.contextId) {
+    setSampleContextId(meetingMeta.contextId)
+    setChatMessages(previewSamples.chat)
+    setRepeatRequests(previewSamples.repeatRequests)
+  }
   const [liveAnnouncement, setLiveAnnouncement] = useState<string | null>(null)
 
   const [sidePanelOpen, setSidePanelOpen] = useState(true)
@@ -417,6 +427,7 @@ export function LiveRoomView({
 
   function handleEndForAll() {
     media.stopAllMedia()
+    markPreviewMeetingEnded(meetingMeta.code)
     setEndDialogOpen(false)
     setSessionEnded(true)
   }
@@ -542,7 +553,7 @@ export function LiveRoomView({
               className={[
                 "inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-[11px] font-bold",
                 connectionState === "connected"
-                  ? "bg-[#fee2e2] text-[#b91c1c]"
+                  ? "bg-[#f8dcff] text-[#6f0d82]"
                   : connectionState === "reconnecting"
                     ? "bg-[#fef3c7] text-[#92400e]"
                     : "bg-[#fee2e2] text-[#991b1b]",
@@ -553,7 +564,7 @@ export function LiveRoomView({
                 className={[
                   "h-2 w-2 rounded-full",
                   connectionState === "connected"
-                    ? "bg-[#dc2626]"
+                    ? "bg-[#9312aa]"
                     : connectionState === "reconnecting"
                       ? "bg-[#d97706]"
                       : "bg-[#991b1b]",
@@ -561,12 +572,16 @@ export function LiveRoomView({
               />
               <span>
                 {connectionState === "connected"
-                  ? "Langsung"
+                  ? "Pratinjau lokal"
                   : connectionState === "reconnecting"
                     ? "Menyambung..."
                     : "Terputus"}
               </span>
             </span>
+
+            {!avatarEnabled ? (
+              <StatusBadge tone={statusMeta.tone} label={statusMeta.label} />
+            ) : null}
 
             <button
               type="button"
@@ -751,11 +766,11 @@ export function LiveRoomView({
                   className="absolute inset-0 h-full w-full scale-x-[-1] object-cover"
                 />
               ) : (
-                /* Clean white presentation slide stage matching Figma 497:1012 */
+                /* Honest local preview stage when neither screen share nor camera is active */
                 <div className="flex h-full w-full flex-col justify-between bg-white p-5 text-[#1e1e24] sm:p-7">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <span className="rounded-full bg-[#f4f1f8] px-3 py-1 text-[11px] font-semibold text-[#52525b]">
-                      Layar dibagikan: {meetingMeta.hostName}
+                      Pratinjau area materi (belum berbagi layar)
                     </span>
                     <span className="rounded-full bg-[#f8dcff] px-3 py-1 text-[11px] font-bold text-[#6f0d82]">
                       {contextMeta.label}
@@ -792,8 +807,10 @@ export function LiveRoomView({
                       </div>
                     ) : null}
 
-                    <p className="text-[13px] font-semibold text-[#9312aa]">
-                      {activeSegment.text_id}
+                    <p className="text-[13px] font-semibold text-[#6f0d82]">
+                      {translationStatus === "idle"
+                        ? "Mode pratinjau lokal · Belum ada ucapan aktif. Buka 'Uji kondisi' untuk mensimulasikan subtitle & status terjemahan."
+                        : `Contoh pratinjau (${contextMeta.shortLabel}): ${activeSegment.text_id}`}
                     </p>
                   </div>
 
@@ -896,11 +913,11 @@ export function LiveRoomView({
                   label={statusMeta.label}
                 />
                 <span className="text-[11px] font-semibold text-[#cfc6d8]">
-                  VRM 3D
+                  Slot VRM 3D (S1-16)
                 </span>
               </div>
 
-              {/* Main 3D Avatar Viewport (stretches cleanly to full column height, zero overflow) */}
+              {/* Honest S1-16 VRM slot placeholder until PR #19 & S2-12 are mounted */}
               <div
                 data-vrm-model={activeVrmFile}
                 className="flex min-h-[240px] flex-1 flex-col items-center justify-center gap-3 rounded-[16px] bg-[#1b1822] p-5 text-center lg:min-h-0"
@@ -916,10 +933,10 @@ export function LiveRoomView({
                   <p className="text-[14px] font-bold text-white">
                     {translationStatus === "disrupted"
                       ? "Visual isyarat terganggu"
-                      : translationStatus === "text_only" ||
-                          translationStatus === "idle"
-                        ? `Avatar 3D Netral (${activeVrmLabel})`
-                        : `Avatar 3D Aktif (${activeVrmLabel})`}
+                      : "Slot pemutar avatar 3D VRM (S1-16)"}
+                  </p>
+                  <p className="text-[11px] font-semibold text-[#f8dcff]">
+                    Model terpilih: {activeVrmLabel} · Mode pratinjau lokal
                   </p>
                   <p className="max-w-[230px] text-[12px] leading-relaxed text-[#cfc6d8]">
                     {statusMeta.helper}
@@ -1482,8 +1499,8 @@ export function LiveRoomView({
           </button>
         </div>
 
-        {/* Desktop Centered Google Meet Dock matching Figma 497:1012 */}
-        <div className="mx-auto hidden h-[70px] max-w-[1600px] items-center justify-center gap-2.5 px-5 md:flex">
+        {/* Desktop & Tablet Centered Control Dock (wraps cleanly at 768px-1020px with zero clipping) */}
+        <div className="mx-auto hidden min-h-[70px] max-w-[1600px] flex-wrap items-center justify-center gap-2 px-3 py-2.5 md:flex lg:gap-2.5 lg:px-5">
           <button
             type="button"
             aria-pressed={media.micEnabled}
@@ -1492,7 +1509,7 @@ export function LiveRoomView({
             }
             onClick={() => void media.toggleMic()}
             className={[
-              "flex h-[44px] w-[44px] items-center justify-center rounded-full transition-colors",
+              "flex h-[44px] w-[44px] shrink-0 items-center justify-center rounded-full transition-colors",
               media.micEnabled
                 ? "bg-[#9312aa] text-white hover:bg-[#7b0f8f]"
                 : "bg-white text-[#1e1e24] hover:bg-[#f4eff6]",
@@ -1513,7 +1530,7 @@ export function LiveRoomView({
             }
             onClick={() => void media.toggleCamera()}
             className={[
-              "flex h-[44px] w-[44px] items-center justify-center rounded-full transition-colors",
+              "flex h-[44px] w-[44px] shrink-0 items-center justify-center rounded-full transition-colors",
               media.cameraEnabled
                 ? "bg-[#9312aa] text-white hover:bg-[#7b0f8f]"
                 : "bg-[#262130] text-white hover:bg-[#352e42]",
@@ -1531,7 +1548,7 @@ export function LiveRoomView({
             aria-pressed={Boolean(media.screenStream)}
             onClick={() => void media.toggleScreenShare()}
             className={[
-              "inline-flex min-h-[42px] items-center gap-2 rounded-full px-4 text-[13px] font-semibold transition-colors",
+              "inline-flex min-h-[42px] shrink-0 items-center gap-1.5 rounded-full px-3 text-[12px] font-semibold transition-colors lg:gap-2 lg:px-4 lg:text-[13px]",
               media.screenStream
                 ? "bg-[#9312aa] text-white hover:bg-[#7b0f8f]"
                 : "bg-[#262130] text-white hover:bg-[#352e42]",
@@ -1548,7 +1565,7 @@ export function LiveRoomView({
             aria-pressed={selfHandRaised}
             onClick={handleToggleHand}
             className={[
-              "inline-flex min-h-[42px] items-center gap-2 rounded-full px-4 text-[13px] font-semibold transition-colors",
+              "inline-flex min-h-[42px] shrink-0 items-center gap-1.5 rounded-full px-3 text-[12px] font-semibold transition-colors lg:gap-2 lg:px-4 lg:text-[13px]",
               selfHandRaised
                 ? "bg-[#fdfb95] text-[#1e1e24]"
                 : "bg-[#262130] text-white hover:bg-[#352e42]",
@@ -1563,7 +1580,7 @@ export function LiveRoomView({
           <button
             type="button"
             onClick={handleSendRepeatRequest}
-            className="inline-flex min-h-[42px] items-center gap-2 rounded-full bg-[#fdfb95] px-4 text-[13px] font-bold text-[#1e1e24] transition-colors hover:bg-[#fcf874]"
+            className="inline-flex min-h-[42px] shrink-0 items-center gap-1.5 rounded-full bg-[#fdfb95] px-3 text-[12px] font-bold text-[#1e1e24] transition-colors hover:bg-[#fcf874] lg:gap-2 lg:px-4 lg:text-[13px]"
           >
             <RepeatHandIcon className="h-4 w-4" />
             <span>Minta Ulang</span>
@@ -1576,7 +1593,7 @@ export function LiveRoomView({
               updateVisualPreference({ captionsEnabled: !captionsEnabled })
             }
             className={[
-              "inline-flex min-h-[42px] items-center gap-1.5 rounded-full px-4 text-[13px] font-bold transition-colors",
+              "inline-flex min-h-[42px] shrink-0 items-center gap-1.5 rounded-full px-3 text-[12px] font-bold transition-colors lg:px-4 lg:text-[13px]",
               captionsEnabled
                 ? "bg-[#f8dcff] text-[#6f0d82] hover:bg-[#f2c6ff]"
                 : "bg-[#262130] text-[#e6deed] hover:bg-[#352e42]",
@@ -1593,7 +1610,7 @@ export function LiveRoomView({
               updateVisualPreference({ avatarEnabled: !avatarEnabled })
             }
             className={[
-              "inline-flex min-h-[42px] items-center gap-1.5 rounded-full px-4 text-[13px] font-bold transition-colors",
+              "inline-flex min-h-[42px] shrink-0 items-center gap-1.5 rounded-full px-3 text-[12px] font-bold transition-colors lg:px-4 lg:text-[13px]",
               avatarEnabled
                 ? "bg-[#f8dcff] text-[#6f0d82] hover:bg-[#f2c6ff]"
                 : "bg-[#262130] text-[#e6deed] hover:bg-[#352e42]",
@@ -1608,7 +1625,7 @@ export function LiveRoomView({
             aria-expanded={sidePanelOpen}
             onClick={() => setSidePanelOpen((prev) => !prev)}
             className={[
-              "inline-flex min-h-[42px] items-center gap-1.5 rounded-full px-4 text-[13px] font-semibold transition-colors",
+              "inline-flex min-h-[42px] shrink-0 items-center gap-1.5 rounded-full px-3 text-[12px] font-semibold transition-colors lg:px-4 lg:text-[13px]",
               sidePanelOpen
                 ? "bg-[#342c44] text-white ring-1 ring-[#7c5699]"
                 : "bg-[#262130] text-[#e6deed] hover:bg-[#352e42]",
@@ -1627,7 +1644,7 @@ export function LiveRoomView({
                 handleLeaveOnly()
               }
             }}
-            className="inline-flex min-h-[42px] items-center gap-2 rounded-full bg-[#dc2626] px-5 text-[13px] font-bold text-white transition-colors hover:bg-[#b91c1c]"
+            className="inline-flex min-h-[42px] shrink-0 items-center gap-1.5 rounded-full bg-[#dc2626] px-4 text-[12px] font-bold text-white transition-colors hover:bg-[#b91c1c] lg:gap-2 lg:px-5 lg:text-[13px]"
           >
             <PhoneOffIcon className="h-4 w-4" />
             <span>{role === "host" ? "Keluar Panggilan" : "Keluar"}</span>

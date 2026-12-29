@@ -23,6 +23,7 @@ import {
   createPreviewMeeting,
   getPreviewMeetingsSnapshot,
   getServerPreviewMeetingsSnapshot,
+  isPreviewStorageDegraded,
   subscribePreviewMeetings,
 } from "@/features/live/preview-meetings-store"
 
@@ -48,6 +49,7 @@ export function DashboardView() {
     DEFAULT_LEARNING_CONTEXT
   )
   const [titleError, setTitleError] = useState<string | undefined>()
+  const [storageWarning, setStorageWarning] = useState(false)
 
   const firstName =
     (prefs.displayName || "Pengguna").trim().split(/\s+/)[0] || "Pengguna"
@@ -90,6 +92,7 @@ export function DashboardView() {
       status: "Berlangsung",
       participantNote: "1/10 peserta · Siap dibuka",
     })
+    setStorageWarning(isPreviewStorageDegraded())
     setNewTitle("")
     setNewContextId(DEFAULT_LEARNING_CONTEXT)
     setTitleError(undefined)
@@ -100,6 +103,7 @@ export function DashboardView() {
     <AppShell
       title="Beranda"
       breadcrumb="Beranda"
+      hidePageHeader
       activeNav="/dashboard"
       actions={
         <button
@@ -168,7 +172,7 @@ export function DashboardView() {
               </div>
 
               <form onSubmit={handleJoinSubmit} noValidate className="space-y-2">
-                <div className="flex items-center gap-2 rounded-full bg-white py-1.5 pr-2 pl-4 shadow-[0_2px_6px_rgba(36,18,54,0.04)]">
+                <div className="flex items-center gap-2 rounded-full bg-white py-1.5 pr-2 pl-4 shadow-[0_2px_6px_rgba(36,18,54,0.04)] focus-within:ring-[3px] focus-within:ring-[#9312aa] focus-within:ring-offset-2">
                   <label htmlFor="dashboard-join-code" className="sr-only">
                     Masukkan kode pertemuan
                   </label>
@@ -377,7 +381,7 @@ export function DashboardView() {
                 const badgeClass = isReady
                   ? "bg-[#dcfce7] text-[#15803d]"
                   : isFailed
-                    ? "bg-[#fee2e2] text-[#dc2626]"
+                    ? "bg-[#fee2e2] text-[#b91c1c]"
                     : "bg-[#dbeafe] text-[#1d4ed8]"
 
                 return (
@@ -420,6 +424,14 @@ export function DashboardView() {
             </div>
           </div>
         </section>
+
+        {storageWarning ? (
+          <Alert
+            tone="warning"
+            title="Penyimpanan lokal browser penuh"
+            description="Sesi yang baru dibuat tetap tersimpan di tab ini selama halaman terbuka, tetapi belum tersimpan permanen ke localStorage browser."
+          />
+        ) : null}
 
         <Alert
           tone="info"
@@ -492,7 +504,7 @@ export function DashboardView() {
               onChange={(event) =>
                 setNewContextId(event.target.value as LearningContextId)
               }
-              className="min-h-11 w-full rounded-xl border border-[#d6d0dc] bg-[#f4f1f8] px-3.5 text-sm text-[#1e1e24] focus:border-[#9312aa] focus:bg-white focus:outline-none"
+              className="min-h-11 w-full rounded-xl border border-[#d6d0dc] bg-[#f4f1f8] px-3.5 text-sm text-[#1e1e24] focus:border-[#9312aa] focus:bg-white focus-visible:outline-[3px] focus-visible:outline-offset-2 focus-visible:outline-[#9312aa]"
             >
               {LEARNING_CONTEXT_OPTIONS.map((opt) => (
                 <option key={opt.id} value={opt.id}>

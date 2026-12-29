@@ -26,15 +26,20 @@ registerHooks({
   },
 })
 
-const { LEARNING_CONTEXT_OPTIONS, getLearningContextMeta } = await import(
-  "../features/live/contracts.ts"
-)
+const {
+  LEARNING_CONTEXT_OPTIONS,
+  getLearningContextMeta,
+  getPreviewRoomSamples,
+} = await import("../features/live/contracts.ts")
 const {
   createPreviewMeeting,
   getPreviewMeetingsSnapshot,
+  isPreviewStorageDegraded,
+  markPreviewMeetingEnded,
   removePreviewMeeting,
   resetPreviewMeetingsStoreForTests,
   resolvePreviewMeeting,
+  subscribePreviewMeetings,
 } = await import("../features/live/preview-meetings-store.ts")
 
 const TEST_CASES = [
@@ -221,6 +226,7 @@ test("localStorage quota failure preserves newly created db_basic session in mem
     const list = getPreviewMeetingsSnapshot()
     assert.ok(list.some((m) => m.code === "RSABCDE2" && m.contextId === "db_basic"))
     assert.ok(list.some((m) => m.code === "RSABCDE1" && m.contextId === "ipa_wujud"))
+    assert.equal(isPreviewStorageDegraded(), true)
   } finally {
     resetPreviewMeetingsStoreForTests()
     if (prevWindow === undefined) {
@@ -229,4 +235,143 @@ test("localStorage quota failure preserves newly created db_basic session in mem
       globalThis.window = prevWindow
     }
   }
+})
+
+test("cross-tab storage clear resets memoryFallback when clean, while quota-degraded tab preserves unsaved session", () => {
+  const prevWindow = globalThis.window
+  const storageMap = new Map()
+  const listeners = new Map()
+  let failWrites = false
+
+  globalThis.window = {
+    localStorage: {
+      getItem(key) {
+        return storageMap.has(key) ? storageMap.get(key) : null
+      },
+      setItem(key, value) {
+        if (failWrites) throw new Error("QuotaExceededError")
+        storageMap.set(key, String(value))
+      },
+      removeItem(key) {
+        storageMap.delete(key)
+      },
+    },
+    addEventListener(type, fn) {
+      if (!listeners.has(type)) listeners.set(type, new Set())
+      listeners.get(type).add(fn)
+    },
+    removeEventListener(type, fn) {
+      listeners.get(type)?.delete(fn)
+    },
+    dispatchEvent(event) {
+      for (const fn of listeners.get(event.type) ?? []) {
+        fn(event)
+      }
+      return true
+    },
+  }
+
+  try {
+    resetPreviewMeetingsStoreForTests()
+    let notified = 0
+    const unsub = subscribePreviewMeetings(() => {
+      notified += 1
+    })
+
+    createPreviewMeeting({
+      code: "RSDB0001",
+      title: "Sesi Basis Data Tab 1",
+      contextId: "db_basic",
+      scheduleLabel: "Hari ini",
+    })
+    assert.equal(resolvePreviewMeeting("RSDB0001").contextId, "db_basic")
+
+    // Another tab calls localStorage.clear() -> event.key === null
+    storageMap.clear()
+    for (const fn of listeners.get("storage") ?? []) {
+      fn({ key: null, newValue: null })
+    }
+    assert.ok(notified >= 1)
+    assert.equal(
+      getPreviewMeetingsSnapshot().some((m) => m.code === "RSDB0001"),
+      false
+    )
+
+    // Now simulate quota failure on Tab 1, then another tab writes to localStorage
+    failWrites = true
+    createPreviewMeeting({
+      code: "RSDB0002",
+      title: "Sesi Basis Data Belum Tersimpan",
+      contextId: "db_basic",
+      scheduleLabel: "Hari ini",
+    })
+    assert.equal(isPreviewStorageDegraded(), true)
+
+    storageMap.set(
+      "ruangsetara.s2_06.preview_meetings.v1",
+      JSON.stringify([
+        {
+          id: "rsipa001",
+          code: "RSIPA001",
+          title: "Sesi Tab Lain",
+          contextId: "ipa_wujud",
+          scheduleLabel: "Hari ini",
+          role: "Host",
+          status: "Berlangsung",
+          statusTone: "active",
+          participantNote: "1/10 peserta",
+        },
+      ])
+    )
+    for (const fn of listeners.get("storage") ?? []) {
+      fn({
+        key: "ruangsetara.s2_06.preview_meetings.v1",
+        newValue: storageMap.get("ruangsetara.s2_06.preview_meetings.v1"),
+      })
+    }
+
+    // Tab 1's unsaved session must survive the cross-tab storage event
+    assert.equal(isPreviewStorageDegraded(), true)
+    assert.equal(resolvePreviewMeeting("RSDB0002").contextId, "db_basic")
+
+    unsub()
+  } finally {
+    resetPreviewMeetingsStoreForTests()
+    if (prevWindow === undefined) {
+      delete globalThis.window
+    } else {
+      globalThis.window = prevWindow
+    }
+  }
+})
+
+test("markPreviewMeetingEnded marks active meeting as Selesai and ended", () => {
+  resetPreviewMeetingsStoreForTests()
+  const created = createPreviewMeeting({
+    code: "RSEND001",
+    title: "Sesi Uji Akhiri",
+    contextId: "math_bangun_datar",
+    scheduleLabel: "Hari ini",
+    status: "Berlangsung",
+  })
+
+  assert.equal(resolvePreviewMeeting(created.code).availability, "active")
+  markPreviewMeetingEnded(created.code)
+  assert.equal(resolvePreviewMeeting(created.code).availability, "ended")
+  assert.equal(
+    getPreviewMeetingsSnapshot().find((m) => m.code === "RSEND001")?.status,
+    "Selesai"
+  )
+})
+
+test("getPreviewRoomSamples returns context-matched preview text without leaking IPA to db_basic or math_bangun_datar", () => {
+  const dbSample = getPreviewRoomSamples("db_basic")
+  const mathSample = getPreviewRoomSamples("math_bangun_datar")
+  const ipaSample = getPreviewRoomSamples("ipa_wujud")
+
+  assert.equal(dbSample.segment.text_id.toLowerCase().includes("mencair"), false)
+  assert.equal(mathSample.segment.text_id.toLowerCase().includes("mencair"), false)
+  assert.ok(dbSample.segment.text_id.toLowerCase().includes("kunci utama"))
+  assert.ok(mathSample.segment.text_id.toLowerCase().includes("persegi"))
+  assert.ok(ipaSample.segment.text_id.toLowerCase().includes("mencair"))
 })

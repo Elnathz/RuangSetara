@@ -314,62 +314,213 @@ export const INITIAL_ROOM_PARTICIPANTS: LiveParticipant[] = [
   },
 ]
 
-export const INITIAL_ROOM_SEGMENTS: LiveCaptionSegment[] = [
-  {
-    segment_id: "00000000-0000-4000-8000-000000000201",
-    seq: 41,
-    text_id: "Mencair adalah perubahan benda padat menjadi cair saat dipanaskan.",
-    spoken_end_at: "2027-01-03T02:00:00Z",
-    speaker_id: "self-user",
-    speaker_name: "Anda (Pengajar Contoh)",
-    speaker_epoch: 1,
-    mode: "supported",
-    animation_plan: {
+export interface PreviewRoomSamples {
+  segment: LiveCaptionSegment
+  chat: LiveChatMessage[]
+  repeatRequests: LiveRepeatRequest[]
+}
+
+const CONTEXT_PREVIEW_SAMPLES: Record<LearningContextId, PreviewRoomSamples> = {
+  ipa_wujud: {
+    segment: {
       segment_id: "00000000-0000-4000-8000-000000000201",
-      library_version: "rs-fixture-1",
-      rig_version: "rs-humanoid-v1",
-      starts_at: "2027-01-03T02:00:01Z",
-      expires_at: "2027-01-03T02:00:08Z",
-      cues: [
-        {
-          clip_id: "fixture_mari_belajar",
-          at_ms: 0,
-          duration_ms: 1300,
-          transition_ms: 100,
-        },
-      ],
+      seq: 41,
+      text_id: "Mencair adalah perubahan benda padat menjadi cair saat dipanaskan.",
+      spoken_end_at: "2027-01-03T02:00:00Z",
+      speaker_id: "self-user",
+      speaker_name: "Anda (Pengajar Contoh)",
+      speaker_epoch: 1,
+      mode: "supported",
+      animation_plan: {
+        segment_id: "00000000-0000-4000-8000-000000000201",
+        library_version: "rs-fixture-1",
+        rig_version: "rs-humanoid-v1",
+        starts_at: "2027-01-03T02:00:01Z",
+        expires_at: "2027-01-03T02:00:08Z",
+        cues: [
+          {
+            clip_id: "fixture_mari_belajar",
+            at_ms: 0,
+            duration_ms: 1300,
+            transition_ms: 100,
+          },
+        ],
+      },
     },
+    chat: [
+      {
+        id: "chat-ipa-1",
+        senderId: "participant-02",
+        senderName: "Peserta Contoh 1",
+        senderRole: "participant",
+        text: "Apakah es batu yang dibiarkan di meja termasuk contoh mencair?",
+        sentAtLabel: "09.12",
+      },
+      {
+        id: "chat-ipa-2",
+        senderId: "self-user",
+        senderName: "Anda (Pengajar Contoh)",
+        senderRole: "host",
+        text: "Iya tepat sekali, kita bahas perubahannya sekarang.",
+        sentAtLabel: "09.13",
+      },
+    ],
+    repeatRequests: [
+      {
+        requestId: "rep-ipa-1",
+        requesterId: "participant-03",
+        requesterName: "Peserta Contoh 2",
+        segmentId: "00000000-0000-4000-8000-000000000201",
+        contextText: "Mencair adalah perubahan benda padat menjadi cair saat dipanaskan.",
+        speakerName: "Anda (Pengajar Contoh)",
+        createdAtLabel: "09.14",
+        status: "pending",
+      },
+    ],
   },
+  math_bangun_datar: {
+    segment: {
+      segment_id: "00000000-0000-4000-8000-000000000202",
+      seq: 41,
+      text_id: "Keliling persegi dihitung dengan menjumlahkan keempat sisi yang sama panjang.",
+      spoken_end_at: "2027-01-03T02:00:00Z",
+      speaker_id: "self-user",
+      speaker_name: "Anda (Pengajar Contoh)",
+      speaker_epoch: 1,
+      mode: "supported",
+      animation_plan: null,
+    },
+    chat: [
+      {
+        id: "chat-math-1",
+        senderId: "participant-02",
+        senderName: "Peserta Contoh 1",
+        senderRole: "participant",
+        text: "Jika panjang sisi persegi 6 cm, berarti kelilingnya 24 cm ya?",
+        sentAtLabel: "10.05",
+      },
+      {
+        id: "chat-math-2",
+        senderId: "self-user",
+        senderName: "Anda (Pengajar Contoh)",
+        senderRole: "host",
+        text: "Benar, empat kali enam sama dengan 24 cm.",
+        sentAtLabel: "10.06",
+      },
+    ],
+    repeatRequests: [
+      {
+        requestId: "rep-math-1",
+        requesterId: "participant-03",
+        requesterName: "Peserta Contoh 2",
+        segmentId: "00000000-0000-4000-8000-000000000202",
+        contextText: "Keliling persegi dihitung dengan menjumlahkan keempat sisi yang sama panjang.",
+        speakerName: "Anda (Pengajar Contoh)",
+        createdAtLabel: "10.07",
+        status: "pending",
+      },
+    ],
+  },
+  db_basic: {
+    segment: {
+      segment_id: "00000000-0000-4000-8000-000000000203",
+      seq: 41,
+      text_id: "Kunci utama dipakai untuk membedakan setiap baris data secara unik di dalam tabel.",
+      spoken_end_at: "2027-01-03T02:00:00Z",
+      speaker_id: "self-user",
+      speaker_name: "Anda (Pengajar Contoh)",
+      speaker_epoch: 1,
+      mode: "supported",
+      animation_plan: null,
+    },
+    chat: [
+      {
+        id: "chat-db-1",
+        senderId: "participant-02",
+        senderName: "Peserta Contoh 1",
+        senderRole: "participant",
+        text: "Apakah kunci asing selalu merujuk ke kunci utama pada tabel lain?",
+        sentAtLabel: "13.10",
+      },
+      {
+        id: "chat-db-2",
+        senderId: "self-user",
+        senderName: "Anda (Pengajar Contoh)",
+        senderRole: "host",
+        text: "Ya, kunci asing menghubungkan relasi antartabel agar data tetap konsisten.",
+        sentAtLabel: "13.11",
+      },
+    ],
+    repeatRequests: [
+      {
+        requestId: "rep-db-1",
+        requesterId: "participant-03",
+        requesterName: "Peserta Contoh 2",
+        segmentId: "00000000-0000-4000-8000-000000000203",
+        contextText: "Kunci utama dipakai untuk membedakan setiap baris data secara unik di dalam tabel.",
+        speakerName: "Anda (Pengajar Contoh)",
+        createdAtLabel: "13.12",
+        status: "pending",
+      },
+    ],
+  },
+  general: {
+    segment: {
+      segment_id: "00000000-0000-4000-8000-000000000204",
+      seq: 41,
+      text_id: "Selamat datang di kelas hari ini, silakan ajukan pertanyaan lewat diskusi atau tombol Minta Ulang.",
+      spoken_end_at: "2027-01-03T02:00:00Z",
+      speaker_id: "self-user",
+      speaker_name: "Anda (Pengajar Contoh)",
+      speaker_epoch: 1,
+      mode: "supported",
+      animation_plan: null,
+    },
+    chat: [
+      {
+        id: "chat-gen-1",
+        senderId: "participant-02",
+        senderName: "Peserta Contoh 1",
+        senderRole: "participant",
+        text: "Halo semua, subtitle di layar saya sudah terbaca jelas.",
+        sentAtLabel: "08.05",
+      },
+      {
+        id: "chat-gen-2",
+        senderId: "self-user",
+        senderName: "Anda (Pengajar Contoh)",
+        senderRole: "host",
+        text: "Terima kasih konfirmasinya, kita mulai materinya perlahan ya.",
+        sentAtLabel: "08.06",
+      },
+    ],
+    repeatRequests: [
+      {
+        requestId: "rep-gen-1",
+        requesterId: "participant-03",
+        requesterName: "Peserta Contoh 2",
+        segmentId: "00000000-0000-4000-8000-000000000204",
+        contextText: "Selamat datang di kelas hari ini, silakan ajukan pertanyaan lewat diskusi atau tombol Minta Ulang.",
+        speakerName: "Anda (Pengajar Contoh)",
+        createdAtLabel: "08.07",
+        status: "pending",
+      },
+    ],
+  },
+}
+
+export function getPreviewRoomSamples(
+  contextId: LearningContextId
+): PreviewRoomSamples {
+  return CONTEXT_PREVIEW_SAMPLES[contextId] ?? CONTEXT_PREVIEW_SAMPLES.general
+}
+
+export const INITIAL_ROOM_SEGMENTS: LiveCaptionSegment[] = [
+  CONTEXT_PREVIEW_SAMPLES.ipa_wujud.segment,
 ]
 
-export const INITIAL_ROOM_CHAT: LiveChatMessage[] = [
-  {
-    id: "chat-fixture-1",
-    senderId: "participant-02",
-    senderName: "Peserta Contoh 1",
-    senderRole: "participant",
-    text: "Bu, apakah es batu yang dibiarkan di meja termasuk mencair?",
-    sentAtLabel: "09.12",
-  },
-  {
-    id: "chat-fixture-2",
-    senderId: "self-user",
-    senderName: "Anda (Pengajar Contoh)",
-    senderRole: "host",
-    text: "Iya tepat sekali, kita bahas contohnya sekarang.",
-    sentAtLabel: "09.13",
-  },
-]
+export const INITIAL_ROOM_CHAT: LiveChatMessage[] =
+  CONTEXT_PREVIEW_SAMPLES.ipa_wujud.chat
 
-export const INITIAL_REPEAT_REQUESTS: LiveRepeatRequest[] = [
-  {
-    requestId: "rep-fixture-1",
-    requesterId: "participant-03",
-    requesterName: "Peserta Contoh 2",
-    segmentId: "00000000-0000-4000-8000-000000000201",
-    contextText: "Mencair adalah perubahan benda padat menjadi cair saat dipanaskan.",
-    speakerName: "Anda (Pengajar Contoh)",
-    createdAtLabel: "09.14",
-    status: "pending",
-  },
-]
+export const INITIAL_REPEAT_REQUESTS: LiveRepeatRequest[] =
+  CONTEXT_PREVIEW_SAMPLES.ipa_wujud.repeatRequests

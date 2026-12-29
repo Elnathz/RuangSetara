@@ -529,6 +529,9 @@ export default function HomePage() {
                 <li className="text-[12px] leading-[1.5] text-[#6b6b76]">
                   Pertemuan langsung tidak direkam otomatis. Unggahan Studio disimpan pribadi untuk pemilik akun.
                 </li>
+                <li className="text-[12px] leading-[1.5] text-[#6b6b76]">
+                  RuangSetara adalah alat bantu aksesibilitas belajar dan tidak menggantikan peran Juru Bahasa Isyarat (JBI) profesional.
+                </li>
               </ul>
             </div>
           </div>

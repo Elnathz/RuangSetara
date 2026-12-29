@@ -152,15 +152,18 @@ export function RevealOnScroll({
       return
     }
 
-    // Defer hiding off-screen sections cleanly so IntersectionObserver animates them in
-    const frameId = window.requestAnimationFrame(() => {
-      setVisible(false)
-    })
+    let revealed = false
+    let frameId: number | null = null
 
     const observer = new IntersectionObserver(
       (entries) => {
         for (const entry of entries) {
           if (entry.isIntersecting) {
+            revealed = true
+            if (frameId !== null) {
+              window.cancelAnimationFrame(frameId)
+              frameId = null
+            }
             setVisible(true)
             observer.disconnect()
             break
@@ -170,9 +173,20 @@ export function RevealOnScroll({
       { threshold: 0.12, rootMargin: "0px 0px -40px 0px" }
     )
 
+    // Defer hiding off-screen sections cleanly while preventing race when observer reveals first
+    frameId = window.requestAnimationFrame(() => {
+      frameId = null
+      if (!revealed) {
+        setVisible(false)
+      }
+    })
+
     observer.observe(el)
     return () => {
-      window.cancelAnimationFrame(frameId)
+      revealed = true
+      if (frameId !== null) {
+        window.cancelAnimationFrame(frameId)
+      }
       observer.disconnect()
     }
   }, [])

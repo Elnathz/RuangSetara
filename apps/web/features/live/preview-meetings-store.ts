@@ -173,15 +173,29 @@ export function getServerPreviewMeetingsSnapshot(): FixtureMeeting[] {
   return SERVER_SNAPSHOT
 }
 
+export function isPreviewStorageDegraded(): boolean {
+  return storageSyncDirty
+}
+
 export function subscribePreviewMeetings(listener: () => void): () => void {
   if (typeof window === "undefined") {
     return () => {}
   }
   const onStorage = (event: StorageEvent) => {
-    if (event.key === null || event.key === STORAGE_KEY) {
-      storageSyncDirty = false
-      listener()
+    if (event.key !== null && event.key !== STORAGE_KEY) {
+      return
     }
+    // Preserve this tab's authoritative unsaved state if localStorage quota writes failed here.
+    if (storageSyncDirty) {
+      return
+    }
+    // Clear memoryFallback when another tab clears localStorage or removes this key.
+    if (event.key === null || event.newValue === null) {
+      memoryFallback = null
+      cachedRaw = null
+      cachedMeetings = SERVER_SNAPSHOT
+    }
+    listener()
   }
   window.addEventListener("storage", onStorage)
   window.addEventListener(UPDATE_EVENT, listener)
@@ -252,6 +266,34 @@ export function createPreviewMeeting(
 export function removePreviewMeeting(id: string): void {
   const current = getPreviewMeetingsSnapshot()
   writeMeetings(current.filter((item) => item.id !== id))
+}
+
+export function markPreviewMeetingEnded(codeOrId: string): void {
+  const trimmed = codeOrId.trim()
+  if (!trimmed) return
+  const normalized = normalizeMeetingCode(trimmed)
+  const lower = trimmed.toLowerCase()
+  const current = getPreviewMeetingsSnapshot()
+  let changed = false
+  const next = current.map((item) => {
+    if (
+      normalizeMeetingCode(item.code) === normalized ||
+      item.id.toLowerCase() === lower
+    ) {
+      if (item.status === "Selesai") return item
+      changed = true
+      return {
+        ...item,
+        status: "Selesai" as const,
+        statusTone: "neutral" as const,
+        participantNote: "Tautan sesi berakhir tidak dapat dimasuki ulang",
+      }
+    }
+    return item
+  })
+  if (changed) {
+    writeMeetings(next)
+  }
 }
 
 function toResolvedPreview(meeting: FixtureMeeting): ResolvedMeetingPreview {

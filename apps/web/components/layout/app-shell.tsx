@@ -77,6 +77,7 @@ export interface AppShellProps {
   title: string
   breadcrumb?: string
   subtitle?: string
+  hidePageHeader?: boolean
   actions?: ReactNode
   activeNav?: string
   children: ReactNode
@@ -85,6 +86,8 @@ export interface AppShellProps {
 export function AppShell({
   title,
   breadcrumb,
+  subtitle,
+  hidePageHeader = false,
   actions,
   activeNav,
   children,
@@ -99,6 +102,15 @@ export function AppShell({
 
   const displayName = prefs.displayName || "Pengguna Contoh"
   const initial = displayName.trim().charAt(0).toUpperCase() || "R"
+  const accessibilityActive = prefs.avatarEnabled || prefs.captionsEnabled
+  const accessibilityPillLabel =
+    prefs.avatarEnabled && prefs.captionsEnabled
+      ? "Avatar & CC aktif"
+      : prefs.captionsEnabled
+        ? "Subtitle aktif"
+        : prefs.avatarEnabled
+          ? "Avatar aktif"
+          : "Aksesibilitas nonaktif"
 
   const isSidebarActive = (item: SidebarNavItem) => {
     if (activeNav) return item.href === activeNav
@@ -219,9 +231,21 @@ export function AppShell({
             <div className="flex shrink-0 items-center gap-3">
               <Link
                 href="/settings"
-                className="hidden min-h-9 items-center rounded-full bg-[#fdf4ff] px-3 py-1 text-[11px] font-semibold text-[#6f0d82] transition-colors hover:bg-[#f8dcff] sm:inline-flex"
+                className={[
+                  "hidden min-h-9 items-center gap-1.5 rounded-full px-3 py-1 text-[11px] font-semibold transition-colors sm:inline-flex",
+                  accessibilityActive
+                    ? "bg-[#fdf4ff] text-[#6f0d82] hover:bg-[#f8dcff]"
+                    : "bg-[#f4f1f8] text-[#52525b] hover:bg-[#eae4f0]",
+                ].join(" ")}
               >
-                ● Aksesibilitas aktif
+                <span
+                  aria-hidden="true"
+                  className={[
+                    "h-2 w-2 rounded-full",
+                    accessibilityActive ? "bg-[#9312aa]" : "bg-[#6b6b76]",
+                  ].join(" ")}
+                />
+                <span>{accessibilityPillLabel}</span>
               </Link>
               {actions}
             </div>
@@ -289,6 +313,18 @@ export function AppShell({
           id="konten-utama"
           className="mx-auto w-full max-w-[1220px] flex-1 px-4 py-6 pb-24 sm:px-6 sm:py-7 lg:px-9 lg:pb-10"
         >
+          {!hidePageHeader ? (
+            <header className="mb-6 space-y-1.5">
+              <h1 className="text-[24px] font-bold tracking-[-0.015em] text-[#1e1e24] sm:text-[28px]">
+                {title}
+              </h1>
+              {subtitle ? (
+                <p className="max-w-3xl text-[14px] leading-relaxed text-[#6b6b76]">
+                  {subtitle}
+                </p>
+              ) : null}
+            </header>
+          ) : null}
           {children}
         </main>
 
