@@ -79,6 +79,14 @@ test("SQL migration enforces strict service_role webhook isolation, RLS, lock or
   assert.match(sql, /ignored_not_joined/)
   assert.match(sql, /ignored_stale/)
   assert.match(sql, /idx_livekit_webhook_events_sid_lookup/)
+
+  // Epoch-bound provider_room prevents stale room_finished from ending newer active sessions
+  assert.match(sql, /CREATE OR REPLACE FUNCTION public\.start_meeting_with_lock/)
+  assert.match(sql, /'rs-room-' \|\| p_meeting_id::text \|\| '-e' \|\| v_next_epoch::text/)
+  const rollbackOverride = sql.match(/CREATE OR REPLACE FUNCTION public\.rollback_meeting_start[\s\S]*?\$\$;/i)
+  assert.ok(rollbackOverride, "Missing rollback_meeting_start override in 000005")
+  assert.match(rollbackOverride[0], /provider_room = NULL/)
+  assert.doesNotMatch(rollbackOverride[0], /room_epoch\s*=/)
 })
 
 test("verifyAndParseLiveKitWebhook accepts valid signature and rejects tampered body, wrong secret, or missing header", async () => {

@@ -601,3 +601,184 @@ REVOKE EXECUTE ON FUNCTION public.mark_livekit_webhook_kick_completed(text)
   FROM PUBLIC, anon, authenticated;
 GRANT EXECUTE ON FUNCTION public.mark_livekit_webhook_kick_completed(text)
   TO service_role;
+
+-- ---------------------------------------------------------------------------
+-- 4. Bind provider_room to monotonic room_epoch per start attempt (S2-03)
+-- Prevents delayed room_finished/participant webhooks from a rolled-back start
+-- attempt from ending or contaminating a newer active session.
+-- ---------------------------------------------------------------------------
+
+CREATE OR REPLACE FUNCTION public.start_meeting_with_lock(
+  p_meeting_id uuid,
+  p_provider_room text
+)
+RETURNS TABLE (
+  id uuid,
+  status text,
+  provider_room text,
+  room_epoch integer,
+  context_id text,
+  started_at timestamptz,
+  was_already_active boolean
+)
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = ''
+AS $$
+DECLARE
+  v_uid uuid := auth.uid();
+  v_meeting public.meetings%ROWTYPE;
+  v_active_room uuid;
+  v_next_epoch integer;
+BEGIN
+  IF v_uid IS NULL THEN
+    RAISE EXCEPTION 'AUTH_REQUIRED' USING ERRCODE = '42501';
+  END IF;
+
+  -- Lock global capacity row first to guarantee at most 1 active room globally.
+  SELECT sc.active_room_id
+  INTO v_active_room
+  FROM public.system_capacity sc
+  WHERE sc.resource_key = 'global'
+  FOR UPDATE;
+
+  SELECT *
+  INTO v_meeting
+  FROM public.meetings m
+  WHERE m.id = p_meeting_id
+  FOR UPDATE;
+
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'RESOURCE_NOT_FOUND' USING ERRCODE = 'P0002';
+  END IF;
+
+  IF v_meeting.host_id <> v_uid THEN
+    RAISE EXCEPTION 'FORBIDDEN' USING ERRCODE = '42501';
+  END IF;
+
+  -- Idempotent if this exact meeting is already active.
+  IF v_meeting.status = 'active' THEN
+    RETURN QUERY
+    SELECT
+      v_meeting.id,
+      v_meeting.status,
+      v_meeting.provider_room,
+      v_meeting.room_epoch,
+      v_meeting.context_id,
+      v_meeting.started_at,
+      true;
+    RETURN;
+  END IF;
+
+  IF v_meeting.status <> 'scheduled' THEN
+    RAISE EXCEPTION 'ROOM_NOT_ACTIVE' USING ERRCODE = 'P0001';
+  END IF;
+
+  IF v_active_room IS NOT NULL AND v_active_room <> p_meeting_id THEN
+    RAISE EXCEPTION 'ROOM_BUSY' USING ERRCODE = 'P0001';
+  END IF;
+
+  -- Always derive a unique epoch-bound room name server-side (p_provider_room is kept
+  -- only for RPC signature compatibility and never trusted).
+  v_next_epoch := v_meeting.room_epoch + 1;
+
+  UPDATE public.meetings m
+  SET
+    status = 'active',
+    provider_room = 'rs-room-' || p_meeting_id::text || '-e' || v_next_epoch::text,
+    room_epoch = v_next_epoch,
+    started_at = coalesce(m.started_at, now())
+  WHERE m.id = p_meeting_id
+  RETURNING * INTO v_meeting;
+
+  UPDATE public.system_capacity sc
+  SET active_room_id = p_meeting_id
+  WHERE sc.resource_key = 'global';
+
+  INSERT INTO public.meeting_members (meeting_id, user_id, role, state, reserved_until, last_seen_at)
+  VALUES (p_meeting_id, v_uid, 'host', 'reserved', now() + interval '60 seconds', now())
+  ON CONFLICT ON CONSTRAINT meeting_members_pkey
+  DO UPDATE SET
+    role = 'host',
+    state = CASE WHEN public.meeting_members.state = 'joined' THEN 'joined' ELSE 'reserved' END,
+    reserved_until = now() + interval '60 seconds',
+    last_seen_at = now();
+
+  RETURN QUERY
+  SELECT
+    v_meeting.id,
+    v_meeting.status,
+    v_meeting.provider_room,
+    v_meeting.room_epoch,
+    v_meeting.context_id,
+    v_meeting.started_at,
+    false;
+END;
+$$;
+
+REVOKE EXECUTE ON FUNCTION public.start_meeting_with_lock(uuid, text) FROM PUBLIC, anon;
+GRANT EXECUTE ON FUNCTION public.start_meeting_with_lock(uuid, text) TO authenticated;
+
+CREATE OR REPLACE FUNCTION public.rollback_meeting_start(p_meeting_id uuid)
+RETURNS void
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = ''
+AS $$
+DECLARE
+  v_uid uuid := auth.uid();
+  v_meeting public.meetings%ROWTYPE;
+BEGIN
+  IF v_uid IS NULL THEN
+    RAISE EXCEPTION 'AUTH_REQUIRED' USING ERRCODE = '42501';
+  END IF;
+
+  PERFORM 1
+  FROM public.system_capacity sc
+  WHERE sc.resource_key = 'global'
+  FOR UPDATE;
+
+  SELECT *
+  INTO v_meeting
+  FROM public.meetings m
+  WHERE m.id = p_meeting_id
+  FOR UPDATE;
+
+  IF NOT FOUND OR v_meeting.host_id <> v_uid OR v_meeting.status <> 'active' THEN
+    RETURN;
+  END IF;
+
+  -- Never roll back if any participant has reserved/joined or host already joined LiveKit.
+  IF EXISTS (
+    SELECT 1
+    FROM public.meeting_members mm
+    WHERE mm.meeting_id = p_meeting_id
+      AND (mm.user_id <> v_uid OR mm.first_joined_at IS NOT NULL)
+  ) THEN
+    RETURN;
+  END IF;
+
+  -- Clear provider_room so delayed webhooks from the aborted room instance cannot
+  -- match while scheduled, while keeping room_epoch strictly monotonic.
+  UPDATE public.meetings m
+  SET
+    status = 'scheduled',
+    provider_room = NULL,
+    started_at = NULL
+  WHERE m.id = p_meeting_id;
+
+  DELETE FROM public.meeting_members mm
+  WHERE mm.meeting_id = p_meeting_id
+    AND mm.user_id = v_uid
+    AND mm.state = 'reserved'
+    AND mm.first_joined_at IS NULL;
+
+  UPDATE public.system_capacity sc
+  SET active_room_id = NULL
+  WHERE sc.resource_key = 'global'
+    AND sc.active_room_id = p_meeting_id;
+END;
+$$;
+
+REVOKE EXECUTE ON FUNCTION public.rollback_meeting_start(uuid) FROM PUBLIC, anon;
+GRANT EXECUTE ON FUNCTION public.rollback_meeting_start(uuid) TO authenticated;
