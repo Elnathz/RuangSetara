@@ -32,6 +32,9 @@ services:
       - "8000"
     environment:
       MEDIA_ROOT: /data/media
+      RS_MODEL_DIR: ${RS_MODEL_DIR:-/data/models}
+      RS_WHISPER_CLI: /usr/local/bin/whisper-cli
+      STT_CPU_THREADS: ${STT_CPU_THREADS:-2}
     mem_limit: ${AI_MEM_LIMIT:-4608m}
     volumes:
       - media:/data
