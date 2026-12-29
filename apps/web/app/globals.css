@@ -3,34 +3,40 @@
 :root {
   color-scheme: light;
   --rs-bg: #ffffff;
-  --rs-app-bg: #f9f7fa;
+  --rs-app-bg: #f8f6fb;
+  --rs-auth-bg: #faf7fd;
+  --rs-hero-bg: #fcf9ff;
+  --rs-footer-bg: #faf8fc;
   --rs-surface: #ffffff;
-  --rs-surface-muted: #f4eff6;
-  --rs-lavender: #f8d3ff;
-  --rs-lavender-hover: #f2beff;
+  --rs-surface-muted: #f4f1f8;
+  --rs-lavender: #f8dcff;
+  --rs-lavender-hover: #f2c6ff;
   --rs-lavender-soft: #fdf4ff;
-  --rs-border: #d8d0dc;
-  --rs-border-frame: #c7c7c7;
-  --rs-ink: #333333;
-  --rs-ink-muted: #595959;
-  --rs-ink-subtle: #656565;
-  --rs-brand: #9317a8;
-  --rs-brand-hover: #7b128e;
-  --rs-brand-active: #630e73;
-  --rs-focus: #9317a8;
+  --rs-yellow: #fdfb95;
+  --rs-yellow-ink: #4a4300;
+  --rs-border: #eae4f0;
+  --rs-border-frame: #d6d0dc;
+  --rs-ink: #1e1e24;
+  --rs-ink-muted: #6b6b76;
+  --rs-ink-subtle: #6b6b76;
+  --rs-brand: #9312aa;
+  --rs-brand-dark: #6f0d82;
+  --rs-brand-hover: #7b0e8f;
+  --rs-brand-active: #630b73;
+  --rs-focus: #9312aa;
   --rs-danger: #b91c1c;
-  --rs-danger-soft: #fef2f2;
+  --rs-danger-soft: #fee2e2;
   --rs-warning: #92400e;
   --rs-warning-soft: #fffbeb;
   --rs-info: #1d4ed8;
-  --rs-info-soft: #eff6ff;
+  --rs-info-soft: #dbeafe;
 }
 
 @layer base {
   html {
     background: var(--rs-bg);
     color: var(--rs-ink);
-    font-family: var(--font-inter), "Segoe UI", system-ui, -apple-system, BlinkMacSystemFont, sans-serif;
+    font-family: var(--font-jakarta), "Segoe UI", system-ui, -apple-system, BlinkMacSystemFont, sans-serif;
     scroll-behavior: smooth;
   }
 
@@ -44,7 +50,7 @@
   }
 
   .font-display {
-    font-family: var(--font-afacad), var(--font-inter), system-ui, sans-serif;
+    font-family: var(--font-jakarta), system-ui, sans-serif;
   }
 
   a[href],
@@ -70,6 +76,20 @@
     outline: 3px solid var(--rs-focus);
     outline-offset: 2px;
   }
+}
+
+@keyframes rs-float-slow {
+  0%,
+  100% {
+    transform: translate3d(0, 0, 0);
+  }
+  50% {
+    transform: translate3d(0, -10px, 0);
+  }
+}
+
+.rs-float-slow {
+  animation: rs-float-slow 7s ease-in-out infinite;
 }
 
 @media (prefers-reduced-motion: reduce) {

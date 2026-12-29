@@ -1,12 +1,9 @@
 /**
- * LIVE FRONTEND CONTRACTS & NON-PRIVATE PREVIEW FIXTURES (WBS S1-19)
+ * LIVE FRONTEND CONTRACTS & NON-PRIVATE PREVIEW FIXTURES (WBS S1-19 / S2-06 / S2-07)
  *
- * Tipe event dan status di file ini mengikuti packages/contracts/live-v1.md
- * (hasil merge S1-09) dan TDD §7, §13, §15.4.
- *
- * Data peserta, segmen, dan ruangan contoh di bawah bersifat non-pribadi
- * untuk pengujian alur Prejoin dan Ruang Live sebelum integrasi LiveKit (S1-14)
- * serta API meeting/repeat backend (S2-02, S2-03, S2-04, S2-06).
+ * Tipe event, context_id (FR-13), dan status di file ini mengikuti
+ * packages/contracts/live-v1.md (PR #1 / #15), assets/catalog/contexts.json (PR #13),
+ * dan TDD v1.1 §5.2, §7, §13, §15.4.
  */
 
 import type { StatusTone } from "@/components/ui"
@@ -15,6 +12,53 @@ export const MAX_LIVE_PARTICIPANTS = 10
 export const MAX_CHAT_LENGTH = 500
 export const CHAT_RATE_LIMIT_COUNT = 5
 export const CHAT_RATE_LIMIT_WINDOW_MS = 10_000
+
+export type LearningContextId =
+  | "general"
+  | "ipa_wujud"
+  | "math_bangun_datar"
+  | "db_basic"
+
+export const DEFAULT_LEARNING_CONTEXT: LearningContextId = "general"
+
+export const LEARNING_CONTEXT_OPTIONS: ReadonlyArray<{
+  id: LearningContextId
+  label: string
+  shortLabel: string
+  hint: string
+}> = [
+  {
+    id: "general",
+    label: "Umum",
+    shortLabel: "Umum",
+    hint: "Percakapan kelas dan diskusi umum (bawaan).",
+  },
+  {
+    id: "ipa_wujud",
+    label: "IPA: Perubahan Wujud Benda",
+    shortLabel: "IPA",
+    hint: "Istilah padat, cair, gas, mencair, membeku, menguap, mengembun, menyublim.",
+  },
+  {
+    id: "math_bangun_datar",
+    label: "Matematika: Bangun Datar",
+    shortLabel: "Matematika",
+    hint: "Istilah persegi, segitiga, lingkaran, sisi, sudut, luas, keliling.",
+  },
+  {
+    id: "db_basic",
+    label: "Informatika: Dasar Basis Data",
+    shortLabel: "Basis Data",
+    hint: "Istilah basis data, tabel, baris, kolom, kunci utama, kunci asing, relasi, kueri.",
+  },
+]
+
+export function getLearningContextMeta(id: LearningContextId) {
+  return (
+    LEARNING_CONTEXT_OPTIONS.find((item) => item.id === id) ??
+    LEARNING_CONTEXT_OPTIONS[0]
+  )
+}
 
 export type LiveTranslationStatus =
   | "idle"
@@ -99,13 +143,14 @@ export interface LiveRepeatRequest {
   contextText: string | null
   speakerName: string | null
   createdAtLabel: string
-  status: "sent" | "acknowledged" | "closed"
+  status: "pending" | "acknowledged" | "closed"
 }
 
 export interface ResolvedMeetingPreview {
   meetingId: string
   code: string
   title: string
+  contextId: LearningContextId
   scheduleLabel: string
   hostName: string
   participantCount: number
@@ -168,6 +213,7 @@ export function resolveFixtureMeetingByCode(rawCode: string): ResolvedMeetingPre
       meetingId: "invalid",
       code: rawCode.trim() || "-",
       title: "Kode pertemuan tidak dikenali",
+      contextId: "general",
       scheduleLabel: "-",
       hostName: "-",
       participantCount: 0,
@@ -181,8 +227,9 @@ export function resolveFixtureMeetingByCode(rawCode: string): ResolvedMeetingPre
     return {
       meetingId: "live-wait-01",
       code,
-      title: "Sesi Pengantar Matematika Dasar",
-      scheduleLabel: "Hari ini, 13.00 WIB",
+      title: "Tutorial Matematika: Bangun Datar",
+      contextId: "math_bangun_datar",
+      scheduleLabel: "Besok, 10.00 WIB",
       hostName: "Pengajar Contoh",
       participantCount: 0,
       maxParticipants: MAX_LIVE_PARTICIPANTS,
@@ -196,6 +243,7 @@ export function resolveFixtureMeetingByCode(rawCode: string): ResolvedMeetingPre
       meetingId: "live-full-10",
       code,
       title: "Diskusi Kelas Umum Terbuka",
+      contextId: "general",
       scheduleLabel: "Sedang berlangsung",
       hostName: "Pengajar Contoh",
       participantCount: MAX_LIVE_PARTICIPANTS,
@@ -210,6 +258,7 @@ export function resolveFixtureMeetingByCode(rawCode: string): ResolvedMeetingPre
       meetingId: "live-ended-02",
       code,
       title: "Sesi Diskusi Percakapan Kelas Umum",
+      contextId: "general",
       scheduleLabel: "Kemarin, 14.00 WIB",
       hostName: "Pengajar Contoh",
       participantCount: 0,
@@ -224,11 +273,12 @@ export function resolveFixtureMeetingByCode(rawCode: string): ResolvedMeetingPre
     code,
     title:
       code === "RS7K4M2P"
-        ? "Pembahasan IPA SMP: Perubahan Wujud Benda"
+        ? "Pembahasan IPA: Perubahan Wujud Benda"
         : `Pertemuan RuangSetara (${code})`,
-    scheduleLabel: "Sedang berlangsung (pratinjau lokal S1-19)",
+    contextId: code === "RS7K4M2P" ? "ipa_wujud" : "general",
+    scheduleLabel: "Dimulai pukul 09.00 WIB",
     hostName: "Pengajar Contoh",
-    participantCount: 3,
+    participantCount: 6,
     maxParticipants: MAX_LIVE_PARTICIPANTS,
     availability: "active",
     defaultRole: "host",
@@ -238,7 +288,7 @@ export function resolveFixtureMeetingByCode(rawCode: string): ResolvedMeetingPre
 export const INITIAL_ROOM_PARTICIPANTS: LiveParticipant[] = [
   {
     id: "self-user",
-    displayName: "Anda (Pengguna Contoh)",
+    displayName: "Anda (Pengajar Contoh)",
     role: "host",
     isSelf: true,
     micEnabled: false,
@@ -264,54 +314,213 @@ export const INITIAL_ROOM_PARTICIPANTS: LiveParticipant[] = [
   },
 ]
 
-export const INITIAL_ROOM_SEGMENTS: LiveCaptionSegment[] = [
-  {
-    segment_id: "00000000-0000-4000-8000-000000000201",
-    seq: 41,
-    text_id: "Mari belajar tentang perubahan wujud benda padat menjadi cair.",
-    spoken_end_at: "2027-01-03T02:00:00Z",
-    speaker_id: "self-user",
-    speaker_name: "Anda (Pengguna Contoh)",
-    speaker_epoch: 1,
-    mode: "supported",
-    animation_plan: {
+export interface PreviewRoomSamples {
+  segment: LiveCaptionSegment
+  chat: LiveChatMessage[]
+  repeatRequests: LiveRepeatRequest[]
+}
+
+const CONTEXT_PREVIEW_SAMPLES: Record<LearningContextId, PreviewRoomSamples> = {
+  ipa_wujud: {
+    segment: {
       segment_id: "00000000-0000-4000-8000-000000000201",
-      library_version: "rs-fixture-1",
-      rig_version: "rs-humanoid-v1",
-      starts_at: "2027-01-03T02:00:01Z",
-      expires_at: "2027-01-03T02:00:08Z",
-      cues: [
-        {
-          clip_id: "fixture_mari_belajar",
-          at_ms: 0,
-          duration_ms: 1300,
-          transition_ms: 100,
-        },
-      ],
+      seq: 41,
+      text_id: "Mencair adalah perubahan benda padat menjadi cair saat dipanaskan.",
+      spoken_end_at: "2027-01-03T02:00:00Z",
+      speaker_id: "self-user",
+      speaker_name: "Anda (Pengajar Contoh)",
+      speaker_epoch: 1,
+      mode: "supported",
+      animation_plan: {
+        segment_id: "00000000-0000-4000-8000-000000000201",
+        library_version: "rs-fixture-1",
+        rig_version: "rs-humanoid-v1",
+        starts_at: "2027-01-03T02:00:01Z",
+        expires_at: "2027-01-03T02:00:08Z",
+        cues: [
+          {
+            clip_id: "fixture_mari_belajar",
+            at_ms: 0,
+            duration_ms: 1300,
+            transition_ms: 100,
+          },
+        ],
+      },
     },
+    chat: [
+      {
+        id: "chat-ipa-1",
+        senderId: "participant-02",
+        senderName: "Peserta Contoh 1",
+        senderRole: "participant",
+        text: "Apakah es batu yang dibiarkan di meja termasuk contoh mencair?",
+        sentAtLabel: "09.12",
+      },
+      {
+        id: "chat-ipa-2",
+        senderId: "self-user",
+        senderName: "Anda (Pengajar Contoh)",
+        senderRole: "host",
+        text: "Iya tepat sekali, kita bahas perubahannya sekarang.",
+        sentAtLabel: "09.13",
+      },
+    ],
+    repeatRequests: [
+      {
+        requestId: "rep-ipa-1",
+        requesterId: "participant-03",
+        requesterName: "Peserta Contoh 2",
+        segmentId: "00000000-0000-4000-8000-000000000201",
+        contextText: "Mencair adalah perubahan benda padat menjadi cair saat dipanaskan.",
+        speakerName: "Anda (Pengajar Contoh)",
+        createdAtLabel: "09.14",
+        status: "pending",
+      },
+    ],
   },
+  math_bangun_datar: {
+    segment: {
+      segment_id: "00000000-0000-4000-8000-000000000202",
+      seq: 41,
+      text_id: "Keliling persegi dihitung dengan menjumlahkan keempat sisi yang sama panjang.",
+      spoken_end_at: "2027-01-03T02:00:00Z",
+      speaker_id: "self-user",
+      speaker_name: "Anda (Pengajar Contoh)",
+      speaker_epoch: 1,
+      mode: "supported",
+      animation_plan: null,
+    },
+    chat: [
+      {
+        id: "chat-math-1",
+        senderId: "participant-02",
+        senderName: "Peserta Contoh 1",
+        senderRole: "participant",
+        text: "Jika panjang sisi persegi 6 cm, berarti kelilingnya 24 cm ya?",
+        sentAtLabel: "10.05",
+      },
+      {
+        id: "chat-math-2",
+        senderId: "self-user",
+        senderName: "Anda (Pengajar Contoh)",
+        senderRole: "host",
+        text: "Benar, empat kali enam sama dengan 24 cm.",
+        sentAtLabel: "10.06",
+      },
+    ],
+    repeatRequests: [
+      {
+        requestId: "rep-math-1",
+        requesterId: "participant-03",
+        requesterName: "Peserta Contoh 2",
+        segmentId: "00000000-0000-4000-8000-000000000202",
+        contextText: "Keliling persegi dihitung dengan menjumlahkan keempat sisi yang sama panjang.",
+        speakerName: "Anda (Pengajar Contoh)",
+        createdAtLabel: "10.07",
+        status: "pending",
+      },
+    ],
+  },
+  db_basic: {
+    segment: {
+      segment_id: "00000000-0000-4000-8000-000000000203",
+      seq: 41,
+      text_id: "Kunci utama dipakai untuk membedakan setiap baris data secara unik di dalam tabel.",
+      spoken_end_at: "2027-01-03T02:00:00Z",
+      speaker_id: "self-user",
+      speaker_name: "Anda (Pengajar Contoh)",
+      speaker_epoch: 1,
+      mode: "supported",
+      animation_plan: null,
+    },
+    chat: [
+      {
+        id: "chat-db-1",
+        senderId: "participant-02",
+        senderName: "Peserta Contoh 1",
+        senderRole: "participant",
+        text: "Apakah kunci asing selalu merujuk ke kunci utama pada tabel lain?",
+        sentAtLabel: "13.10",
+      },
+      {
+        id: "chat-db-2",
+        senderId: "self-user",
+        senderName: "Anda (Pengajar Contoh)",
+        senderRole: "host",
+        text: "Ya, kunci asing menghubungkan relasi antartabel agar data tetap konsisten.",
+        sentAtLabel: "13.11",
+      },
+    ],
+    repeatRequests: [
+      {
+        requestId: "rep-db-1",
+        requesterId: "participant-03",
+        requesterName: "Peserta Contoh 2",
+        segmentId: "00000000-0000-4000-8000-000000000203",
+        contextText: "Kunci utama dipakai untuk membedakan setiap baris data secara unik di dalam tabel.",
+        speakerName: "Anda (Pengajar Contoh)",
+        createdAtLabel: "13.12",
+        status: "pending",
+      },
+    ],
+  },
+  general: {
+    segment: {
+      segment_id: "00000000-0000-4000-8000-000000000204",
+      seq: 41,
+      text_id: "Selamat datang di kelas hari ini, silakan ajukan pertanyaan lewat diskusi atau tombol Minta Ulang.",
+      spoken_end_at: "2027-01-03T02:00:00Z",
+      speaker_id: "self-user",
+      speaker_name: "Anda (Pengajar Contoh)",
+      speaker_epoch: 1,
+      mode: "supported",
+      animation_plan: null,
+    },
+    chat: [
+      {
+        id: "chat-gen-1",
+        senderId: "participant-02",
+        senderName: "Peserta Contoh 1",
+        senderRole: "participant",
+        text: "Halo semua, subtitle di layar saya sudah terbaca jelas.",
+        sentAtLabel: "08.05",
+      },
+      {
+        id: "chat-gen-2",
+        senderId: "self-user",
+        senderName: "Anda (Pengajar Contoh)",
+        senderRole: "host",
+        text: "Terima kasih konfirmasinya, kita mulai materinya perlahan ya.",
+        sentAtLabel: "08.06",
+      },
+    ],
+    repeatRequests: [
+      {
+        requestId: "rep-gen-1",
+        requesterId: "participant-03",
+        requesterName: "Peserta Contoh 2",
+        segmentId: "00000000-0000-4000-8000-000000000204",
+        contextText: "Selamat datang di kelas hari ini, silakan ajukan pertanyaan lewat diskusi atau tombol Minta Ulang.",
+        speakerName: "Anda (Pengajar Contoh)",
+        createdAtLabel: "08.07",
+        status: "pending",
+      },
+    ],
+  },
+}
+
+export function getPreviewRoomSamples(
+  contextId: LearningContextId
+): PreviewRoomSamples {
+  return CONTEXT_PREVIEW_SAMPLES[contextId] ?? CONTEXT_PREVIEW_SAMPLES.general
+}
+
+export const INITIAL_ROOM_SEGMENTS: LiveCaptionSegment[] = [
+  CONTEXT_PREVIEW_SAMPLES.ipa_wujud.segment,
 ]
 
-export const INITIAL_ROOM_CHAT: LiveChatMessage[] = [
-  {
-    id: "chat-fixture-1",
-    senderId: "participant-02",
-    senderName: "Peserta Contoh 1",
-    senderRole: "participant",
-    text: "Halo, subtitle dan tampilan ruang sudah terlihat jelas.",
-    sentAtLabel: "09.02",
-  },
-]
+export const INITIAL_ROOM_CHAT: LiveChatMessage[] =
+  CONTEXT_PREVIEW_SAMPLES.ipa_wujud.chat
 
-export const INITIAL_REPEAT_REQUESTS: LiveRepeatRequest[] = [
-  {
-    requestId: "rep-fixture-1",
-    requesterId: "participant-03",
-    requesterName: "Peserta Contoh 2",
-    segmentId: "00000000-0000-4000-8000-000000000201",
-    contextText: "Mari belajar tentang perubahan wujud benda padat menjadi cair.",
-    speakerName: "Anda (Pengguna Contoh)",
-    createdAtLabel: "09.03",
-    status: "sent",
-  },
-]
+export const INITIAL_REPEAT_REQUESTS: LiveRepeatRequest[] =
+  CONTEXT_PREVIEW_SAMPLES.ipa_wujud.repeatRequests

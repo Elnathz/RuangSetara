@@ -2,9 +2,8 @@
 
 import Link from "next/link"
 import { usePathname } from "next/navigation"
-import { useState, type ReactNode } from "react"
+import { useState, useSyncExternalStore, type ReactNode } from "react"
 import {
-  AccessibilityIcon,
   CloseIcon,
   HomeIcon,
   MenuIcon,
@@ -12,132 +11,209 @@ import {
   StudioFilmIcon,
   VideoLiveIcon,
 } from "@/components/ui"
+import {
+  getPreferencesSnapshot,
+  getServerPreferencesSnapshot,
+  subscribePreferences,
+} from "@/features/auth/accessibility-preferences"
 
-interface NavItem {
+interface SidebarNavItem {
   href: string
   label: string
-  shortLabel: string
-  icon: typeof HomeIcon
+  icon: string
+  activeIcon?: string
+  matchPath: string
 }
 
-const navItems: NavItem[] = [
-  { href: "/dashboard", label: "Beranda", shortLabel: "Beranda", icon: HomeIcon },
-  { href: "/live", label: "RuangSetara Live", shortLabel: "Live", icon: VideoLiveIcon },
-  { href: "/studio", label: "RuangSetara Studio", shortLabel: "Studio", icon: StudioFilmIcon },
-  { href: "/settings", label: "Pengaturan", shortLabel: "Atur", icon: SettingsIcon },
+const sidebarItems: SidebarNavItem[] = [
+  {
+    href: "/dashboard",
+    label: "Beranda",
+    icon: "/images/app/nav-beranda.svg",
+    activeIcon: "/images/app/nav-beranda-active.svg",
+    matchPath: "/dashboard",
+  },
+  {
+    href: "/live",
+    label: "Live",
+    icon: "/images/app/nav-live.svg",
+    matchPath: "/live",
+  },
+  {
+    href: "/live#jadwal",
+    label: "Jadwal & Riwayat",
+    icon: "/images/app/nav-jadwal.svg",
+    activeIcon: "/images/app/nav-jadwal-active.svg",
+    matchPath: "/live#jadwal",
+  },
+  {
+    href: "/studio",
+    label: "Studio",
+    icon: "/images/app/nav-studio.svg",
+    matchPath: "/studio",
+  },
+  {
+    href: "/settings",
+    label: "Pengaturan",
+    icon: "/images/app/nav-pengaturan.svg",
+    matchPath: "/settings",
+  },
+  {
+    href: "/#aksesibilitas",
+    label: "Bantuan",
+    icon: "/images/app/nav-bantuan.svg",
+    matchPath: "/#aksesibilitas",
+  },
+]
+
+const mobileBottomItems = [
+  { href: "/dashboard", label: "Beranda", icon: HomeIcon },
+  { href: "/live", label: "Live", icon: VideoLiveIcon },
+  { href: "/studio", label: "Studio", icon: StudioFilmIcon },
+  { href: "/settings", label: "Atur", icon: SettingsIcon },
 ]
 
 export interface AppShellProps {
   title: string
+  breadcrumb?: string
   subtitle?: string
+  hidePageHeader?: boolean
   actions?: ReactNode
+  activeNav?: string
   children: ReactNode
 }
 
-export function AppShell({ title, subtitle, actions, children }: AppShellProps) {
+export function AppShell({
+  title,
+  breadcrumb,
+  subtitle,
+  hidePageHeader = false,
+  actions,
+  activeNav,
+  children,
+}: AppShellProps) {
   const pathname = usePathname()
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false)
+  const prefs = useSyncExternalStore(
+    subscribePreferences,
+    getPreferencesSnapshot,
+    getServerPreferencesSnapshot
+  )
 
-  const isActive = (href: string) =>
-    pathname === href || (href !== "/dashboard" && pathname.startsWith(`${href}/`))
+  const displayName = prefs.displayName || "Pengguna Contoh"
+  const initial = displayName.trim().charAt(0).toUpperCase() || "R"
+  const accessibilityActive = prefs.avatarEnabled || prefs.captionsEnabled
+  const accessibilityPillLabel =
+    prefs.avatarEnabled && prefs.captionsEnabled
+      ? "Avatar & CC aktif"
+      : prefs.captionsEnabled
+        ? "Subtitle aktif"
+        : prefs.avatarEnabled
+          ? "Avatar aktif"
+          : "Aksesibilitas nonaktif"
+
+  const isSidebarActive = (item: SidebarNavItem) => {
+    if (activeNav) return item.href === activeNav
+    if (item.href === "/live#jadwal") return false
+    return (
+      pathname === item.matchPath ||
+      (item.matchPath !== "/dashboard" &&
+        !item.matchPath.includes("#") &&
+        pathname.startsWith(`${item.matchPath}/`))
+    )
+  }
 
   return (
-    <div className="min-h-screen bg-[#f9f7fa] text-[#333333] lg:flex">
-      {/* Desktop sticky sidebar */}
+    <div className="min-h-screen bg-[#f8f6fb] text-[#1e1e24] lg:flex">
+      {/* Desktop sticky sidebar matching Figma 496:1020 / 535:1299 */}
       <aside
         aria-label="Navigasi utama"
-        className="hidden lg:sticky lg:top-0 lg:flex lg:h-dvh lg:w-64 lg:shrink-0 lg:flex-col lg:overflow-y-auto lg:border-r lg:border-[#e3dce7] lg:bg-white"
+        className="hidden lg:sticky lg:top-0 lg:flex lg:h-dvh lg:w-[248px] lg:shrink-0 lg:flex-col lg:justify-between lg:overflow-y-auto lg:bg-white lg:px-5 lg:py-6 lg:shadow-[0_8px_18px_-3px_rgba(36,18,54,0.05),0_2px_4px_0_rgba(36,18,54,0.03)]"
       >
-        <div className="flex h-18 shrink-0 items-center border-b border-[#ece6ef] px-6">
+        <div className="flex flex-col gap-7">
           <Link
             href="/"
-            className="font-display text-2xl font-semibold tracking-[-0.01em] text-[#9317a8] hover:text-[#7b128e]"
+            className="inline-flex items-center gap-2.5 rounded-xl focus-visible:outline-offset-4"
           >
-            RuangSetara
+            {/* eslint-disable-next-line @next/next/no-img-element */}
+            <img
+              src="/images/app/icon-logo.svg"
+              alt=""
+              aria-hidden="true"
+              width={32}
+              height={32}
+              className="h-8 w-8 shrink-0"
+            />
+            <span className="text-[17px] font-bold tracking-[-0.01em] text-[#1e1e24]">
+              RuangSetara
+            </span>
           </Link>
-        </div>
 
-        <nav className="flex-1 space-y-1.5 p-3.5" aria-label="Menu RuangSetara">
-          <p className="px-3 pb-1 pt-2 text-xs font-semibold text-[#595959]">
-            Ruang belajar
-          </p>
-          {navItems.map((item) => {
-            const active = isActive(item.href)
-            const Icon = item.icon
-            return (
-              <Link
-                key={item.href}
-                href={item.href}
-                aria-current={active ? "page" : undefined}
-                className={[
-                  "flex min-h-11 items-center gap-3 rounded-xl px-3.5 py-2.5 text-sm font-semibold transition-colors",
-                  active
-                    ? "bg-[#f8d3ff] text-[#333333]"
-                    : "text-[#595959] hover:bg-[#f4eff6] hover:text-[#333333]",
-                ].join(" ")}
-              >
-                <Icon className="h-5 w-5 shrink-0" />
-                <span>{item.label}</span>
-              </Link>
-            )
-          })}
-        </nav>
-
-        <div className="mt-auto shrink-0 border-t border-[#ece6ef] p-4">
-          <div className="rounded-2xl border border-[#e6b9f0] bg-[#fdf4ff] p-3.5">
-            <div className="flex items-center gap-2 text-xs font-semibold text-[#7b128e]">
-              <AccessibilityIcon className="h-4 w-4 shrink-0" />
-              <span>Preferensi pribadi</span>
-            </div>
-            <p className="mt-1 text-xs leading-relaxed text-[#595959]">
-              Avatar BISINDO dan subtitle aktif secara bawaan dan dapat diubah kapan saja.
+          <nav className="flex flex-col gap-1.5" aria-label="Menu RuangSetara">
+            <p className="px-3.5 pb-1 text-[10px] font-bold tracking-[0.06em] text-[#6b6b76]">
+              RUANG BELAJAR
             </p>
-            <Link
-              href="/settings"
-              className="mt-2 inline-block text-xs font-semibold text-[#9317a8] underline underline-offset-4 hover:text-[#7b128e]"
-            >
-              Atur aksesibilitas
-            </Link>
-          </div>
-
-          <div className="mt-4 flex items-center justify-between gap-2 px-1">
-            <div className="flex min-w-0 items-center gap-2.5">
-              <span
-                aria-hidden="true"
-                className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-[#333333] text-xs font-bold text-white"
-              >
-                RS
-              </span>
-              <div className="min-w-0">
-                <p className="truncate text-sm font-semibold text-[#333333]">
-                  Akun Contoh
-                </p>
-                <p className="truncate text-xs text-[#595959]">
-                  Pratinjau S1-15
-                </p>
-              </div>
-            </div>
-            <Link
-              href="/login"
-              className="rounded-full px-3 py-1.5 text-xs font-semibold text-[#9317a8] hover:bg-[#fdf4ff]"
-            >
-              Masuk
-            </Link>
-          </div>
+            {sidebarItems.map((item) => {
+              const active = isSidebarActive(item)
+              const iconSrc = active && item.activeIcon ? item.activeIcon : item.icon
+              return (
+                <Link
+                  key={item.href}
+                  href={item.href}
+                  aria-current={active ? "page" : undefined}
+                  className={[
+                    "flex min-h-11 items-center gap-3 rounded-[12px] px-3.5 py-2.5 text-[13px] transition-colors",
+                    active
+                      ? "bg-[#f8dcff] font-bold text-[#6f0d82]"
+                      : "font-medium text-[#1e1e24] hover:bg-[#f7f7fa]",
+                  ].join(" ")}
+                >
+                  {/* eslint-disable-next-line @next/next/no-img-element */}
+                  <img
+                    src={iconSrc}
+                    alt=""
+                    aria-hidden="true"
+                    width={18}
+                    height={18}
+                    className="h-[18px] w-[18px] shrink-0"
+                  />
+                  <span>{item.label}</span>
+                </Link>
+              )
+            })}
+          </nav>
         </div>
+
+        <Link
+          href="/settings"
+          className="mt-6 flex items-center gap-2.5 rounded-[14px] bg-[#f7f7fa] px-3 py-2.5 shadow-[0_8px_18px_-3px_rgba(36,18,54,0.05),0_2px_4px_0_rgba(36,18,54,0.03)] transition-colors hover:bg-[#fdf4ff]"
+        >
+          <span
+            aria-hidden="true"
+            className="flex h-[34px] w-[34px] shrink-0 items-center justify-center rounded-full bg-[#9312aa] text-[13px] font-bold text-white"
+          >
+            {initial}
+          </span>
+          <div className="min-w-0 flex-1">
+            <p className="truncate text-[12px] font-semibold text-[#1e1e24]">
+              {displayName}
+            </p>
+            <p className="truncate text-[11px] text-[#6b6b76]">Akun pribadi</p>
+          </div>
+        </Link>
       </aside>
 
-      {/* Main content area */}
+      {/* Main content column */}
       <div className="flex min-w-0 flex-1 flex-col">
-        <header className="sticky top-0 z-30 border-b border-[#e3dce7] bg-white">
-          <div className="mx-auto flex h-18 max-w-6xl items-center justify-between gap-3 px-4 sm:px-6 lg:px-8">
+        <header className="sticky top-0 z-30 bg-white shadow-[0_8px_18px_-3px_rgba(36,18,54,0.05),0_2px_4px_0_rgba(36,18,54,0.03)]">
+          <div className="mx-auto flex h-[68px] max-w-[1220px] items-center justify-between gap-3 px-4 sm:px-6 lg:px-9">
             <div className="flex min-w-0 items-center gap-3">
               <button
                 type="button"
                 onClick={() => setMobileMenuOpen((prev) => !prev)}
                 aria-expanded={mobileMenuOpen}
                 aria-controls="navigasi-seluler"
-                className="inline-flex min-h-11 shrink-0 items-center gap-1.5 rounded-full border border-[#d8d0dc] px-3.5 text-sm font-semibold text-[#333333] hover:bg-[#f4eff6] lg:hidden"
+                className="inline-flex min-h-11 shrink-0 items-center gap-1.5 rounded-full border border-[#eae4f0] px-3.5 text-sm font-semibold text-[#1e1e24] hover:bg-[#f7f7fa] lg:hidden"
               >
                 {mobileMenuOpen ? (
                   <CloseIcon className="h-4 w-4" />
@@ -147,25 +223,29 @@ export function AppShell({ title, subtitle, actions, children }: AppShellProps) 
                 <span>Menu</span>
               </button>
 
-              <div className="min-w-0">
-                <h1 className="font-display truncate text-2xl font-semibold tracking-tight text-[#333333]">
-                  {title}
-                </h1>
-                {subtitle ? (
-                  <p className="hidden truncate text-xs text-[#595959] sm:block">
-                    {subtitle}
-                  </p>
-                ) : null}
-              </div>
+              <p className="truncate text-[13px] font-medium text-[#6b6b76]">
+                {breadcrumb ?? title}
+              </p>
             </div>
 
-            <div className="flex shrink-0 items-center gap-2">
+            <div className="flex shrink-0 items-center gap-3">
               <Link
                 href="/settings"
-                className="hidden items-center gap-1.5 rounded-full border border-[#e6b9f0] bg-[#fdf4ff] px-3.5 py-2 text-xs font-semibold text-[#7b128e] hover:bg-[#f8d3ff] sm:inline-flex"
+                className={[
+                  "hidden min-h-9 items-center gap-1.5 rounded-full px-3 py-1 text-[11px] font-semibold transition-colors sm:inline-flex",
+                  accessibilityActive
+                    ? "bg-[#fdf4ff] text-[#6f0d82] hover:bg-[#f8dcff]"
+                    : "bg-[#f4f1f8] text-[#52525b] hover:bg-[#eae4f0]",
+                ].join(" ")}
               >
-                <AccessibilityIcon className="h-4 w-4" />
-                <span>Aksesibilitas aktif</span>
+                <span
+                  aria-hidden="true"
+                  className={[
+                    "h-2 w-2 rounded-full",
+                    accessibilityActive ? "bg-[#9312aa]" : "bg-[#6b6b76]",
+                  ].join(" ")}
+                />
+                <span>{accessibilityPillLabel}</span>
               </Link>
               {actions}
             </div>
@@ -175,12 +255,13 @@ export function AppShell({ title, subtitle, actions, children }: AppShellProps) 
             <nav
               id="navigasi-seluler"
               aria-label="Menu seluler"
-              className="border-t border-[#ece6ef] bg-white px-4 py-3 lg:hidden"
+              className="border-t border-[#eae4f0] bg-white px-4 py-3 lg:hidden"
             >
               <div className="space-y-1">
-                {navItems.map((item) => {
-                  const active = isActive(item.href)
-                  const Icon = item.icon
+                {sidebarItems.map((item) => {
+                  const active = isSidebarActive(item)
+                  const iconSrc =
+                    active && item.activeIcon ? item.activeIcon : item.icon
                   return (
                     <Link
                       key={item.href}
@@ -188,29 +269,37 @@ export function AppShell({ title, subtitle, actions, children }: AppShellProps) 
                       onClick={() => setMobileMenuOpen(false)}
                       aria-current={active ? "page" : undefined}
                       className={[
-                        "flex min-h-11 items-center gap-3 rounded-xl px-3 py-2.5 text-sm font-semibold",
+                        "flex min-h-11 items-center gap-3 rounded-[12px] px-3.5 py-2.5 text-sm",
                         active
-                          ? "bg-[#f8d3ff] text-[#333333]"
-                          : "text-[#595959] hover:bg-[#f4eff6] hover:text-[#333333]",
+                          ? "bg-[#f8dcff] font-bold text-[#6f0d82]"
+                          : "font-medium text-[#1e1e24] hover:bg-[#f7f7fa]",
                       ].join(" ")}
                     >
-                      <Icon className="h-5 w-5 shrink-0" />
+                      {/* eslint-disable-next-line @next/next/no-img-element */}
+                      <img
+                        src={iconSrc}
+                        alt=""
+                        aria-hidden="true"
+                        width={18}
+                        height={18}
+                        className="h-[18px] w-[18px] shrink-0"
+                      />
                       <span>{item.label}</span>
                     </Link>
                   )
                 })}
-                <div className="mt-2 flex items-center justify-between border-t border-[#ece6ef] px-3 pt-2.5">
+                <div className="mt-2 flex items-center justify-between border-t border-[#eae4f0] px-3 pt-2.5">
                   <Link
                     href="/"
                     onClick={() => setMobileMenuOpen(false)}
-                    className="min-h-11 inline-flex items-center text-sm font-semibold text-[#595959] hover:text-[#333333]"
+                    className="inline-flex min-h-11 items-center text-sm font-semibold text-[#6b6b76] hover:text-[#1e1e24]"
                   >
                     Halaman publik
                   </Link>
                   <Link
                     href="/login"
                     onClick={() => setMobileMenuOpen(false)}
-                    className="min-h-11 inline-flex items-center text-sm font-semibold text-[#9317a8] hover:text-[#7b128e]"
+                    className="inline-flex min-h-11 items-center text-sm font-semibold text-[#9312aa] hover:text-[#6f0d82]"
                   >
                     Masuk / Daftar
                   </Link>
@@ -222,19 +311,33 @@ export function AppShell({ title, subtitle, actions, children }: AppShellProps) 
 
         <main
           id="konten-utama"
-          className="mx-auto w-full max-w-6xl flex-1 px-4 py-6 pb-24 sm:px-6 sm:py-8 lg:px-8 lg:pb-10"
+          className="mx-auto w-full max-w-[1220px] flex-1 px-4 py-6 pb-24 sm:px-6 sm:py-7 lg:px-9 lg:pb-10"
         >
+          {!hidePageHeader ? (
+            <header className="mb-6 space-y-1.5">
+              <h1 className="text-[24px] font-bold tracking-[-0.015em] text-[#1e1e24] sm:text-[28px]">
+                {title}
+              </h1>
+              {subtitle ? (
+                <p className="max-w-3xl text-[14px] leading-relaxed text-[#6b6b76]">
+                  {subtitle}
+                </p>
+              ) : null}
+            </header>
+          ) : null}
           {children}
         </main>
 
         {/* Mobile bottom navigation */}
         <nav
           aria-label="Navigasi cepat seluler"
-          className="fixed inset-x-0 bottom-0 z-30 border-t border-[#e3dce7] bg-white pb-[env(safe-area-inset-bottom)] lg:hidden"
+          className="fixed inset-x-0 bottom-0 z-30 border-t border-[#eae4f0] bg-white pb-[env(safe-area-inset-bottom)] lg:hidden"
         >
           <div className="grid grid-cols-4">
-            {navItems.map((item) => {
-              const active = isActive(item.href)
+            {mobileBottomItems.map((item) => {
+              const active =
+                pathname === item.href ||
+                (item.href !== "/dashboard" && pathname.startsWith(`${item.href}/`))
               const Icon = item.icon
               return (
                 <Link
@@ -243,11 +346,11 @@ export function AppShell({ title, subtitle, actions, children }: AppShellProps) 
                   aria-current={active ? "page" : undefined}
                   className={[
                     "flex min-h-14 flex-col items-center justify-center gap-1 px-2 py-2 text-xs font-semibold",
-                    active ? "text-[#9317a8]" : "text-[#595959]",
+                    active ? "text-[#9312aa]" : "text-[#6b6b76]",
                   ].join(" ")}
                 >
                   <Icon className="h-5 w-5" />
-                  <span>{item.shortLabel}</span>
+                  <span>{item.label}</span>
                 </Link>
               )
             })}

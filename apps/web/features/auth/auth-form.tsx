@@ -3,7 +3,7 @@
 import Link from "next/link"
 import { useRouter, useSearchParams } from "next/navigation"
 import { useState, type FormEvent } from "react"
-import { Alert, Button, Card, InputField } from "@/components/ui"
+import { Alert, Button } from "@/components/ui"
 
 export interface AuthFormProps {
   mode: "login" | "register"
@@ -69,6 +69,8 @@ export function AuthForm({ mode }: AuthFormProps) {
   const [email, setEmail] = useState("")
   const [password, setPassword] = useState("")
   const [confirmPassword, setConfirmPassword] = useState("")
+  const [showPassword, setShowPassword] = useState(false)
+  const [showConfirmPassword, setShowConfirmPassword] = useState(false)
   const [fieldErrors, setFieldErrors] = useState<FieldErrors>({})
   const [submitting, setSubmitting] = useState(false)
   const [statusMessage, setStatusMessage] = useState<{
@@ -78,6 +80,14 @@ export function AuthForm({ mode }: AuthFormProps) {
   } | null>(null)
 
   const isRegister = mode === "register"
+  const loginHref =
+    returnTo !== "/dashboard"
+      ? `/login?returnTo=${encodeURIComponent(returnTo)}`
+      : "/login"
+  const registerHref =
+    returnTo !== "/dashboard"
+      ? `/register?returnTo=${encodeURIComponent(returnTo)}`
+      : "/register"
 
   function validate(): FieldErrors {
     const errors: FieldErrors = {}
@@ -122,28 +132,66 @@ export function AuthForm({ mode }: AuthFormProps) {
     }
 
     setSubmitting(true)
-    // TODO(S2-06): Sambungkan ke POST /api/v1/auth/login dan POST /api/v1/auth/signup setelah S1-13 selesai.
+    // TODO(S2-06): Sambungkan ke POST /api/v1/auth/login dan POST /api/v1/auth/signup dari API S1-13.
     window.setTimeout(() => {
       setSubmitting(false)
       setStatusMessage({
         tone: "info",
-        title: "Validasi formulir berhasil (pratinjau UI S1-15)",
+        title: "Validasi formulir berhasil (pratinjau UI)",
         description:
-          "Layanan autentikasi Supabase sedang disiapkan pada WBS S1-13 dan akan dihubungkan di S2-06. Anda tetap dapat meninjau tampilan beranda sekarang.",
+          "Tampilan ini masih berada dalam mode pratinjau lokal sebelum penyambungan endpoint autentikasi email dan kata sandi pada tahap integrasi S2-06. Anda tetap dapat meninjau halaman beranda sekarang.",
       })
-    }, 300)
+    }, 280)
   }
 
+  const inputBaseClass =
+    "w-full min-h-12 rounded-[14px] bg-[#f4f1f8] px-4 py-3 text-[13px] text-[#1e1e24] placeholder:text-[#6b6b76] border border-transparent transition-colors focus:border-[#9312aa] focus:bg-white focus-visible:outline-[3px] focus-visible:outline-offset-2 focus-visible:outline-[#9312aa]"
+
   return (
-    <Card padding="lg" radius="large" className="w-full max-w-md space-y-6">
-      <div className="space-y-1.5">
-        <h1 className="font-display text-3xl font-semibold tracking-tight text-[#333333]">
-          {isRegister ? "Daftar Akun RuangSetara" : "Masuk ke RuangSetara"}
+    <section
+      aria-label={isRegister ? "Formulir pendaftaran akun" : "Formulir masuk akun"}
+      className="flex w-full flex-col gap-[22px] rounded-[28px] bg-white px-6 py-7 shadow-[0_24px_48px_-8px_rgba(36,18,54,0.09),0_4px_12px_0_rgba(36,18,54,0.05)] sm:px-9 sm:py-[34px]"
+    >
+      {/* Segmented tabs matching Figma 502:971 */}
+      <nav
+        aria-label="Pilih masuk atau buat akun"
+        className="grid grid-cols-2 gap-1 rounded-full bg-[#f4f1f8] p-[5px]"
+      >
+        <Link
+          href={loginHref}
+          aria-current={!isRegister ? "page" : undefined}
+          className={[
+            "inline-flex min-h-10 items-center justify-center rounded-full text-[13px] transition-all",
+            !isRegister
+              ? "bg-white font-bold text-[#9312aa] shadow-[0_8px_18px_-3px_rgba(36,18,54,0.05),0_2px_4px_0_rgba(36,18,54,0.03)]"
+              : "font-medium text-[#5f5f6b] hover:text-[#1e1e24]",
+          ].join(" ")}
+        >
+          Masuk
+        </Link>
+        <Link
+          href={registerHref}
+          aria-current={isRegister ? "page" : undefined}
+          className={[
+            "inline-flex min-h-10 items-center justify-center rounded-full text-[13px] transition-all",
+            isRegister
+              ? "bg-white font-bold text-[#9312aa] shadow-[0_8px_18px_-3px_rgba(36,18,54,0.05),0_2px_4px_0_rgba(36,18,54,0.03)]"
+              : "font-medium text-[#5f5f6b] hover:text-[#1e1e24]",
+          ].join(" ")}
+        >
+          Buat Akun
+        </Link>
+      </nav>
+
+      {/* Header */}
+      <div className="space-y-1.5 text-center">
+        <h1 className="text-[24px] font-bold leading-snug text-[#1e1e24]">
+          {isRegister ? "Buat akun RuangSetara" : "Selamat datang kembali"}
         </h1>
-        <p className="text-sm leading-relaxed text-[#595959]">
+        <p className="text-[13px] leading-relaxed text-[#5f5f6b]">
           {isRegister
-            ? "Satu akun memberi akses ke RuangSetara Live dan Studio tanpa perlu pendaftaran sekolah."
-            : "Masuk untuk membuka pertemuan langsung, jadwal, dan koleksi Studio pribadi Anda."}
+            ? "Satu akun untuk mulai belajar di Live & Studio."
+            : "Masuk untuk mulai belajar di Live & Studio."}
         </p>
       </div>
 
@@ -172,124 +220,263 @@ export function AuthForm({ mode }: AuthFormProps) {
         />
       ) : null}
 
-      <form onSubmit={handleSubmit} noValidate className="space-y-4">
+      {/* Email / Password form (P0 email + password auth per PRD §2.1.1 & S1-13) */}
+      <form onSubmit={handleSubmit} noValidate className="flex flex-col gap-4">
         {isRegister ? (
-          <InputField
-            id="auth-name"
-            name="name"
-            type="text"
-            label="Nama tampilan"
-            placeholder="Nama lengkap Anda"
-            autoComplete="name"
-            required
-            value={name}
-            onChange={(event) => setName(event.target.value)}
-            error={fieldErrors.name}
-          />
+          <div className="flex flex-col gap-1.5">
+            <label
+              htmlFor="auth-name"
+              className="text-[12px] font-semibold text-[#1e1e24]"
+            >
+              Nama tampilan
+            </label>
+            <input
+              id="auth-name"
+              name="name"
+              type="text"
+              placeholder="Nama lengkap Anda"
+              autoComplete="name"
+              required
+              value={name}
+              aria-invalid={fieldErrors.name ? true : undefined}
+              aria-describedby={fieldErrors.name ? "auth-name-error" : undefined}
+              onChange={(event) => {
+                setName(event.target.value)
+                if (fieldErrors.name) {
+                  setFieldErrors((prev) => ({ ...prev, name: undefined }))
+                }
+              }}
+              className={[
+                inputBaseClass,
+                fieldErrors.name ? "border-[#b91c1c] bg-[#fef2f2]" : "",
+              ].join(" ")}
+            />
+            {fieldErrors.name ? (
+              <p
+                id="auth-name-error"
+                role="alert"
+                className="text-xs font-medium text-[#b91c1c]"
+              >
+                {fieldErrors.name}
+              </p>
+            ) : null}
+          </div>
         ) : null}
 
-        <InputField
-          id="auth-email"
-          name="email"
-          type="email"
-          label="Email"
-          placeholder="email@domain.id"
-          autoComplete="email"
-          required
-          value={email}
-          onChange={(event) => setEmail(event.target.value)}
-          error={fieldErrors.email}
-        />
+        <div className="flex flex-col gap-1.5">
+          <label
+            htmlFor="auth-email"
+            className="text-[12px] font-semibold text-[#1e1e24]"
+          >
+            Email
+          </label>
+          <input
+            id="auth-email"
+            name="email"
+            type="email"
+            placeholder="nama@email.com"
+            autoComplete="email"
+            required
+            value={email}
+            aria-invalid={fieldErrors.email ? true : undefined}
+            aria-describedby={fieldErrors.email ? "auth-email-error" : undefined}
+            onChange={(event) => {
+              setEmail(event.target.value)
+              if (fieldErrors.email) {
+                setFieldErrors((prev) => ({ ...prev, email: undefined }))
+              }
+            }}
+            className={[
+              inputBaseClass,
+              fieldErrors.email ? "border-[#b91c1c] bg-[#fef2f2]" : "",
+            ].join(" ")}
+          />
+          {fieldErrors.email ? (
+            <p
+              id="auth-email-error"
+              role="alert"
+              className="text-xs font-medium text-[#b91c1c]"
+            >
+              {fieldErrors.email}
+            </p>
+          ) : null}
+        </div>
 
-        <InputField
-          id="auth-password"
-          name="password"
-          type="password"
-          label="Kata sandi"
-          placeholder="Minimal 8 karakter"
-          autoComplete={isRegister ? "new-password" : "current-password"}
-          hint={
-            isRegister
-              ? "Gunakan minimal 8 karakter (disarankan 12 karakter atau lebih)."
-              : undefined
-          }
-          required
-          value={password}
-          onChange={(event) => setPassword(event.target.value)}
-          error={fieldErrors.password}
-        />
+        <div className="flex flex-col gap-1.5">
+          <label
+            htmlFor="auth-password"
+            className="text-[12px] font-semibold text-[#1e1e24]"
+          >
+            Kata sandi
+          </label>
+          <div className="relative">
+            <input
+              id="auth-password"
+              name="password"
+              type={showPassword ? "text" : "password"}
+              placeholder="Minimal 8 karakter"
+              autoComplete={isRegister ? "new-password" : "current-password"}
+              required
+              value={password}
+              aria-invalid={fieldErrors.password ? true : undefined}
+              aria-describedby={
+                fieldErrors.password ? "auth-password-error" : undefined
+              }
+              onChange={(event) => {
+                setPassword(event.target.value)
+                if (fieldErrors.password) {
+                  setFieldErrors((prev) => ({ ...prev, password: undefined }))
+                }
+              }}
+              className={[
+                inputBaseClass,
+                "pr-20",
+                fieldErrors.password ? "border-[#b91c1c] bg-[#fef2f2]" : "",
+              ].join(" ")}
+            />
+            <button
+              type="button"
+              onClick={() => setShowPassword((prev) => !prev)}
+              aria-label={
+                showPassword ? "Sembunyikan kata sandi" : "Tampilkan kata sandi"
+              }
+              className="absolute top-1/2 right-2 inline-flex min-h-9 -translate-y-1/2 items-center rounded-lg px-2.5 text-[11px] font-semibold text-[#6f0d82] hover:bg-[#f8dcff]/60"
+            >
+              {showPassword ? "Sembunyi" : "Lihat"}
+            </button>
+          </div>
+          {fieldErrors.password ? (
+            <p
+              id="auth-password-error"
+              role="alert"
+              className="text-xs font-medium text-[#b91c1c]"
+            >
+              {fieldErrors.password}
+            </p>
+          ) : null}
+        </div>
 
         {isRegister ? (
-          <InputField
-            id="auth-confirm-password"
-            name="confirmPassword"
-            type="password"
-            label="Ulangi kata sandi"
-            placeholder="Ketik ulang kata sandi"
-            autoComplete="new-password"
-            required
-            value={confirmPassword}
-            onChange={(event) => setConfirmPassword(event.target.value)}
-            error={fieldErrors.confirmPassword}
-          />
+          <div className="flex flex-col gap-1.5">
+            <label
+              htmlFor="auth-confirm-password"
+              className="text-[12px] font-semibold text-[#1e1e24]"
+            >
+              Ulangi kata sandi
+            </label>
+            <div className="relative">
+              <input
+                id="auth-confirm-password"
+                name="confirmPassword"
+                type={showConfirmPassword ? "text" : "password"}
+                placeholder="Ketik ulang kata sandi"
+                autoComplete="new-password"
+                required
+                value={confirmPassword}
+                aria-invalid={fieldErrors.confirmPassword ? true : undefined}
+                aria-describedby={
+                  fieldErrors.confirmPassword
+                    ? "auth-confirm-password-error"
+                    : undefined
+                }
+                onChange={(event) => {
+                  setConfirmPassword(event.target.value)
+                  if (fieldErrors.confirmPassword) {
+                    setFieldErrors((prev) => ({
+                      ...prev,
+                      confirmPassword: undefined,
+                    }))
+                  }
+                }}
+                className={[
+                  inputBaseClass,
+                  "pr-20",
+                  fieldErrors.confirmPassword
+                    ? "border-[#b91c1c] bg-[#fef2f2]"
+                    : "",
+                ].join(" ")}
+              />
+              <button
+                type="button"
+                onClick={() => setShowConfirmPassword((prev) => !prev)}
+                aria-label={
+                  showConfirmPassword
+                    ? "Sembunyikan konfirmasi kata sandi"
+                    : "Tampilkan konfirmasi kata sandi"
+                }
+                className="absolute top-1/2 right-2 inline-flex min-h-9 -translate-y-1/2 items-center rounded-lg px-2.5 text-[11px] font-semibold text-[#6f0d82] hover:bg-[#f8dcff]/60"
+              >
+                {showConfirmPassword ? "Sembunyi" : "Lihat"}
+              </button>
+            </div>
+            {fieldErrors.confirmPassword ? (
+              <p
+                id="auth-confirm-password-error"
+                role="alert"
+                className="text-xs font-medium text-[#b91c1c]"
+              >
+                {fieldErrors.confirmPassword}
+              </p>
+            ) : null}
+          </div>
         ) : null}
 
-        <Button
+        <button
           type="submit"
-          variant="primary"
-          size="lg"
-          fullWidth
-          loading={submitting}
-          loadingLabel={isRegister ? "Memeriksa data..." : "Memeriksa akun..."}
+          disabled={submitting}
+          aria-busy={submitting || undefined}
+          className="mt-1 inline-flex min-h-12 w-full items-center justify-center rounded-full bg-[#9312aa] px-6 text-[14px] font-semibold text-white shadow-[0_2px_4px_0_rgba(147,18,170,0.08),0_6px_16px_-2px_rgba(147,18,170,0.16)] transition-colors hover:bg-[#7b0e8f] active:bg-[#630b73] disabled:opacity-60"
         >
-          {isRegister ? "Daftar Akun" : "Masuk"}
-        </Button>
+          {submitting
+            ? isRegister
+              ? "Memeriksa data..."
+              : "Memeriksa akun..."
+            : isRegister
+              ? "Buat Akun"
+              : "Masuk"}
+        </button>
       </form>
 
       {!isRegister ? (
-        <div className="rounded-xl border border-[#ece6ef] bg-[#f9f7fa] p-3.5 text-xs leading-relaxed text-[#595959]">
-          <p className="font-semibold text-[#333333]">Kendala kata sandi?</p>
-          <p className="mt-1">
-            Pemulihan kata sandi mandiri belum tersedia pada versi awal. Hubungi dukungan tim RuangSetara apabila Anda memerlukan bantuan akses akun.
+        <div className="rounded-[16px] border border-[#eae4f0] bg-[#faf8fc] px-4 py-3 text-[12px] leading-relaxed text-[#52525b]">
+          <p className="font-semibold text-[#1e1e24]">Kendala kata sandi?</p>
+          <p className="mt-0.5">
+            Pada rilis awal ini, bantuan pemulihan kata sandi ditangani langsung melalui dukungan tim di{" "}
+            <a
+              href="mailto:halo@ruangsetara.id"
+              className="font-semibold text-[#9312aa] underline underline-offset-2 hover:text-[#6f0d82]"
+            >
+              halo@ruangsetara.id
+            </a>
+            .
           </p>
         </div>
-      ) : (
-        <p className="text-xs leading-relaxed text-[#595959]">
-          RuangSetara tidak mewajibkan Anda mengisi informasi disabilitas atau jenjang pendidikan untuk menggunakan fitur aksesibilitas.
-        </p>
-      )}
+      ) : null}
 
-      <div className="border-t border-[#ece6ef] pt-4 text-center text-sm text-[#595959]">
+      {/* Bottom switch link matching Figma 502:989 */}
+      <p className="text-center text-[12px] text-[#5f5f6b]">
         {isRegister ? (
           <>
-            Sudah memiliki akun?{" "}
+            Sudah punya akun?{" "}
             <Link
-              href={
-                returnTo !== "/dashboard"
-                  ? `/login?returnTo=${encodeURIComponent(returnTo)}`
-                  : "/login"
-              }
-              className="font-semibold text-[#9317a8] underline underline-offset-4 hover:text-[#7b128e]"
+              href={loginHref}
+              className="font-bold text-[#9312aa] hover:underline"
             >
-              Masuk di sini
+              Masuk
             </Link>
           </>
         ) : (
           <>
-            Belum memiliki akun?{" "}
+            Belum punya akun?{" "}
             <Link
-              href={
-                returnTo !== "/dashboard"
-                  ? `/register?returnTo=${encodeURIComponent(returnTo)}`
-                  : "/register"
-              }
-              className="font-semibold text-[#9317a8] underline underline-offset-4 hover:text-[#7b128e]"
+              href={registerHref}
+              className="font-bold text-[#9312aa] hover:underline"
             >
-              Daftar akun baru
+              Buat akun
             </Link>
           </>
         )}
-      </div>
-    </Card>
+      </p>
+    </section>
   )
 }
