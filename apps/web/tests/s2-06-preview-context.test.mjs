@@ -158,3 +158,75 @@ test("removePreviewMeeting removes created meeting cleanly", () => {
     false
   )
 })
+
+test("localStorage quota failure preserves newly created db_basic session in memory even when old localStorage data remains readable", () => {
+  const prevWindow = globalThis.window
+  const storageMap = new Map()
+  let failWrites = false
+
+  globalThis.window = {
+    localStorage: {
+      getItem(key) {
+        return storageMap.has(key) ? storageMap.get(key) : null
+      },
+      setItem(key, value) {
+        if (failWrites) {
+          throw new Error("QuotaExceededError")
+        }
+        storageMap.set(key, String(value))
+      },
+      removeItem(key) {
+        storageMap.delete(key)
+      },
+    },
+    addEventListener() {},
+    removeEventListener() {},
+    dispatchEvent() {
+      return true
+    },
+  }
+
+  try {
+    resetPreviewMeetingsStoreForTests()
+
+    // 1. Persist RSABCDE1 (ipa_wujud) normally into localStorage
+    const first = createPreviewMeeting({
+      code: "RSABCDE1",
+      title: "Sesi IPA Lama",
+      contextId: "ipa_wujud",
+      scheduleLabel: "Hari ini, 09.00 WIB",
+    })
+    assert.equal(first.code, "RSABCDE1")
+    assert.equal(resolvePreviewMeeting("RSABCDE1").contextId, "ipa_wujud")
+
+    // 2. Simulate full browser storage: setItem throws, while getItem still returns old RSABCDE1 data
+    failWrites = true
+    const second = createPreviewMeeting({
+      code: "RSABCDE2",
+      title: "Praktikum Relasi Basis Data",
+      contextId: "db_basic",
+      scheduleLabel: "Baru dibuat · Hari ini",
+    })
+    assert.equal(second.code, "RSABCDE2")
+    assert.equal(second.contextId, "db_basic")
+
+    // 3. Subsequent reads across Pre-Join & Live Room must NOT be overwritten by stale localStorage
+    const resolvedSecond = resolvePreviewMeeting("RSABCDE2")
+    assert.equal(resolvedSecond.title, "Praktikum Relasi Basis Data")
+    assert.equal(resolvedSecond.contextId, "db_basic")
+    assert.equal(resolvePreviewMeeting(second.id).contextId, "db_basic")
+
+    // Existing RSABCDE1 remains intact alongside RSABCDE2
+    assert.equal(resolvePreviewMeeting("RSABCDE1").contextId, "ipa_wujud")
+    const list = getPreviewMeetingsSnapshot()
+    assert.ok(list.some((m) => m.code === "RSABCDE2" && m.contextId === "db_basic"))
+    assert.ok(list.some((m) => m.code === "RSABCDE1" && m.contextId === "ipa_wujud"))
+  } finally {
+    resetPreviewMeetingsStoreForTests()
+    if (prevWindow === undefined) {
+      delete globalThis.window
+    } else {
+      globalThis.window = prevWindow
+    }
+  }
+})

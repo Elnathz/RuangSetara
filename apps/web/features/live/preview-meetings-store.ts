@@ -35,6 +35,7 @@ const SERVER_SNAPSHOT: FixtureMeeting[] = FIXTURE_MEETINGS
 let memoryFallback: FixtureMeeting[] | null = null
 let cachedRaw: string | null = null
 let cachedMeetings: FixtureMeeting[] = SERVER_SNAPSHOT
+let storageSyncDirty = false
 
 export interface CreatePreviewMeetingInput {
   code?: string
@@ -132,9 +133,12 @@ function writeMeetings(next: FixtureMeeting[]): boolean {
     const serialized = JSON.stringify(next)
     window.localStorage.setItem(STORAGE_KEY, serialized)
     cachedRaw = serialized
+    storageSyncDirty = false
     persisted = true
   } catch {
-    cachedRaw = null
+    // Keep authoritative in-memory state when browser storage quota is full
+    // so stale localStorage.getItem() data never overwrites newly created sessions.
+    storageSyncDirty = true
   }
 
   window.dispatchEvent(new Event(UPDATE_EVENT))
@@ -144,6 +148,9 @@ function writeMeetings(next: FixtureMeeting[]): boolean {
 export function getPreviewMeetingsSnapshot(): FixtureMeeting[] {
   if (typeof window === "undefined") {
     return memoryFallback ?? SERVER_SNAPSHOT
+  }
+  if (storageSyncDirty && memoryFallback !== null) {
+    return memoryFallback
   }
   const raw = readStorageRaw()
   if (raw === null) {
@@ -172,6 +179,7 @@ export function subscribePreviewMeetings(listener: () => void): () => void {
   }
   const onStorage = (event: StorageEvent) => {
     if (event.key === null || event.key === STORAGE_KEY) {
+      storageSyncDirty = false
       listener()
     }
   }
@@ -304,6 +312,7 @@ export function resetPreviewMeetingsStoreForTests(): void {
   memoryFallback = null
   cachedRaw = null
   cachedMeetings = SERVER_SNAPSHOT
+  storageSyncDirty = false
   if (typeof window !== "undefined") {
     try {
       window.localStorage.removeItem(STORAGE_KEY)
