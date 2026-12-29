@@ -174,11 +174,11 @@ export async function POST(
 
     // TDD §4.2: Client may send a segment cursor, never trusted caption text.
     const outcome = smartRepeatStore.createOrDedupe({
-      roomId: id,
-      requesterId: user.id,
+      roomId: access.ctx.meeting.id,
+      requesterId: user.id.toLowerCase(),
       requesterName,
-      requestId: effectiveRequestId,
-      segmentId: validated.lastSeenSegmentId,
+      requestId: effectiveRequestId?.toLowerCase() ?? null,
+      segmentId: validated.lastSeenSegmentId?.toLowerCase() ?? null,
       contextText: null,
       speakerName: null,
     })

@@ -73,6 +73,14 @@ export async function getAuthorizedMeetingMember(
   }
 
   if (meeting.host_id === userId) {
+    if (options.requireActiveSeat && meeting.status !== "active") {
+      return {
+        ok: false,
+        code: "ROOM_NOT_ACTIVE",
+        status: 409,
+        message: "Pertemuan sedang tidak aktif.",
+      }
+    }
     return { ok: true, ctx: { meeting, role: "host" } }
   }
 
@@ -86,6 +94,15 @@ export async function getAuthorizedMeetingMember(
   }
 
   if (options.requireActiveSeat) {
+    if (meeting.status !== "active") {
+      return {
+        ok: false,
+        code: "ROOM_NOT_ACTIVE",
+        status: 409,
+        message: "Pertemuan sedang tidak aktif.",
+      }
+    }
+
     const hasActiveReservation =
       member.state === "reserved" &&
       member.reserved_until !== null &&

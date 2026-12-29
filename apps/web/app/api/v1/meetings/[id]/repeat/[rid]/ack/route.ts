@@ -87,7 +87,10 @@ export async function POST(
       )
     }
 
-    const result = smartRepeatStore.acknowledge(id, rid)
+    const result = smartRepeatStore.acknowledge(
+      access.ctx.meeting.id,
+      rid.toLowerCase()
+    )
     if (!result.ok) {
       if (result.code === "RESOURCE_NOT_FOUND") {
         return apiError(

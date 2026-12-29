@@ -44,8 +44,18 @@ export type TransitionRepeatOutcome =
 // TDD §13: 30s generic bucket dedupe, 5s cooldown, transient in-memory per room (no DB persistence).
 const GENERIC_DEDUPE_WINDOW_MS = 30_000
 const REQUESTER_COOLDOWN_MS = 5_000
-const ROOM_IDLE_TTL_MS = 2 * 60 * 60 * 1_000
+const ROOM_IDLE_TTL_MS = 5 * 60 * 60 * 1_000
 const MAX_REQUESTS_PER_ROOM = 200
+const MAX_ACTIVE_ROOMS = 200
+
+function normalizeId(value: string): string {
+  return value.trim().toLowerCase()
+}
+
+function normalizeOptionalId(value?: string | null): string | null {
+  const trimmed = value?.trim()
+  return trimmed ? trimmed.toLowerCase() : null
+}
 
 interface RoomRepeatBucket {
   requests: RepeatRequestRecord[]
@@ -84,17 +94,19 @@ export class SmartRepeatStore {
     nowMs = Date.now()
   ): CreateRepeatOutcome {
     this.pruneExpiredRooms(nowMs)
-    const bucket = this.getOrCreateBucket(params.roomId, nowMs)
+    const roomId = normalizeId(params.roomId)
+    const requesterId = normalizeId(params.requesterId)
+    const bucket = this.getOrCreateBucket(roomId, nowMs)
 
-    const requestedId = params.requestId?.trim() || null
-    const segmentId = params.segmentId?.trim() || null
+    const requestedId = normalizeOptionalId(params.requestId)
+    const segmentId = normalizeOptionalId(params.segmentId)
 
     if (requestedId) {
       const byId = bucket.requests.find((item) => item.request_id === requestedId)
       if (byId) {
         // Reject cross-user request_id collision or same-key payload mismatch (TDD §15.1).
         if (
-          byId.requester_id !== params.requesterId ||
+          byId.requester_id !== requesterId ||
           byId.segment_id !== segmentId
         ) {
           return { kind: "conflict" }
@@ -106,7 +118,7 @@ export class SmartRepeatStore {
     // Deduplicate pending requests from the same requester on the same segment
     // or within the 30-second generic bucket (TDD §13).
     const existingPending = bucket.requests.find((item) => {
-      if (item.requester_id !== params.requesterId || item.status !== "pending") {
+      if (item.requester_id !== requesterId || item.status !== "pending") {
         return false
       }
       if (segmentId !== null) {
@@ -123,7 +135,7 @@ export class SmartRepeatStore {
     }
 
     // 5-second cooldown for creating a new distinct request per requester.
-    const lastCreated = bucket.lastCreatedByUser.get(params.requesterId)
+    const lastCreated = bucket.lastCreatedByUser.get(requesterId)
     if (lastCreated !== undefined && nowMs - lastCreated < REQUESTER_COOLDOWN_MS) {
       const retryMs = Math.max(1_000, REQUESTER_COOLDOWN_MS - (nowMs - lastCreated))
       return { kind: "cooldown", retryAfterSeconds: Math.ceil(retryMs / 1_000) }
@@ -143,8 +155,8 @@ export class SmartRepeatStore {
 
     const record: RepeatRequestRecord = {
       request_id: requestedId ?? randomUUID(),
-      room_id: params.roomId,
-      requester_id: params.requesterId,
+      room_id: roomId,
+      requester_id: requesterId,
       requester_name: params.requesterName,
       segment_id: segmentId,
       context_text: params.contextText?.trim() || null,
@@ -157,7 +169,7 @@ export class SmartRepeatStore {
     }
 
     bucket.requests.push(record)
-    bucket.lastCreatedByUser.set(params.requesterId, nowMs)
+    bucket.lastCreatedByUser.set(requesterId, nowMs)
 
     return { kind: "created", item: toPublicItem(record) }
   }
@@ -167,11 +179,14 @@ export class SmartRepeatStore {
     requestId: string,
     nowMs = Date.now()
   ): TransitionRepeatOutcome {
-    const bucket = this.rooms.get(roomId)
+    const normalizedRoomId = normalizeId(roomId)
+    const normalizedRequestId = normalizeId(requestId)
+    const bucket = this.getLiveBucket(normalizedRoomId, nowMs)
     if (!bucket) return { ok: false, code: "RESOURCE_NOT_FOUND" }
-    bucket.touchedAtMs = nowMs
 
-    const record = bucket.requests.find((item) => item.request_id === requestId)
+    const record = bucket.requests.find(
+      (item) => item.request_id === normalizedRequestId
+    )
     if (!record) return { ok: false, code: "RESOURCE_NOT_FOUND" }
 
     if (record.status === "closed") {
@@ -191,11 +206,14 @@ export class SmartRepeatStore {
     requestId: string,
     nowMs = Date.now()
   ): TransitionRepeatOutcome {
-    const bucket = this.rooms.get(roomId)
+    const normalizedRoomId = normalizeId(roomId)
+    const normalizedRequestId = normalizeId(requestId)
+    const bucket = this.getLiveBucket(normalizedRoomId, nowMs)
     if (!bucket) return { ok: false, code: "RESOURCE_NOT_FOUND" }
-    bucket.touchedAtMs = nowMs
 
-    const record = bucket.requests.find((item) => item.request_id === requestId)
+    const record = bucket.requests.find(
+      (item) => item.request_id === normalizedRequestId
+    )
     if (!record) return { ok: false, code: "RESOURCE_NOT_FOUND" }
 
     // Idempotent close (TDD §15.2).
@@ -210,12 +228,15 @@ export class SmartRepeatStore {
   getSnapshotState(
     roomId: string,
     viewerId: string,
-    isHost: boolean
+    isHost: boolean,
+    nowMs = Date.now()
   ): {
     my_pending: RepeatPublicItem | null
     host_queue: RepeatPublicItem[]
   } {
-    const bucket = this.rooms.get(roomId)
+    const normalizedRoomId = normalizeId(roomId)
+    const normalizedViewerId = normalizeId(viewerId)
+    const bucket = this.getLiveBucket(normalizedRoomId, nowMs)
     if (!bucket) {
       return { my_pending: null, host_queue: [] }
     }
@@ -224,7 +245,7 @@ export class SmartRepeatStore {
       .reverse()
       .find(
         (item) =>
-          item.requester_id === viewerId &&
+          item.requester_id === normalizedViewerId &&
           (item.status === "pending" || item.status === "acknowledged")
       )
 
@@ -244,16 +265,40 @@ export class SmartRepeatStore {
   }
 
   clearRoom(roomId: string): void {
-    this.rooms.delete(roomId)
+    this.rooms.delete(normalizeId(roomId))
   }
 
   resetAll(): void {
     this.rooms.clear()
   }
 
+  private getLiveBucket(roomId: string, nowMs: number): RoomRepeatBucket | null {
+    const bucket = this.rooms.get(roomId)
+    if (!bucket) return null
+    if (nowMs - bucket.touchedAtMs > ROOM_IDLE_TTL_MS) {
+      this.rooms.delete(roomId)
+      return null
+    }
+    bucket.touchedAtMs = nowMs
+    return bucket
+  }
+
   private getOrCreateBucket(roomId: string, nowMs: number): RoomRepeatBucket {
     let bucket = this.rooms.get(roomId)
     if (!bucket) {
+      if (this.rooms.size >= MAX_ACTIVE_ROOMS) {
+        let oldestRoomId: string | null = null
+        let oldestTouched = Number.POSITIVE_INFINITY
+        for (const [existingId, existingBucket] of this.rooms.entries()) {
+          if (existingBucket.touchedAtMs < oldestTouched) {
+            oldestTouched = existingBucket.touchedAtMs
+            oldestRoomId = existingId
+          }
+        }
+        if (oldestRoomId !== null) {
+          this.rooms.delete(oldestRoomId)
+        }
+      }
       bucket = {
         requests: [],
         lastCreatedByUser: new Map(),

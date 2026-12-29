@@ -87,7 +87,10 @@ export async function POST(
       )
     }
 
-    const result = smartRepeatStore.close(id, rid)
+    const result = smartRepeatStore.close(
+      access.ctx.meeting.id,
+      rid.toLowerCase()
+    )
     if (!result.ok) {
       return apiError(
         "RESOURCE_NOT_FOUND",

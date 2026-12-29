@@ -98,6 +98,8 @@ export async function POST(
       })
     }
 
+    smartRepeatStore.clearRoom(row.id)
+
     if (row.provider_room) {
       try {
         await deleteLiveKitRoom(row.provider_room)
@@ -107,8 +109,6 @@ export async function POST(
         }
       }
     }
-
-    smartRepeatStore.clearRoom(id)
 
     return apiSuccess(
       {

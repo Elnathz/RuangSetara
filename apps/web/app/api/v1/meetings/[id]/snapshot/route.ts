@@ -5,6 +5,7 @@ import {
 } from "@/lib/server/api-response"
 import { getAuthorizedMeetingMember } from "@/lib/server/meeting-access"
 import { isValidUuid } from "@/lib/server/meeting-validation"
+import { mutationRateLimiter } from "@/lib/server/rate-limit"
 import { smartRepeatStore } from "@/lib/server/repeat-store"
 import {
   SupabaseConfigError,
@@ -40,6 +41,20 @@ export async function GET(
       )
     }
 
+    const rateCheck = mutationRateLimiter.check(`snapshot:${user.id}`)
+    if (!rateCheck.allowed) {
+      return apiError(
+        "RATE_LIMITED",
+        "Terlalu banyak permintaan snapshot. Silakan tunggu sebentar.",
+        {
+          status: 429,
+          retryable: true,
+          requestId,
+          headers: { "Retry-After": String(rateCheck.retryAfterSeconds) },
+        }
+      )
+    }
+
     const access = await getAuthorizedMeetingMember(supabase, id, user.id, {
       requireActiveSeat: true,
     })
@@ -60,16 +75,24 @@ export async function GET(
     }
 
     const repeatState = smartRepeatStore.getSnapshotState(
-      id,
-      user.id,
+      meeting.id,
+      user.id.toLowerCase(),
       role === "host"
     )
 
     const { data: rosterRows, error: rosterError } = await supabase
-      .rpc("get_meeting_roster", { p_meeting_id: id })
+      .rpc("get_meeting_roster", { p_meeting_id: meeting.id })
       .returns<{ id: string; display_name: string; role: "host" | "participant" }[]>()
 
     if (rosterError) {
+      const msg = rosterError.message ?? ""
+      if (rosterError.code === "42501" || msg.includes("FORBIDDEN")) {
+        return apiError(
+          "ROOM_NOT_ACTIVE",
+          "Sesi pertemuan sudah tidak aktif atau akses Anda berubah.",
+          { status: 409, requestId }
+        )
+      }
       return apiError(
         "INTERNAL_ERROR",
         "Gagal memuat daftar peserta pertemuan.",
