@@ -1,0 +1,90 @@
+import { AccessToken, RoomServiceClient } from "livekit-server-sdk"
+
+export class LiveKitConfigError extends Error {
+  constructor(message: string) {
+    super(message)
+    this.name = "LiveKitConfigError"
+  }
+}
+
+export interface LiveKitEnvConfig {
+  url: string
+  httpUrl: string
+  apiKey: string
+  apiSecret: string
+}
+
+// TDD §7.1: 10 human participants + 1 internal AI bot = max 11.
+export const LIVEKIT_MAX_PARTICIPANTS = 11
+export const LIVEKIT_TOKEN_TTL_SECONDS = 120
+
+export function getLiveKitConfig(): LiveKitEnvConfig {
+  const url = process.env.LIVEKIT_URL?.trim()
+  const apiKey = process.env.LIVEKIT_API_KEY?.trim()
+  const apiSecret = process.env.LIVEKIT_API_SECRET?.trim()
+
+  if (!url || !apiKey || !apiSecret) {
+    throw new LiveKitConfigError(
+      "LIVEKIT_URL, LIVEKIT_API_KEY, dan LIVEKIT_API_SECRET belum dikonfigurasi pada server."
+    )
+  }
+
+  const httpUrl = url
+    .replace(/^wss:\/\//i, "https://")
+    .replace(/^ws:\/\//i, "http://")
+
+  return { url, httpUrl, apiKey, apiSecret }
+}
+
+export function buildProviderRoomName(meetingId: string): string {
+  return `rs-room-${meetingId}`
+}
+
+export async function ensureLiveKitRoom(roomName: string): Promise<void> {
+  const { httpUrl, apiKey, apiSecret } = getLiveKitConfig()
+  const client = new RoomServiceClient(httpUrl, apiKey, apiSecret)
+  await client.createRoom({
+    name: roomName,
+    maxParticipants: LIVEKIT_MAX_PARTICIPANTS,
+    emptyTimeout: 300,
+  })
+}
+
+export async function deleteLiveKitRoom(roomName: string): Promise<void> {
+  const { httpUrl, apiKey, apiSecret } = getLiveKitConfig()
+  const client = new RoomServiceClient(httpUrl, apiKey, apiSecret)
+  try {
+    await client.deleteRoom(roomName)
+  } catch {
+    // Idempotent: room may already be closed or expired on the SFU.
+  }
+}
+
+export async function createLiveKitJoinToken(params: {
+  roomName: string
+  userId: string
+  displayName: string
+  role: "host" | "participant"
+}): Promise<{ token: string; livekitUrl: string; expiresInSeconds: number }> {
+  const { url, apiKey, apiSecret } = getLiveKitConfig()
+  const token = new AccessToken(apiKey, apiSecret, {
+    identity: params.userId,
+    name: params.displayName,
+    ttl: LIVEKIT_TOKEN_TTL_SECONDS,
+    metadata: JSON.stringify({ role: params.role }),
+  })
+
+  token.addGrant({
+    room: params.roomName,
+    roomJoin: true,
+    canPublish: true,
+    canSubscribe: true,
+    canPublishData: true,
+  })
+
+  return {
+    token: await token.toJwt(),
+    livekitUrl: url,
+    expiresInSeconds: LIVEKIT_TOKEN_TTL_SECONDS,
+  }
+}
