@@ -30,7 +30,18 @@ Browser memeriksa identitas pengirim dari LiveKit terhadap snapshot server. Abai
 
 Saat koneksi pulih atau bot terverifikasi mengirim `room_epoch` yang lebih baru, ambil `GET /api/v1/meetings/{id}/snapshot` sebelum melanjutkan animasi. Snapshot menjadi acuan untuk identitas pengirim, `context_id`, epoch aktif, status, roster, state Minta Ulang, dan 1–2 segmen terakhir yang masih relevan. Saat `room_epoch` berubah, kosongkan antrean dan reset urutan. Pada `room_epoch` yang sama, event terurut dari bot terverifikasi boleh menaikkan `speaker_epoch`. Batalkan cue dari pembicara sebelumnya. Subtitle dari snapshot boleh tampil sebagai konteks. Putar hanya rencana yang cocok dengan epoch aktif dan masih dalam tenggat awalnya.
 
-**Heartbeat:** Bot mengirim heartbeat setiap **2 detik**. Jika heartbeat berhenti melewati **6 detik**, browser menampilkan status gangguan penerjemahan (`disrupted`). Video, audio pertemuan, dan chat tetap berfungsi selama koneksinya tersedia.
+**Heartbeat (`rs.heartbeat`):** Bot mengirim paket `rs.heartbeat` setiap **2 detik** (disarankan `reliable: false`) memakai envelope umum v1 yang sama. Payload minimum `data`:
+
+```json
+{
+  "epoch": 2,
+  "status": "listening",
+  "active_speaker_id": "00000000-0000-4000-8000-000000000301",
+  "last_seq": 44
+}
+```
+
+**Aturan reset watchdog 6 detik:** Browser mereset penghitung gangguan **6 detik** hanya ketika menerima paket terverifikasi dari `bot_identity` pada `room_epoch` aktif untuk salah satu topik bot: `rs.heartbeat`, `rs.caption.final`, `rs.animation.plan`, atau `rs.status`. Paket dari peserta lain (mis. `chat.message`) atau dari `room_epoch` lama **tidak** mereset penghitung. Jika penghitung melewati **6 detik** tanpa paket bot yang valid, browser menampilkan status gangguan penerjemahan (`disrupted`). Video, audio pertemuan, dan chat tetap berfungsi selama koneksinya tersedia.
 
 ## Snapshot Live
 
@@ -43,8 +54,9 @@ Saat koneksi pulih atau bot terverifikasi mengirim `room_epoch` yang lebih baru,
 - `active_speaker_id` adalah UUID pembicara aktif atau `null`. `participants` menyediakan `{ id, display_name, role }` (`host | participant`) untuk label pembicara. `speaker_id` pada caption mengacu pada `id` tersebut bila anggota masih ada di roster.
 - `recent_segments` berisi paling banyak dua caption relevan, terurut menurut `seq` dalam `room_epoch` yang sama. Tiap entri memakai field `rs.caption.final` dengan nilai `mode` terakhir yang diketahui. `animation_plan` berisi payload `rs.animation.plan` atau `null`. Pakai `spoken_end_at` dan `expires_at` semula saat menyambung kembali.
 - `repeat` menyediakan state transien Smart Repeat Request (`pending | acknowledged | closed`):
-  - `my_pending`: permintaan aktif terbaru milik pemanggil (atau `null`).
+  - `my_pending`: permintaan aktif terbaru milik pemanggil memakai bentuk objek yang sama dengan item pada `host_queue` (atau `null`).
   - `host_queue`: antrean FIFO permintaan aktif (`pending` / `acknowledged`) khusus untuk host; selalu array kosong `[]` bagi non-host.
+  - `context_text` dan `speaker_name` bertipe `string | null`: bernilai `null` pada permintaan umum tanpa `segment_id` maupun ketika server belum menyimpan ringkasan teks segmen tersebut (klien tidak mengirim teks subtitle tepercaya ke server).
 
 ```json
 {

@@ -15,7 +15,7 @@ Kontrak final v1 (WBS S1-09 · FR-08, FR-09, FR-10, FR-13) berdasarkan kesepakat
 | `failed` | `failed`, atau belum ada jika validasi unggahan gagal | Tampilkan error yang dikembalikan. Tawarkan **Coba lagi** jika `data.can_retry` bernilai `true`. |
 | `deleting` | `cancelled` jika job telah dibatalkan | Tutup akses ke pemutar dan tampilkan status penghapusan. |
 
-Ringkasan aset selalu memuat `context_id` dan `can_retry` sebagai boolean. Server mengirim `can_retry: true` jika aset gagal karena penyebab sementara (mis. `PROVIDER_UNAVAILABLE` atau worker restart), file sumber yang valid masih tersedia di volume, dan tidak ada job aktif lain di akun yang sama. Kegagalan permanen — termasuk `NO_SPEECH`, `UNSUPPORTED_MEDIA`, `DURATION_LIMIT`, `UPLOAD_TOO_LARGE`, atau ketika file sumber sudah hilang — selalu menghasilkan `can_retry: false`. `job` bernilai `null` sebelum job dibuat. Saat menerima permintaan retry, server memeriksa lagi akses, status, dan ketersediaan sumber.
+Ringkasan aset selalu memuat `context_id` (`string`, salah satu dari `general | ipa_wujud | math_bangun_datar | db_basic`, default `general`) dan `can_retry` (`boolean`). Server mengirim `can_retry: true` hanya jika aset berstatus `failed` karena penyebab sementara (mis. `PROVIDER_UNAVAILABLE` atau worker restart), keberadaan file sumber yang valid sudah terverifikasi di volume, dan tidak ada job aktif lain di akun yang sama. Jika keberadaan sumber belum dapat dipastikan, `error_code` bernilai `null`, terjadi kegagalan permanen (`NO_SPEECH`, `UNSUPPORTED_MEDIA`, `DURATION_LIMIT`, `UPLOAD_TOO_LARGE`), atau masih ada job aktif lain di akun yang sama, server wajib mengirim `can_retry: false`. `job` bernilai `null` sebelum job dibuat. Saat menerima permintaan retry, server memeriksa lagi akses, status, dan ketersediaan sumber.
 
 | `job.stage` | Tahap pemrosesan |
 | --- | --- |
@@ -99,7 +99,7 @@ Contoh kegagalan permanen yang **dilarang dicoba ulang** (`can_retry: false`):
   "context_id": "ipa_wujud",
   "result_version": 1,
   "engine_version": "rs-fixture-engine-1",
-  "glossary_version": "rs-glossary-1",
+  "glossary_version": "0.1.0",
   "library_version": "rs-fixture-1",
   "rig_version": "rs-humanoid-v1",
   "duration_ms": 9000,
