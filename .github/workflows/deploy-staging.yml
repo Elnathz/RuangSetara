@@ -14,7 +14,7 @@ jobs:
     uses: ./.github/workflows/ci.yml
   deploy:
     needs: quality
-    if: github.ref == 'refs/heads/develop' && vars.STAGING_DEPLOY_ENABLED == 'true'
+    if: needs.quality.result == 'success' && github.ref == 'refs/heads/develop' && vars.STAGING_DEPLOY_ENABLED == 'true'
     runs-on: ubuntu-latest
     environment: staging
     steps:
@@ -28,7 +28,7 @@ jobs:
         run: |
           set -euo pipefail
           test -n "$HOST" && test -n "$USER" && test -n "$SSH_KEY" && test -n "$KNOWN_HOSTS"
-          [[ "$COMMIT" =~ ^[0-9a-f]{40}$ ]]
+          LC_ALL=C bash -c '[[ "$1" =~ ^[0-9a-f]{40}$ ]]' _ "$COMMIT"
           install -m 700 -d ~/.ssh
           printf '%s\n' "$SSH_KEY" > ~/.ssh/ruangsetara
           printf '%s\n' "$KNOWN_HOSTS" > ~/.ssh/known_hosts
@@ -44,7 +44,7 @@ jobs:
           docker compose --env-file .env -f infrastructure/compose.yml config --quiet
           docker compose --env-file .env -f infrastructure/compose.yml up -d --build --wait
           docker compose --env-file .env -f infrastructure/compose.yml ps
-          docker compose --env-file .env -f infrastructure/compose.yml exec -T web node -e "fetch('http://127.0.0.1:3000/api/healthz').then(async r=>{console.log('WEB_HEALTHZ',r.status,await r.text());if(!r.ok)process.exit(1)}).catch(()=>process.exit(1))"
-          docker compose --env-file .env -f infrastructure/compose.yml exec -T web node -e "fetch('http://127.0.0.1:3000/api/v1/studio/uploads',{method:'POST'}).then(r=>{console.log('UPLOADS_ROUTE',r.status);if(r.status!==401&&r.status!==403)process.exit(1)}).catch(()=>process.exit(1))"
-          docker compose --env-file .env -f infrastructure/compose.yml exec -T ai python -c "import urllib.request; r=urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=4); print('AI_HEALTHZ', r.status, r.read().decode())"
+          docker compose --env-file .env -f infrastructure/compose.yml exec -T web node -e "fetch('http://127.0.0.1:3000/api/healthz',{signal:AbortSignal.timeout(5000)}).then(async r=>{const t=await r.text();console.log('WEB_HEALTHZ',r.status,t);if(!r.ok)process.exit(1)}).catch(e=>{console.error(e);process.exit(1)})"
+          docker compose --env-file .env -f infrastructure/compose.yml exec -T web node -e "fetch('http://127.0.0.1:3000/api/v1/studio/uploads',{method:'POST',signal:AbortSignal.timeout(5000)}).then(async r=>{const t=await r.text();console.log('UPLOADS_ROUTE',r.status,t);if(r.status!==401&&r.status!==403)process.exit(1)}).catch(e=>{console.error(e);process.exit(1)})"
+          docker compose --env-file .env -f infrastructure/compose.yml exec -T ai python -c "import urllib.request; r=urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=4); body=r.read().decode(); print('AI_HEALTHZ', r.status, body); assert r.status == 200"
           REMOTE
