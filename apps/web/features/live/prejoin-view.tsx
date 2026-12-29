@@ -3,7 +3,7 @@
 import Image from "next/image"
 import Link from "next/link"
 import { useRouter } from "next/navigation"
-import { useEffect, useRef, useState, useSyncExternalStore } from "react"
+import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react"
 import {
   Alert,
   Button,
@@ -21,11 +21,13 @@ import {
   subscribePreferences,
   type AvatarCharacterOption,
 } from "@/features/auth/accessibility-preferences"
+import { getLearningContextMeta } from "@/features/live/contracts"
 import {
-  getLearningContextMeta,
-  resolveFixtureMeetingByCode,
-  type ResolvedMeetingPreview,
-} from "@/features/live/contracts"
+  getPreviewMeetingsSnapshot,
+  getServerPreviewMeetingsSnapshot,
+  resolvePreviewMeeting,
+  subscribePreviewMeetings,
+} from "@/features/live/preview-meetings-store"
 import {
   savePrejoinSelection,
   useMediaDevices,
@@ -48,8 +50,14 @@ function getInitials(name: string): string {
 export function PrejoinView({ code }: PrejoinViewProps) {
   const router = useRouter()
   const videoRef = useRef<HTMLVideoElement>(null)
-  const [meeting, setMeeting] = useState<ResolvedMeetingPreview>(() =>
-    resolveFixtureMeetingByCode(code)
+  const previewMeetings = useSyncExternalStore(
+    subscribePreviewMeetings,
+    getPreviewMeetingsSnapshot,
+    getServerPreviewMeetingsSnapshot
+  )
+  const meeting = useMemo(
+    () => resolvePreviewMeeting(code, previewMeetings),
+    [code, previewMeetings]
   )
   const [recheckNotice, setRecheckNotice] = useState<string | null>(null)
   const [prefError, setPrefError] = useState<string | null>(null)
@@ -99,7 +107,6 @@ export function PrejoinView({ code }: PrejoinViewProps) {
   }
 
   function handleRecheckAvailability() {
-    setMeeting(resolveFixtureMeetingByCode(code))
     setRecheckNotice(
       "Status pertemuan diperiksa ulang. Pada integrasi penuh (S2-06), pemeriksaan ini membaca status langsung dari server."
     )

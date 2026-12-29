@@ -10,11 +10,7 @@ import {
   getServerPreferencesSnapshot,
   subscribePreferences,
 } from "@/features/auth/accessibility-preferences"
-import {
-  FIXTURE_MEETINGS,
-  FIXTURE_STUDIO_ASSETS,
-  type FixtureMeeting,
-} from "@/features/fixtures/non-private-samples"
+import { FIXTURE_STUDIO_ASSETS } from "@/features/fixtures/non-private-samples"
 import {
   DEFAULT_LEARNING_CONTEXT,
   LEARNING_CONTEXT_OPTIONS,
@@ -23,6 +19,12 @@ import {
   normalizeMeetingCode,
   type LearningContextId,
 } from "@/features/live/contracts"
+import {
+  createPreviewMeeting,
+  getPreviewMeetingsSnapshot,
+  getServerPreviewMeetingsSnapshot,
+  subscribePreviewMeetings,
+} from "@/features/live/preview-meetings-store"
 
 export function DashboardView() {
   const router = useRouter()
@@ -32,7 +34,11 @@ export function DashboardView() {
     getServerPreferencesSnapshot
   )
 
-  const [meetings, setMeetings] = useState<FixtureMeeting[]>(FIXTURE_MEETINGS)
+  const meetings = useSyncExternalStore(
+    subscribePreviewMeetings,
+    getPreviewMeetingsSnapshot,
+    getServerPreviewMeetingsSnapshot
+  )
   const [joinCode, setJoinCode] = useState("")
   const [joinError, setJoinError] = useState<string | null>(null)
 
@@ -76,20 +82,14 @@ export function DashboardView() {
       return
     }
 
-    const generatedCode = `RS${Math.random().toString(36).slice(2, 8).toUpperCase()}`
-    const created: FixtureMeeting = {
-      id: `fixture-live-${Date.now()}`,
-      code: generatedCode,
+    createPreviewMeeting({
       title: trimmed,
       contextId: newContextId,
       scheduleLabel: "Baru dibuat · Hari ini",
       role: "Host",
       status: "Berlangsung",
-      statusTone: "active",
       participantNote: "1/10 peserta · Siap dibuka",
-    }
-
-    setMeetings((prev) => [created, ...prev])
+    })
     setNewTitle("")
     setNewContextId(DEFAULT_LEARNING_CONTEXT)
     setTitleError(undefined)

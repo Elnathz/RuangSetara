@@ -2,13 +2,9 @@
 
 import Link from "next/link"
 import { useRouter } from "next/navigation"
-import { useState, type FormEvent } from "react"
+import { useState, useSyncExternalStore, type FormEvent } from "react"
 import { AppShell } from "@/components/layout/app-shell"
 import { Alert, EmptyState } from "@/components/ui"
-import {
-  FIXTURE_MEETINGS,
-  type FixtureMeeting,
-} from "@/features/fixtures/non-private-samples"
 import {
   DEFAULT_LEARNING_CONTEXT,
   LEARNING_CONTEXT_OPTIONS,
@@ -17,21 +13,24 @@ import {
   normalizeMeetingCode,
   type LearningContextId,
 } from "@/features/live/contracts"
+import {
+  createPreviewMeeting,
+  generatePreviewMeetingCode,
+  getPreviewMeetingsSnapshot,
+  getServerPreviewMeetingsSnapshot,
+  removePreviewMeeting,
+  subscribePreviewMeetings,
+} from "@/features/live/preview-meetings-store"
 
 type ScheduleTab = "upcoming" | "history"
 
-function makePreviewCode(): string {
-  const alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
-  let out = "RS"
-  for (let i = 0; i < 6; i += 1) {
-    out += alphabet[Math.floor(Math.random() * alphabet.length)]
-  }
-  return out
-}
-
 export function LiveEntryView() {
   const router = useRouter()
-  const [meetings, setMeetings] = useState<FixtureMeeting[]>(FIXTURE_MEETINGS)
+  const meetings = useSyncExternalStore(
+    subscribePreviewMeetings,
+    getPreviewMeetingsSnapshot,
+    getServerPreviewMeetingsSnapshot
+  )
   const [activeTab, setActiveTab] = useState<ScheduleTab>("upcoming")
 
   // Schedule form state (matching Figma 535:1355 + FR-13 context_id)
@@ -42,10 +41,16 @@ export function LiveEntryView() {
     DEFAULT_LEARNING_CONTEXT
   )
   const [description, setDescription] = useState("")
-  const [draftCode, setDraftCode] = useState("RS7K4M2P")
+  const [draftCodeSeed, setDraftCodeSeed] = useState("RS4M8K2Q")
   const [formError, setFormError] = useState<string | null>(null)
   const [formNotice, setFormNotice] = useState<string | null>(null)
   const [copiedKey, setCopiedKey] = useState<string | null>(null)
+
+  const draftCode = meetings.some(
+    (item) => normalizeMeetingCode(item.code) === draftCodeSeed
+  )
+    ? `RS${String(meetings.length + 401).padStart(6, "2")}`
+    : draftCodeSeed
 
   // Quick join by code state
   const [joinCode, setJoinCode] = useState("")
@@ -89,29 +94,25 @@ export function LiveEntryView() {
       return
     }
 
-    const code = draftCode
     const formattedDate = `${date} · ${startTime} WIB`
-    const created: FixtureMeeting = {
-      id: `fixture-live-${Date.now()}`,
-      code,
+    const created = createPreviewMeeting({
+      code: draftCode,
       title: trimmedTitle,
       contextId,
       scheduleLabel: formattedDate,
       role: "Host",
       status: "Dijadwalkan",
-      statusTone: "waiting",
       participantNote:
         description.trim() || "Batas sesi: maks. 10 peserta termasuk host",
-    }
+    })
 
-    setMeetings((prev) => [created, ...prev])
     setActiveTab("upcoming")
     setTitle("")
     setDescription("")
     setContextId(DEFAULT_LEARNING_CONTEXT)
-    setDraftCode(makePreviewCode())
+    setDraftCodeSeed(generatePreviewMeetingCode())
     setFormError(null)
-    setFormNotice(`Jadwal "${trimmedTitle}" (${code}) berhasil ditambahkan ke daftar Mendatang.`)
+    setFormNotice(`Jadwal "${created.title}" (${created.code}) berhasil ditambahkan ke daftar Mendatang.`)
   }
 
   async function handleCopyText(key: string, text: string) {
@@ -127,7 +128,7 @@ export function LiveEntryView() {
   }
 
   function handleCancelOrHide(id: string) {
-    setMeetings((prev) => prev.filter((item) => item.id !== id))
+    removePreviewMeeting(id)
   }
 
   const draftJoinPath = `/join/${draftCode}`

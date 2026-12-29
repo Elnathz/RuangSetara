@@ -51,7 +51,6 @@ import {
   LIVE_STATUS_META,
   MAX_CHAT_LENGTH,
   MAX_LIVE_PARTICIPANTS,
-  resolveFixtureMeetingByCode,
   type LiveChatMessage,
   type LiveConnectionState,
   type LiveParticipant,
@@ -59,6 +58,12 @@ import {
   type LiveRole,
   type LiveTranslationStatus,
 } from "@/features/live/contracts"
+import {
+  getPreviewMeetingsSnapshot,
+  getServerPreviewMeetingsSnapshot,
+  resolvePreviewMeeting,
+  subscribePreviewMeetings,
+} from "@/features/live/preview-meetings-store"
 import {
   loadPrejoinSelection,
   useMediaDevices,
@@ -98,9 +103,15 @@ export function LiveRoomView({
   const localVideoRef = useRef<HTMLVideoElement>(null)
   const screenVideoRef = useRef<HTMLVideoElement>(null)
 
+  const previewMeetings = useSyncExternalStore(
+    subscribePreviewMeetings,
+    getPreviewMeetingsSnapshot,
+    getServerPreviewMeetingsSnapshot
+  )
+
   const meetingMeta = useMemo(
-    () => resolveFixtureMeetingByCode(code ?? meetingId),
-    [code, meetingId]
+    () => resolvePreviewMeeting(code ?? meetingId, previewMeetings),
+    [code, meetingId, previewMeetings]
   )
   const contextMeta = useMemo(
     () => getLearningContextMeta(meetingMeta.contextId),
