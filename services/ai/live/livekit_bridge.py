@@ -8,18 +8,58 @@ The VAD factory returns a fresh voice detector for each microphone. STT accepts
 import asyncio
 import json
 import logging
-from collections.abc import Awaitable, Callable, Mapping
-from datetime import UTC, datetime
+from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
+from datetime import UTC, datetime, timedelta
 from uuid import UUID, uuid4
 
 from livekit import rtc
+
+from translation.resolver import (
+    DEFAULT_CONTEXT_ID,
+    Clip,
+    Resolution,
+    Rule,
+    resolve,
+    validate_context,
+)
 
 from .segmenter import FRAME_MS, LiveSegmenter, Segment, Turn
 
 SWITCH_SECONDS = 0.4
 STT_TIMEOUT = 8.0
+SEGMENT_TTL_SECONDS = 8.0
 MAX_PACKET = 12 * 1024
 logger = logging.getLogger(__name__)
+
+
+def build_translator(
+    *,
+    rules: Sequence[Rule],
+    manifest: Mapping[str, Clip],
+    variant: str,
+    rig_version: str,
+    library_version: str,
+    context_id: str = DEFAULT_CONTEXT_ID,
+    allowed_contexts: Collection[str] | None = None,
+    glossary_version: str = "",
+) -> Callable[[str], Resolution]:
+    """Bind a room's immutable context and approved manifest to resolve()."""
+    validate_context(context_id, allowed_contexts)
+
+    def translate(text: str) -> Resolution:
+        return resolve(
+            text,
+            rules,
+            manifest,
+            variant=variant,
+            rig_version=rig_version,
+            library_version=library_version,
+            context_id=context_id,
+            allowed_contexts=allowed_contexts,
+            glossary_version=glossary_version,
+        )
+
+    return translate
 
 
 class LiveKitBridge:
@@ -32,6 +72,8 @@ class LiveKitBridge:
         roster: Mapping[str, UUID],
         new_vad: Callable[[], Callable[[bytes], bool]],
         transcribe: Callable[[bytes], Awaitable[str]],
+        translate: Callable[[str], Resolution] | None = None,
+        clock: Callable[[], datetime] | None = None,
     ):
         self.room = room
         self.room_id = str(room_id)
@@ -39,6 +81,8 @@ class LiveKitBridge:
         self.roster = roster
         self.new_vad = new_vad
         self.transcribe = transcribe
+        self.translate = translate
+        self._clock = clock or (lambda: datetime.now(UTC))
         self.audio = LiveSegmenter()
         self.seq = 0
         self._speaker: rtc.RemoteParticipant | None = None
@@ -188,7 +232,7 @@ class LiveKitBridge:
                 pcm = bytes(frame.data)
                 speech = detect(pcm)
                 if speech:
-                    spoken_end = datetime.now(UTC)
+                    spoken_end = self._clock()
                 segment = self.audio.push(turn, pcm, speech=speech)
                 if segment and spoken_end is not None:
                     if self._jobs.full():
@@ -218,45 +262,144 @@ class LiveKitBridge:
                 continue
             await self._publish(segment, spoken_end, text, reason)
 
-    async def _publish(self, segment, spoken_end, text, reason):
-        turn = segment.turn
+    def _envelope(self, turn: Turn, topic: str, data: dict) -> tuple[int, dict]:
         self.seq += 1
-        event = {
+        return self.seq, {
             "schema_version": 1,
             "event_id": str(uuid4()),
             "room_id": self.room_id,
             "room_epoch": self.room_epoch,
             "speaker_epoch": turn.epoch,
             "seq": self.seq,
-            "sent_at": datetime.now(UTC).isoformat(),
+            "topic": topic,
+            "sent_at": self._clock().isoformat(),
+            "data": data,
         }
-        data = {"segment_id": str(uuid4()), "speaker_id": turn.speaker_id}
-        packet = b""
-        if not reason and len(text) <= MAX_PACKET:
-            event["topic"] = "rs.caption.final"
-            event["data"] = {
-                **data,
-                "seq": self.seq,
-                "speaker_epoch": turn.epoch,
-                "text_id": text,
-                "spoken_end_at": spoken_end.isoformat(),
-                "mode": None,
-            }
-            packet = json.dumps(event, ensure_ascii=False).encode("utf-8")
-        # The limit applies to the complete encoded event, including JSON escapes.
-        if not packet or len(packet) > MAX_PACKET:
-            event["topic"] = "rs.status"
-            event["data"] = {
-                **data,
-                "epoch": self.room_epoch,
-                "reason": reason or "bot_error",
-                "status": "disrupted",
-            }
-            packet = json.dumps(event).encode("utf-8")
+
+    async def _send_packet(self, topic: str, packet: bytes) -> bool:
         try:
             async with asyncio.timeout(STT_TIMEOUT):
                 await self.room.local_participant.publish_data(
-                    packet, reliable=True, topic=event["topic"]
+                    packet, reliable=True, topic=topic
                 )
+            return True
         except Exception:
             logger.warning("Live packet could not be published")
+            return False
+
+    async def _publish_status(
+        self, turn: Turn, segment_id: str, *, status: str, reason: str | None
+    ) -> None:
+        _, event = self._envelope(
+            turn,
+            "rs.status",
+            {
+                "segment_id": segment_id,
+                "speaker_id": turn.speaker_id,
+                "epoch": self.room_epoch,
+                "status": status,
+                "reason": reason,
+            },
+        )
+        await self._send_packet("rs.status", json.dumps(event).encode("utf-8"))
+
+    async def _publish(self, segment, spoken_end, text, reason):
+        turn = segment.turn
+        segment_id = str(uuid4())
+        caption_sent = False
+        if not reason and len(text) <= MAX_PACKET:
+            seq, event = self._envelope(
+                turn,
+                "rs.caption.final",
+                {
+                    "segment_id": segment_id,
+                    "speaker_id": turn.speaker_id,
+                    "seq": self.seq + 1,
+                    "speaker_epoch": turn.epoch,
+                    "text_id": text,
+                    "spoken_end_at": spoken_end.isoformat(),
+                    "mode": None,
+                },
+            )
+            event["data"]["seq"] = seq
+            packet = json.dumps(event, ensure_ascii=False).encode("utf-8")
+            if len(packet) <= MAX_PACKET:
+                caption_sent = await self._send_packet("rs.caption.final", packet)
+                if not caption_sent:
+                    return
+            else:
+                self.seq -= 1
+        # The limit applies to the complete encoded event, including JSON escapes.
+        if not caption_sent:
+            await self._publish_status(
+                turn, segment_id, status="disrupted", reason=reason or "bot_error"
+            )
+            return
+
+        if self.translate is None:
+            return
+        if not self.audio.is_current(segment) or not self._authorized():
+            return
+
+        expires_at = spoken_end + timedelta(seconds=SEGMENT_TTL_SECONDS)
+        if self._clock() >= expires_at:
+            await self._publish_status(
+                turn, segment_id, status="text_only", reason="late_segment"
+            )
+            return
+
+        try:
+            resolution = self.translate(text)
+        except Exception:
+            logger.warning("Live translation resolver failed")
+            await self._publish_status(
+                turn, segment_id, status="disrupted", reason="bot_error"
+            )
+            return
+
+        if not self.audio.is_current(segment) or not self._authorized():
+            return
+
+        if resolution.mode == "supported" and resolution.cues:
+            starts_at = self._clock()
+            if starts_at >= expires_at:
+                await self._publish_status(
+                    turn, segment_id, status="text_only", reason="late_segment"
+                )
+                return
+            _, plan_event = self._envelope(
+                turn,
+                "rs.animation.plan",
+                {
+                    "segment_id": segment_id,
+                    "library_version": resolution.versions.get("library_version", ""),
+                    "rig_version": resolution.versions.get("rig_version", ""),
+                    "starts_at": starts_at.isoformat(),
+                    "expires_at": expires_at.isoformat(),
+                    "cues": resolution.cues,
+                },
+            )
+            plan_packet = json.dumps(plan_event, ensure_ascii=False).encode("utf-8")
+            if len(plan_packet) <= MAX_PACKET:
+                sent = await self._send_packet("rs.animation.plan", plan_packet)
+                if not sent and self.audio.is_current(segment) and self._authorized():
+                    await self._publish_status(
+                        turn, segment_id, status="disrupted", reason="bot_error"
+                    )
+                return
+            self.seq -= 1
+            await self._publish_status(
+                turn, segment_id, status="text_only", reason="no_supported_sign"
+            )
+            return
+
+        if resolution.mode == "unrecognized":
+            # STT already produced a caption. Only the translation failed.
+            await self._publish_status(
+                turn, segment_id, status="disrupted", reason="bot_error"
+            )
+            return
+
+        await self._publish_status(
+            turn, segment_id, status="text_only", reason="no_supported_sign"
+        )

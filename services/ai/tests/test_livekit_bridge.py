@@ -6,15 +6,16 @@ r"""Run from the repo root. The audio demo uses only the two public WAV fixtures
 import asyncio
 import json
 import time
-from datetime import datetime
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from uuid import UUID
 
 import pytest
 from livekit import rtc
 
-from live.livekit_bridge import LiveKitBridge
+from live.livekit_bridge import LiveKitBridge, build_translator
 from stt import local
+from translation.resolver import Clip, Rule, UnknownContextError
 
 
 def synthetic_vad():
@@ -93,7 +94,7 @@ class FrameStream:
         self.closed = True
 
 
-def setup_bridge(monkeypatch, transcribe, *, new_vad=synthetic_vad):
+def setup_bridge(monkeypatch, transcribe, *, new_vad=synthetic_vad, translate=None, clock=None):
     room = OfflineRoom()
 
     def stream(track, *, sample_rate, num_channels, frame_size_ms, capacity):
@@ -105,7 +106,7 @@ def setup_bridge(monkeypatch, transcribe, *, new_vad=synthetic_vad):
     monkeypatch.setattr("live.livekit_bridge.SWITCH_SECONDS", 0.01)
     bridge = LiveKitBridge(
         room, room_id=ROOM_ID, room_epoch=9, roster=ROSTER.copy(),
-        new_vad=new_vad, transcribe=transcribe,
+        new_vad=new_vad, transcribe=transcribe, translate=translate, clock=clock,
     )
     return room, bridge
 
@@ -401,3 +402,238 @@ def test_public_audio_demo(monkeypatch):
         assert segment in samples[index] + QUIET * 45
         assert segment not in samples[1 - index] + QUIET * 45
     print("Audio tiap giliran cocok dengan sumber. Dua subtitle terkirim ke penerima uji.")
+
+
+def test_room_requires_registry_for_non_default_context():
+    with pytest.raises(UnknownContextError):
+        build_translator(
+            rules=(), manifest={}, variant="local", rig_version="rig1",
+            library_version="v1", context_id="db_basic",
+        )
+
+
+def test_live_translation_publishes_animation_plan_and_text_only_fallback(monkeypatch):
+    rules = (
+        Rule(
+            ("kunci utama", "primary key"),
+            "test:db_pk",
+            "local",
+            "approved",
+            "fixture-review",
+            context_id="db_basic",
+            concept_id="db.primary_key",
+        ),
+    )
+    manifest = {
+        "test:db_pk": Clip("db_pk_v1", 1400, "rs-humanoid-v1", "rs-lib-1", "local", "approved")
+    }
+    allowed = frozenset({"general", "db_basic"})
+
+    with pytest.raises(UnknownContextError):
+        build_translator(
+            rules=rules,
+            manifest=manifest,
+            variant="local",
+            rig_version="rs-humanoid-v1",
+            library_version="rs-lib-1",
+            context_id="invalid_ctx",
+            allowed_contexts=allowed,
+        )
+
+    async def scenario(context_id: str, utterance: str):
+        translator = build_translator(
+            rules=rules,
+            manifest=manifest,
+            variant="local",
+            rig_version="rs-humanoid-v1",
+            library_version="rs-lib-1",
+            context_id=context_id,
+            allowed_contexts=allowed,
+            glossary_version="0.1.0",
+        )
+
+        async def recognize(_pcm):
+            return utterance
+
+        room, bridge = setup_bridge(monkeypatch, recognize, translate=translator)
+        async with bridge:
+            room.active("A")
+            track = room.connect_mic("A")
+            track.send(SOUND * 15 + QUIET * 30)
+            caption = await asyncio.wait_for(room.packets.get(), 2)
+            followup = await asyncio.wait_for(room.packets.get(), 2)
+            return caption, followup
+
+    # Matching topic context emits caption + animation plan.
+    caption, plan = asyncio.run(scenario("db_basic", "Primary key."))
+    assert caption["topic"] == "rs.caption.final"
+    assert caption["seq"] == 1
+    assert caption["data"]["text_id"] == "Primary key."
+    assert caption["data"]["mode"] is None
+    assert plan["topic"] == "rs.animation.plan"
+    assert plan["seq"] == 2
+    assert plan["data"]["segment_id"] == caption["data"]["segment_id"]
+    assert plan["data"]["rig_version"] == "rs-humanoid-v1"
+    assert plan["data"]["library_version"] == "rs-lib-1"
+    assert plan["data"]["cues"] == [
+        {"clip_id": "db_pk_v1", "at_ms": 0, "duration_ms": 1400, "transition_ms": 0}
+    ]
+    assert datetime.fromisoformat(plan["data"]["starts_at"]) < datetime.fromisoformat(
+        plan["data"]["expires_at"]
+    )
+
+    # Same phrase in 'general' context falls back to text_only status.
+    caption2, status2 = asyncio.run(scenario("general", "Primary key."))
+    assert caption2["topic"] == "rs.caption.final"
+    assert status2["topic"] == "rs.status"
+    assert status2["seq"] == 2
+    assert status2["data"]["segment_id"] == caption2["data"]["segment_id"]
+    assert status2["data"]["status"] == "text_only"
+    assert status2["data"]["reason"] == "no_supported_sign"
+    assert status2["data"]["epoch"] == 9
+
+
+@pytest.mark.parametrize("disconnect", [False, True])
+def test_failed_plan_reports_disruption_only_for_current_speaker(monkeypatch, disconnect):
+    translator = build_translator(
+        rules=(Rule(("dua",), "test:two", "local", "approved", "fixture-review"),),
+        manifest={"test:two": Clip("two_v1", 1967, "rig1", "v1", "local", "approved")},
+        variant="local",
+        rig_version="rig1",
+        library_version="v1",
+    )
+
+    async def recognize(_pcm):
+        return "dua"
+
+    async def scenario():
+        room, bridge = setup_bridge(monkeypatch, recognize, translate=translator)
+        publish = room.publish_data
+        failed = asyncio.Event()
+
+        async def fail_plan(payload, *, reliable, topic):
+            if topic == "rs.animation.plan":
+                if disconnect:
+                    room.emit("participant_disconnected", room.remote_participants["A"])
+                failed.set()
+                raise RuntimeError("Plan transport unavailable")
+            await publish(payload, reliable=reliable, topic=topic)
+
+        monkeypatch.setattr(room, "publish_data", fail_plan)
+        async with bridge:
+            room.active("A")
+            room.connect_mic("A").send(SOUND * 15 + QUIET * 30)
+            caption = await asyncio.wait_for(room.packets.get(), 2)
+            assert caption["topic"] == "rs.caption.final"
+            await asyncio.wait_for(failed.wait(), 2)
+            if disconnect:
+                assert room.packets.empty()
+                return
+            status = await asyncio.wait_for(room.packets.get(), 2)
+            assert status["topic"] == "rs.status"
+            assert status["data"]["segment_id"] == caption["data"]["segment_id"]
+            assert status["data"]["status"] == "disrupted"
+            assert status["data"]["reason"] == "bot_error"
+
+    asyncio.run(scenario())
+
+
+def test_unrecognized_translation_after_caption_reports_bot_error(monkeypatch):
+    translator = build_translator(
+        rules=(), manifest={}, variant="local", rig_version="rig1", library_version="v1",
+    )
+
+    async def recognize(_pcm):
+        return "dua"
+
+    async def scenario():
+        room, bridge = setup_bridge(monkeypatch, recognize, translate=lambda _: translator(""))
+        async with bridge:
+            room.active("A")
+            room.connect_mic("A").send(SOUND * 15 + QUIET * 30)
+            caption = await asyncio.wait_for(room.packets.get(), 2)
+            status = await asyncio.wait_for(room.packets.get(), 2)
+            assert caption["topic"] == "rs.caption.final"
+            assert caption["data"]["text_id"] == "dua"
+            assert status["topic"] == "rs.status"
+            assert status["data"]["segment_id"] == caption["data"]["segment_id"]
+            assert status["data"]["status"] == "disrupted"
+            assert status["data"]["reason"] == "bot_error"
+
+    asyncio.run(scenario())
+
+
+def test_live_translation_drops_late_segment_with_late_segment_status(monkeypatch):
+    rules = (Rule(("dua", "2"), "test:two", "local", "approved", "fixture-review"),)
+    manifest = {"test:two": Clip("two_v1", 1967, "rs-humanoid-v1", "rs-lib-1", "local", "approved")}
+    translator = build_translator(
+        rules=rules,
+        manifest=manifest,
+        variant="local",
+        rig_version="rs-humanoid-v1",
+        library_version="rs-lib-1",
+    )
+
+    base = datetime(2027, 1, 3, 2, 0, 0, tzinfo=UTC)
+    now = [base]
+
+    async def recognize(_pcm):
+        # Advance clock past the 8-second TTL while STT runs.
+        now[0] = base + timedelta(seconds=9)
+        return "dua"
+
+    async def scenario():
+        room, bridge = setup_bridge(
+            monkeypatch, recognize, translate=translator, clock=lambda: now[0]
+        )
+        async with bridge:
+            room.active("A")
+            track = room.connect_mic("A")
+            track.send(SOUND * 15 + QUIET * 30)
+            caption = await asyncio.wait_for(room.packets.get(), 2)
+            status = await asyncio.wait_for(room.packets.get(), 2)
+            assert caption["topic"] == "rs.caption.final"
+            assert status["topic"] == "rs.status"
+            assert status["data"]["segment_id"] == caption["data"]["segment_id"]
+            assert status["data"]["status"] == "text_only"
+            assert status["data"]["reason"] == "late_segment"
+            assert room.packets.empty()
+
+    asyncio.run(scenario())
+
+
+def test_live_translation_aborts_stale_plan_on_speaker_switch(monkeypatch):
+    rules = (Rule(("dua", "2"), "test:two", "local", "approved", "fixture-review"),)
+    manifest = {"test:two": Clip("two_v1", 1967, "rs-humanoid-v1", "rs-lib-1", "local", "approved")}
+    translator = build_translator(
+        rules=rules,
+        manifest=manifest,
+        variant="local",
+        rig_version="rs-humanoid-v1",
+        library_version="rs-lib-1",
+    )
+
+    async def scenario():
+        room = None
+
+        def switching_translate(text: str):
+            # Simulate speaker switching away before the animation plan is published.
+            room.active("B")
+            bridge._select(room.remote_participants["B"], room.mic("B"))
+            return translator(text)
+
+        async def recognize(_pcm):
+            return "dua"
+
+        room, bridge = setup_bridge(monkeypatch, recognize, translate=switching_translate)
+        async with bridge:
+            room.active("A")
+            track = room.connect_mic("A")
+            track.send(SOUND * 15 + QUIET * 30)
+            caption = await asyncio.wait_for(room.packets.get(), 2)
+            assert caption["topic"] == "rs.caption.final"
+            await asyncio.sleep(0.05)
+            # No stale rs.animation.plan from speaker A may be emitted after switching to B.
+            assert room.packets.empty()
+
+    asyncio.run(scenario())
