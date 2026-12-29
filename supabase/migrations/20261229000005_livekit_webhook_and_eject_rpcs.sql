@@ -12,6 +12,8 @@ ALTER TABLE public.meeting_members
   ADD COLUMN IF NOT EXISTS last_participant_sid text;
 
 -- Durable idempotency ledger for signed LiveKit webhook events (TDD §7.2).
+CREATE SEQUENCE IF NOT EXISTS public.livekit_webhook_events_applied_seq;
+
 -- Strictly server-side (service_role only).
 CREATE TABLE IF NOT EXISTS public.livekit_webhook_events (
   event_id text PRIMARY KEY
@@ -27,7 +29,8 @@ CREATE TABLE IF NOT EXISTS public.livekit_webhook_events (
     CHECK (char_length(btrim(outcome)) BETWEEN 1 AND 64),
   should_kick boolean NOT NULL DEFAULT false,
   kick_completed_at timestamptz,
-  processed_at timestamptz NOT NULL DEFAULT now()
+  processed_at timestamptz NOT NULL DEFAULT now(),
+  applied_seq bigint NOT NULL DEFAULT 0
 );
 
 -- Ensure forward compatibility if an earlier S2-03 draft was already applied in dev.
@@ -35,7 +38,8 @@ ALTER TABLE public.livekit_webhook_events
   ADD COLUMN IF NOT EXISTS meeting_id uuid REFERENCES public.meetings(id) ON DELETE SET NULL,
   ADD COLUMN IF NOT EXISTS participant_sid text,
   ADD COLUMN IF NOT EXISTS should_kick boolean NOT NULL DEFAULT false,
-  ADD COLUMN IF NOT EXISTS kick_completed_at timestamptz;
+  ADD COLUMN IF NOT EXISTS kick_completed_at timestamptz,
+  ADD COLUMN IF NOT EXISTS applied_seq bigint NOT NULL DEFAULT 0;
 
 CREATE INDEX IF NOT EXISTS idx_livekit_webhook_events_processed_at
   ON public.livekit_webhook_events (processed_at DESC);
@@ -43,6 +47,10 @@ CREATE INDEX IF NOT EXISTS idx_livekit_webhook_events_processed_at
 CREATE INDEX IF NOT EXISTS idx_livekit_webhook_events_sid_lookup
   ON public.livekit_webhook_events (meeting_id, participant_identity, participant_sid, event_type)
   WHERE meeting_id IS NOT NULL AND participant_sid IS NOT NULL;
+
+CREATE INDEX IF NOT EXISTS idx_livekit_webhook_events_member_seq
+  ON public.livekit_webhook_events (meeting_id, participant_identity, applied_seq DESC)
+  WHERE meeting_id IS NOT NULL AND participant_identity IS NOT NULL;
 
 ALTER TABLE public.livekit_webhook_events ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.livekit_webhook_events FORCE ROW LEVEL SECURITY;
@@ -171,8 +179,10 @@ DECLARE
   v_member public.meeting_members%ROWTYPE;
   v_target_uid uuid;
   v_active_count integer;
-  v_active_sid_count integer := 0;
-  v_closed_sid text;
+  v_last_left_seq bigint := 0;
+  v_open_sids integer := 0;
+  v_open_null_joins integer := 0;
+  v_unmatched_null_leaves integer := 0;
   v_other_active_sid text;
   v_retry_kick boolean := false;
   v_outcome text := 'ignored_event_type';
@@ -499,102 +509,78 @@ BEGIN
             OR v_member.last_participant_sid IS NULL
           ) THEN
           v_outcome := 'ignored_stale';
-        ELSIF v_sid IS NOT NULL
-          AND v_member.last_participant_sid IS NOT NULL
-          AND v_sid <> v_member.last_participant_sid
-          AND NOT EXISTS (
-            SELECT 1
-            FROM public.livekit_webhook_events e
-            WHERE e.meeting_id = v_meeting.id
-              AND e.participant_identity = v_identity
-              AND e.participant_sid = v_member.last_participant_sid
-              AND e.event_type = 'participant_left'
-          ) THEN
-          -- Ignore leave event from a different connection while the tracked SID has not left.
-          v_outcome := 'ignored_stale';
         ELSE
-          -- Before transitioning to left, verify no other concurrent SID for this user
-          -- is still active (joined without a matching participant_left).
-          -- When v_sid IS NULL, only treat as concurrent-active if >1 distinct SIDs are open
-          -- so a single-SID user leaving without SID at t2 >= t1 releases their seat cleanly.
-          IF v_sid IS NOT NULL THEN
-            SELECT j.participant_sid
-            INTO v_other_active_sid
-            FROM public.livekit_webhook_events j
-            WHERE j.meeting_id = v_meeting.id
-              AND j.participant_identity = v_identity
-              AND j.event_type = 'participant_joined'
-              AND j.outcome IN ('joined', 'joined_concurrent_sid')
-              AND j.participant_sid IS NOT NULL
-              AND j.participant_sid <> v_sid
-              AND NOT EXISTS (
-                SELECT 1
-                FROM public.livekit_webhook_events l
-                WHERE l.meeting_id = v_meeting.id
-                  AND l.participant_identity = v_identity
-                  AND l.participant_sid = j.participant_sid
-                  AND l.event_type = 'participant_left'
-              )
-            ORDER BY j.processed_at DESC
-            LIMIT 1;
-          ELSE
-            SELECT
-              count(DISTINCT j.participant_sid)::integer,
-              (array_agg(j.participant_sid ORDER BY j.processed_at ASC))[1]
-            INTO v_active_sid_count, v_closed_sid
-            FROM public.livekit_webhook_events j
-            WHERE j.meeting_id = v_meeting.id
-              AND j.participant_identity = v_identity
-              AND j.event_type = 'participant_joined'
-              AND j.outcome IN ('joined', 'joined_concurrent_sid')
-              AND j.participant_sid IS NOT NULL
-              AND NOT EXISTS (
-                SELECT 1
-                FROM public.livekit_webhook_events l
-                WHERE l.meeting_id = v_meeting.id
-                  AND l.participant_identity = v_identity
-                  AND l.participant_sid = j.participant_sid
-                  AND l.event_type = 'participant_left'
-              );
+          -- Exact open-connection balance since the last completed leave (v_last_left_seq):
+          -- applied_seq is assigned under the meetings FOR UPDATE lock so ordering matches
+          -- lock-serialized execution. Both named-SID and null-SID joins are counted, and
+          -- only live-concurrent null-SID leaves (outcome = 'left_other_sid_active') reduce
+          -- the balance, so timestamp-stale rejects never cancel an active connection.
+          SELECT coalesce(max(e.applied_seq), 0)
+          INTO v_last_left_seq
+          FROM public.livekit_webhook_events e
+          WHERE e.meeting_id = v_meeting.id
+            AND e.participant_identity = v_identity
+            AND e.event_type = 'participant_left'
+            AND (
+              e.outcome = 'left'
+              OR (e.outcome = 'ignored_not_joined' AND e.participant_sid IS NULL)
+            );
 
-            -- Bind the null-SID leave to the oldest open SID in the ledger so it never
-            -- lingers as a zombie SID on subsequent rejoins or null-SID leaves.
-            IF v_closed_sid IS NOT NULL THEN
-              v_sid := v_closed_sid;
-            END IF;
+          SELECT
+            count(DISTINCT j.participant_sid)::integer,
+            (array_agg(j.participant_sid ORDER BY j.applied_seq DESC))[1]
+          INTO v_open_sids, v_other_active_sid
+          FROM public.livekit_webhook_events j
+          WHERE j.meeting_id = v_meeting.id
+            AND j.participant_identity = v_identity
+            AND j.applied_seq > v_last_left_seq
+            AND j.event_type = 'participant_joined'
+            AND j.outcome IN ('joined', 'joined_concurrent_sid')
+            AND j.participant_sid IS NOT NULL
+            AND (v_sid IS NULL OR j.participant_sid <> v_sid)
+            AND NOT EXISTS (
+              SELECT 1
+              FROM public.livekit_webhook_events l
+              WHERE l.meeting_id = v_meeting.id
+                AND l.participant_identity = v_identity
+                AND l.applied_seq > v_last_left_seq
+                AND l.participant_sid = j.participant_sid
+                AND l.event_type = 'participant_left'
+            );
 
-            IF v_active_sid_count > 1 THEN
-              SELECT j.participant_sid
-              INTO v_other_active_sid
-              FROM public.livekit_webhook_events j
-              WHERE j.meeting_id = v_meeting.id
-                AND j.participant_identity = v_identity
-                AND j.event_type = 'participant_joined'
-                AND j.outcome IN ('joined', 'joined_concurrent_sid')
-                AND j.participant_sid IS NOT NULL
-                AND j.participant_sid <> v_closed_sid
-                AND NOT EXISTS (
-                  SELECT 1
-                  FROM public.livekit_webhook_events l
-                  WHERE l.meeting_id = v_meeting.id
-                    AND l.participant_identity = v_identity
-                    AND l.participant_sid = j.participant_sid
-                    AND l.event_type = 'participant_left'
-                )
-              ORDER BY j.processed_at DESC
-              LIMIT 1;
-            END IF;
+          SELECT count(*)::integer
+          INTO v_open_null_joins
+          FROM public.livekit_webhook_events j
+          WHERE j.meeting_id = v_meeting.id
+            AND j.participant_identity = v_identity
+            AND j.applied_seq > v_last_left_seq
+            AND j.event_type = 'participant_joined'
+            AND j.outcome IN ('joined', 'joined_concurrent_sid')
+            AND j.participant_sid IS NULL;
+
+          SELECT count(*)::integer
+          INTO v_unmatched_null_leaves
+          FROM public.livekit_webhook_events l
+          WHERE l.meeting_id = v_meeting.id
+            AND l.participant_identity = v_identity
+            AND l.applied_seq > v_last_left_seq
+            AND l.event_type = 'participant_left'
+            AND l.participant_sid IS NULL
+            AND l.outcome = 'left_other_sid_active';
+
+          IF v_sid IS NULL THEN
+            v_unmatched_null_leaves := v_unmatched_null_leaves + 1;
           END IF;
 
-          IF v_other_active_sid IS NOT NULL THEN
+          IF (v_open_sids + v_open_null_joins - v_unmatched_null_leaves) > 0 THEN
             UPDATE public.meeting_members mm
             SET
               last_seen_at = now(),
-              last_participant_sid = v_other_active_sid
+              last_participant_sid = coalesce(v_other_active_sid, mm.last_participant_sid)
             WHERE mm.meeting_id = v_meeting.id
               AND mm.user_id = v_target_uid;
 
-            v_outcome := 'ignored_stale';
+            v_outcome := 'left_other_sid_active';
           ELSE
             UPDATE public.meeting_members mm
             SET
@@ -674,7 +660,8 @@ BEGIN
     outcome = v_outcome,
     meeting_id = v_meeting_id,
     participant_sid = v_sid,
-    should_kick = v_should_kick
+    should_kick = v_should_kick,
+    applied_seq = nextval('public.livekit_webhook_events_applied_seq')
   WHERE e.event_id = v_event_id;
 
   RETURN QUERY
