@@ -9,6 +9,7 @@ import {
   deleteLiveKitRoom,
 } from "@/lib/server/livekit"
 import { isValidUuid } from "@/lib/server/meeting-validation"
+import { smartRepeatStore } from "@/lib/server/repeat-store"
 import {
   SupabaseConfigError,
   createSupabaseServerClient,
@@ -96,6 +97,8 @@ export async function POST(
         requestId,
       })
     }
+
+    smartRepeatStore.clearRoom(row.id)
 
     if (row.provider_room) {
       try {
