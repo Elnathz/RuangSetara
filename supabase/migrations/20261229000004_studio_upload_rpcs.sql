@@ -80,6 +80,7 @@ BEGIN
       status = 'failed',
       source_verified_at = NULL
     WHERE a.status = 'uploading'
+      AND a.source_verified_at IS NULL
       AND a.created_at <= now() - v_upload_ttl
     RETURNING a.bytes
   )
@@ -182,6 +183,7 @@ BEGIN
       status = 'failed',
       source_verified_at = NULL
     WHERE a.status = 'uploading'
+      AND a.source_verified_at IS NULL
       AND a.created_at <= now() - make_interval(mins => v_ttl_mins)
     RETURNING a.bytes
   )

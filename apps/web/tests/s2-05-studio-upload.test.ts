@@ -89,6 +89,13 @@ test("validateStudioUploadInitInput enforces 150 MB limit, MP4/MP3/WAV, context_
     assert.equal(unsupported.status, 415)
   }
 
+  const nulTitle = validateStudioUploadInitInput({
+    title: "Materi\u0000Evil",
+    format: "mp4",
+    bytes: 1024,
+  })
+  assert.equal(nulTitle.ok, false)
+
   assert.equal(sanitizeOriginalFilename("..\\..\\evil\x00name.wav"), "evilname.wav")
   assert.equal(computeWorstCaseReservationBytes(10_000_000), 130_000_000)
 })
@@ -325,9 +332,9 @@ test("listStudioAssetsForUser computes can_retry across unverified source, activ
   const noActive = await listStudioAssetsForUser({
     fetchAssets: async () => [verifiedTransient, missingSource, permanentFail],
     fetchFailedJobErrors: async () => [
-      { asset_id: verifiedTransient.id, error_code: "PROVIDER_UNAVAILABLE" },
-      { asset_id: missingSource.id, error_code: "PROVIDER_UNAVAILABLE" },
-      { asset_id: permanentFail.id, error_code: "NO_SPEECH" },
+      { asset_id: verifiedTransient.id, status: "failed", error_code: "PROVIDER_UNAVAILABLE" },
+      { asset_id: missingSource.id, status: "failed", error_code: "PROVIDER_UNAVAILABLE" },
+      { asset_id: permanentFail.id, status: "failed", error_code: "NO_SPEECH" },
     ],
     hasActiveJobForOwner: async () => false,
   })
@@ -342,7 +349,7 @@ test("listStudioAssetsForUser computes can_retry across unverified source, activ
   const withActive = await listStudioAssetsForUser({
     fetchAssets: async () => [verifiedTransient],
     fetchFailedJobErrors: async () => [
-      { asset_id: verifiedTransient.id, error_code: "PROVIDER_UNAVAILABLE" },
+      { asset_id: verifiedTransient.id, status: "failed", error_code: "PROVIDER_UNAVAILABLE" },
     ],
     hasActiveJobForOwner: async () => true,
   })

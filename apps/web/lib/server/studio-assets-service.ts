@@ -28,6 +28,7 @@ export interface StudioLatestJobRecord {
 
 export interface StudioFailedJobErrorRow {
   asset_id: string
+  status: string
   error_code: string | null
 }
 
@@ -87,7 +88,10 @@ export async function listStudioAssetsForUser(
     hasActiveJobForOwner = activeFlag
     for (const job of jobRows) {
       if (!latestErrorByAsset.has(job.asset_id)) {
-        latestErrorByAsset.set(job.asset_id, job.error_code)
+        latestErrorByAsset.set(
+          job.asset_id,
+          job.status === "failed" ? job.error_code : null
+        )
       }
     }
   }

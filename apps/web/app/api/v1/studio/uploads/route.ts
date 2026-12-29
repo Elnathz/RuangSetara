@@ -37,22 +37,6 @@ export async function POST(request: Request): Promise<Response> {
     })
   }
 
-  const parsed = await parseJsonBody(request)
-  if (!parsed.ok) {
-    return apiError("INVALID_INPUT", "Isi permintaan harus berupa JSON yang valid.", {
-      status: 400,
-      requestId,
-    })
-  }
-
-  const validated = validateStudioUploadInitInput(parsed.value)
-  if (!validated.ok) {
-    return apiError(validated.code, validated.message, {
-      status: validated.status,
-      requestId,
-    })
-  }
-
   try {
     const supabase = await createSupabaseServerClient()
     const {
@@ -80,6 +64,22 @@ export async function POST(request: Request): Promise<Response> {
           headers: { "Retry-After": String(rateCheck.retryAfterSeconds) },
         }
       )
+    }
+
+    const parsed = await parseJsonBody(request)
+    if (!parsed.ok) {
+      return apiError("INVALID_INPUT", "Isi permintaan harus berupa JSON yang valid.", {
+        status: 400,
+        requestId,
+      })
+    }
+
+    const validated = validateStudioUploadInitInput(parsed.value)
+    if (!validated.ok) {
+      return apiError(validated.code, validated.message, {
+        status: validated.status,
+        requestId,
+      })
     }
 
     // Fail fast before reserving disk capacity if signing key is missing.

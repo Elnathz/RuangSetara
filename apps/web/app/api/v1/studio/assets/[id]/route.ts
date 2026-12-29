@@ -131,22 +131,6 @@ export async function PATCH(
     })
   }
 
-  const parsed = await parseJsonBody(request)
-  if (!parsed.ok) {
-    return apiError("INVALID_INPUT", "Isi permintaan harus berupa JSON yang valid.", {
-      status: 400,
-      requestId,
-    })
-  }
-
-  const validated = validateStudioAssetPatchInput(parsed.value)
-  if (!validated.ok) {
-    return apiError(validated.code, validated.message, {
-      status: validated.status,
-      requestId,
-    })
-  }
-
   try {
     const supabase = await createSupabaseServerClient()
     const {
@@ -173,6 +157,22 @@ export async function PATCH(
           headers: { "Retry-After": String(rateCheck.retryAfterSeconds) },
         }
       )
+    }
+
+    const parsed = await parseJsonBody(request)
+    if (!parsed.ok) {
+      return apiError("INVALID_INPUT", "Isi permintaan harus berupa JSON yang valid.", {
+        status: 400,
+        requestId,
+      })
+    }
+
+    const validated = validateStudioAssetPatchInput(parsed.value)
+    if (!validated.ok) {
+      return apiError(validated.code, validated.message, {
+        status: validated.status,
+        requestId,
+      })
     }
 
     const { data: updated, error } = await supabase

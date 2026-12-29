@@ -109,12 +109,12 @@ export function validateStudioUploadInitInput(
   }
 
   const title = typeof raw.title === "string" ? raw.title.trim() : ""
-  if (title.length < 1 || title.length > 120) {
+  if (title.length < 1 || title.length > 120 || title.includes("\u0000")) {
     return {
       ok: false,
       code: "INVALID_INPUT",
       status: 400,
-      message: "Judul materi wajib diisi (1 hingga 120 karakter).",
+      message: "Judul materi wajib diisi (1 hingga 120 karakter) tanpa karakter NUL.",
     }
   }
 
@@ -129,12 +129,12 @@ export function validateStudioUploadInitInput(
       }
     }
     const trimmed = raw.topic.trim()
-    if (trimmed.length > 100) {
+    if (trimmed.length > 100 || trimmed.includes("\u0000")) {
       return {
         ok: false,
         code: "INVALID_INPUT",
         status: 400,
-        message: "Topik materi maksimal 100 karakter.",
+        message: "Topik materi maksimal 100 karakter tanpa karakter NUL.",
       }
     }
     topic = trimmed.length > 0 ? trimmed : null
@@ -151,12 +151,12 @@ export function validateStudioUploadInitInput(
       }
     }
     const trimmed = raw.description.trim()
-    if (trimmed.length > 500) {
+    if (trimmed.length > 500 || trimmed.includes("\u0000")) {
       return {
         ok: false,
         code: "INVALID_INPUT",
         status: 400,
-        message: "Deskripsi materi maksimal 500 karakter.",
+        message: "Deskripsi materi maksimal 500 karakter tanpa karakter NUL.",
       }
     }
     description = trimmed.length > 0 ? trimmed : null
@@ -274,12 +274,12 @@ export function validateStudioAssetPatchInput(
       }
     }
     const trimmed = raw.title.trim()
-    if (trimmed.length < 1 || trimmed.length > 120) {
+    if (trimmed.length < 1 || trimmed.length > 120 || trimmed.includes("\u0000")) {
       return {
         ok: false,
         code: "INVALID_INPUT",
         status: 400,
-        message: "Judul materi wajib 1 hingga 120 karakter.",
+        message: "Judul materi wajib 1 hingga 120 karakter tanpa karakter NUL.",
       }
     }
     patch.title = trimmed
@@ -290,12 +290,12 @@ export function validateStudioAssetPatchInput(
       patch.topic = null
     } else if (typeof raw.topic === "string") {
       const trimmed = raw.topic.trim()
-      if (trimmed.length > 100) {
+      if (trimmed.length > 100 || trimmed.includes("\u0000")) {
         return {
           ok: false,
           code: "INVALID_INPUT",
           status: 400,
-          message: "Topik materi maksimal 100 karakter.",
+          message: "Topik materi maksimal 100 karakter tanpa karakter NUL.",
         }
       }
       patch.topic = trimmed.length > 0 ? trimmed : null
@@ -314,12 +314,12 @@ export function validateStudioAssetPatchInput(
       patch.description = null
     } else if (typeof raw.description === "string") {
       const trimmed = raw.description.trim()
-      if (trimmed.length > 500) {
+      if (trimmed.length > 500 || trimmed.includes("\u0000")) {
         return {
           ok: false,
           code: "INVALID_INPUT",
           status: 400,
-          message: "Deskripsi materi maksimal 500 karakter.",
+          message: "Deskripsi materi maksimal 500 karakter tanpa karakter NUL.",
         }
       }
       patch.description = trimmed.length > 0 ? trimmed : null

@@ -67,6 +67,12 @@ export class SlidingWindowRateLimiter {
         this.buckets.set(key, { timestamps: recent })
       }
     }
+    // Hard cap: if still over MAX_BUCKETS after expiring old entries, evict oldest keys (Map insertion order).
+    while (this.buckets.size > MAX_BUCKETS) {
+      const oldestKey = this.buckets.keys().next().value
+      if (oldestKey === undefined) break
+      this.buckets.delete(oldestKey)
+    }
   }
 }
 

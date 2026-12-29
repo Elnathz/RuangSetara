@@ -67,7 +67,9 @@ export async function GET(request: Request): Promise<Response> {
         }
 
         if (search.length > 0) {
-          const escaped = search.replace(/[%_,()*"\\]/g, "").slice(0, 80)
+          const escaped = search
+            .replace(/[\u0000-\u001f\u007f%_,()*"\\]/g, "")
+            .slice(0, 80)
           if (escaped.length > 0) {
             query = query.or(`title.ilike.%${escaped}%,topic.ilike.%${escaped}%`)
           }
@@ -80,7 +82,7 @@ export async function GET(request: Request): Promise<Response> {
       async fetchFailedJobErrors(failedIds) {
         const { data, error } = await supabase
           .from("studio_jobs")
-          .select("asset_id, error_code")
+          .select("asset_id, status, error_code")
           .in("asset_id", failedIds)
           .order("created_at", { ascending: false })
           .order("id", { ascending: false })
