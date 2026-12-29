@@ -5,7 +5,9 @@ description = "Internal speech, translation, animation and Studio service"
 requires-python = ">=3.11,<3.13"
 dependencies = [
     "fastapi>=0.115,<1",
+    "faster-whisper==1.2.1",
     "livekit>=1,<2",
+    "numpy>=1.26,<3",
     "uvicorn>=0.30,<1",
     "webrtcvad-wheels>=2.0.14,<3",
 ]
