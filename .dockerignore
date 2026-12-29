@@ -16,6 +16,8 @@
 **/raw-datasets
 **/data
 **/uploads
+!apps/web/app/api/v1/studio/uploads
+!apps/web/app/api/v1/studio/uploads/**
 **/media
 **/models
 **/checkpoints
