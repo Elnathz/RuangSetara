@@ -41,8 +41,14 @@ export function getLiveKitConfig(): LiveKitEnvConfig {
   return { url, httpUrl, apiKey, apiSecret }
 }
 
-export function buildProviderRoomName(meetingId: string): string {
-  return `rs-room-${meetingId}`
+/**
+ * @deprecated Prefer the authoritative `meetings.provider_room` returned by `start_meeting_with_lock`
+ * (which binds the room name to `room_epoch`: `rs-room-<meetingId>-e<epoch>`).
+ */
+export function buildProviderRoomName(meetingId: string, roomEpoch?: number): string {
+  return roomEpoch !== undefined
+    ? `rs-room-${meetingId}-e${roomEpoch}`
+    : `rs-room-${meetingId}`
 }
 
 export async function ensureLiveKitRoom(roomName: string): Promise<void> {

@@ -1,5 +1,8 @@
 {$APP_DOMAIN} {
-    basic_auth {
+    @protected {
+        not path /api/v1/webhooks/livekit /api/v1/webhooks/livekit/*
+    }
+    basic_auth @protected {
         {$STAGING_USER} {$STAGING_PASSWORD_HASH}
     }
     reverse_proxy web:3000

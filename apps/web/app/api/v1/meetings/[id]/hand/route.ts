@@ -46,22 +46,6 @@ export async function POST(
     })
   }
 
-  const parsed = await parseJsonBody(request)
-  if (!parsed.ok) {
-    return apiError("INVALID_INPUT", "Isi permintaan harus berupa JSON yang valid.", {
-      status: 400,
-      requestId,
-    })
-  }
-
-  const validated = validateHandRaiseInput(parsed.value)
-  if (!validated.ok) {
-    return apiError("INVALID_INPUT", validated.message, {
-      status: 400,
-      requestId,
-    })
-  }
-
   try {
     const supabase = await createSupabaseServerClient()
     const {
@@ -89,6 +73,22 @@ export async function POST(
           headers: { "Retry-After": String(rateCheck.retryAfterSeconds) },
         }
       )
+    }
+
+    const parsed = await parseJsonBody(request)
+    if (!parsed.ok) {
+      return apiError("INVALID_INPUT", "Isi permintaan harus berupa JSON yang valid.", {
+        status: 400,
+        requestId,
+      })
+    }
+
+    const validated = validateHandRaiseInput(parsed.value)
+    if (!validated.ok) {
+      return apiError("INVALID_INPUT", validated.message, {
+        status: 400,
+        requestId,
+      })
     }
 
     // Fetch membership, meeting, and display name concurrently so there is zero
@@ -170,10 +170,13 @@ export async function POST(
 
     const metadataName =
       typeof user.user_metadata?.display_name === "string"
-        ? user.user_metadata.display_name.trim()
+        ? user.user_metadata.display_name
+            .replace(/[\u0000-\u001f\u007f]/g, "")
+            .trim()
+            .slice(0, 80)
         : ""
     const displayName =
-      profileResult.data?.display_name?.trim() ||
+      profileResult.data?.display_name?.trim().slice(0, 80) ||
       metadataName ||
       "Peserta RuangSetara"
 
