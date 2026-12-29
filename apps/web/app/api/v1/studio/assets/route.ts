@@ -22,6 +22,7 @@ interface AssetListRow {
   bytes: number
   duration_ms: number | null
   status: StudioAssetStatus
+  source_verified_at: string | null
   created_at: string
   updated_at: string
 }
@@ -60,7 +61,7 @@ export async function GET(request: Request): Promise<Response> {
     let query = supabase
       .from("studio_assets")
       .select(
-        "id, title, topic, description, context_id, source_format, bytes, duration_ms, status, created_at, updated_at"
+        "id, title, topic, description, context_id, source_format, bytes, duration_ms, status, source_verified_at, created_at, updated_at"
       )
       .order("created_at", { ascending: false })
       .limit(50)
@@ -76,7 +77,7 @@ export async function GET(request: Request): Promise<Response> {
     }
 
     if (search.length > 0) {
-      const escaped = search.replace(/[%_,()*\\]/g, "").slice(0, 80)
+      const escaped = search.replace(/[%_,()*"\\]/g, "").slice(0, 80)
       if (escaped.length > 0) {
         query = query.or(`title.ilike.%${escaped}%,topic.ilike.%${escaped}%`)
       }
@@ -96,15 +97,29 @@ export async function GET(request: Request): Promise<Response> {
       .map((r) => r.id)
 
     const latestErrorByAsset = new Map<string, string | null>()
+    let hasActiveJobForOwner = false
     if (failedIds.length > 0) {
-      const { data: jobRows, error: jobError } = await supabase
-        .from("studio_jobs")
-        .select("asset_id, error_code")
-        .in("asset_id", failedIds)
-        .order("created_at", { ascending: false })
-        .returns<{ asset_id: string; error_code: string | null }[]>()
+      const [
+        { data: jobRows, error: jobError },
+        { data: activeJobs, error: activeJobError },
+      ] = await Promise.all([
+        supabase
+          .from("studio_jobs")
+          .select("asset_id, error_code")
+          .in("asset_id", failedIds)
+          .order("created_at", { ascending: false })
+          .order("id", { ascending: false })
+          .returns<{ asset_id: string; error_code: string | null }[]>(),
+        supabase
+          .from("studio_jobs")
+          .select("id")
+          .eq("owner_id", user.id)
+          .in("status", ["queued", "running", "paused"])
+          .limit(1)
+          .returns<{ id: string }[]>(),
+      ])
 
-      if (jobError) {
+      if (jobError || activeJobError) {
         return apiError("INTERNAL_ERROR", "Gagal memuat status pemrosesan Studio.", {
           status: 500,
           retryable: true,
@@ -112,6 +127,7 @@ export async function GET(request: Request): Promise<Response> {
         })
       }
 
+      hasActiveJobForOwner = (activeJobs ?? []).length > 0
       for (const job of jobRows ?? []) {
         if (!latestErrorByAsset.has(job.asset_id)) {
           latestErrorByAsset.set(job.asset_id, job.error_code)
@@ -132,7 +148,8 @@ export async function GET(request: Request): Promise<Response> {
       can_retry: computeCanRetry({
         status: row.status,
         errorCode: latestErrorByAsset.get(row.id) ?? null,
-        hasSource: row.status !== "deleting",
+        sourceVerified: row.source_verified_at !== null,
+        hasOtherActiveJob: hasActiveJobForOwner,
       }),
       created_at: row.created_at,
       updated_at: row.updated_at,

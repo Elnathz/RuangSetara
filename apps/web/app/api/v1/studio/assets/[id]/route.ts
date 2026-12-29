@@ -26,6 +26,7 @@ interface AssetDetailRow {
   bytes: number
   duration_ms: number | null
   status: string
+  source_verified_at: string | null
   created_at: string
   updated_at: string
 }
@@ -70,7 +71,7 @@ export async function GET(
     const { data: asset, error: assetError } = await supabase
       .from("studio_assets")
       .select(
-        "id, title, topic, description, context_id, source_format, bytes, duration_ms, status, created_at, updated_at"
+        "id, title, topic, description, context_id, source_format, bytes, duration_ms, status, source_verified_at, created_at, updated_at"
       )
       .eq("id", id)
       .maybeSingle<AssetDetailRow>()
@@ -90,15 +91,31 @@ export async function GET(
       })
     }
 
-    const { data: latestJob, error: jobError } = await supabase
-      .from("studio_jobs")
-      .select("id, status, stage, progress, error_code")
-      .eq("asset_id", id)
-      .order("created_at", { ascending: false })
-      .limit(1)
-      .maybeSingle<LatestJobRow>()
+    const [
+      { data: latestJob, error: jobError },
+      { data: activeJobs, error: activeJobError },
+    ] = await Promise.all([
+      supabase
+        .from("studio_jobs")
+        .select("id, status, stage, progress, error_code")
+        .eq("asset_id", id)
+        .order("created_at", { ascending: false })
+        .order("id", { ascending: false })
+        .limit(1)
+        .maybeSingle<LatestJobRow>(),
+      asset.status === "failed"
+        ? supabase
+            .from("studio_jobs")
+            .select("id")
+            .eq("owner_id", user.id)
+            .neq("asset_id", id)
+            .in("status", ["queued", "running", "paused"])
+            .limit(1)
+            .returns<{ id: string }[]>()
+        : Promise.resolve({ data: [] as { id: string }[], error: null }),
+    ])
 
-    if (jobError) {
+    if (jobError || activeJobError) {
       return apiError("INTERNAL_ERROR", "Gagal memuat status pemrosesan Studio.", {
         status: 500,
         retryable: true,
@@ -109,7 +126,8 @@ export async function GET(
     const canRetry = computeCanRetry({
       status: asset.status,
       errorCode: latestJob?.error_code ?? null,
-      hasSource: asset.status !== "deleting",
+      sourceVerified: asset.source_verified_at !== null,
+      hasOtherActiveJob: (activeJobs ?? []).length > 0,
     })
 
     // studio-v1.md contract: never leak lease_until, checkpoint_key, or internal file paths.
@@ -228,7 +246,7 @@ export async function PATCH(
       .select(
         "id, title, topic, description, context_id, source_format, bytes, duration_ms, status, updated_at"
       )
-      .maybeSingle<Omit<AssetDetailRow, "created_at">>()
+      .maybeSingle<Omit<AssetDetailRow, "created_at" | "source_verified_at">>()
 
     if (error) {
       return apiError("INTERNAL_ERROR", "Gagal memperbarui materi Studio.", {

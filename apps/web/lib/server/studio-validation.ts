@@ -20,11 +20,11 @@ export const DEFAULT_MEDIA_BUDGET_BYTES = 15_000_000_000
 export const UPLOAD_TOKEN_TTL_MS = 15 * 60 * 1_000
 
 const ALLOWED_FORMATS = new Set<StudioSourceFormat>(["mp4", "mp3", "wav"])
-const NON_RETRYABLE_STUDIO_ERRORS = new Set([
-  "NO_SPEECH",
-  "UNSUPPORTED_MEDIA",
-  "DURATION_LIMIT",
-  "UPLOAD_TOO_LARGE",
+const RETRYABLE_STUDIO_ERRORS = new Set([
+  "PROVIDER_UNAVAILABLE",
+  "WORKER_RESTART",
+  "TRANSIENT_FAILURE",
+  "INTERNAL_ERROR",
 ])
 const ALLOWED_PATCH_KEYS = new Set(["title", "topic", "description"])
 
@@ -370,22 +370,26 @@ export function detectMagicMediaFormat(
 }
 
 /**
- * studio-v1.md: Permanent failures or missing source are never retryable.
+ * studio-v1.md: Fail-closed retry eligibility.
+ * Returns true only when status is failed, errorCode is present and transient,
+ * source presence is verified by the server/volume service, and the account has
+ * no other active job (queued/running/paused).
  */
 export function computeCanRetry(params: {
   status: string
   errorCode: string | null
-  hasSource: boolean
+  sourceVerified: boolean
+  hasOtherActiveJob: boolean
 }): boolean {
   if (params.status !== "failed") return false
-  if (!params.hasSource) return false
-  if (params.errorCode && NON_RETRYABLE_STUDIO_ERRORS.has(params.errorCode)) {
-    return false
-  }
-  return true
+  if (!params.sourceVerified) return false
+  if (params.hasOtherActiveJob) return false
+  const normalizedCode = params.errorCode?.trim() ?? ""
+  return normalizedCode.length > 0 && RETRYABLE_STUDIO_ERRORS.has(normalizedCode)
 }
 
 export interface UploadCapabilityPayload {
+  jti: string
   asset_id: string
   owner_id: string
   format: StudioSourceFormat
@@ -434,13 +438,40 @@ export function verifyUploadCapabilityToken(
   }
 
   try {
-    const parsed = JSON.parse(
+    const raw = JSON.parse(
       Buffer.from(encoded, "base64url").toString("utf8")
-    ) as UploadCapabilityPayload
-    if (typeof parsed.exp_ms !== "number" || parsed.exp_ms <= nowMs) {
+    ) as unknown
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
       return null
     }
-    return parsed
+    const parsed = raw as Record<string, unknown>
+    if (
+      typeof parsed.jti !== "string" ||
+      parsed.jti.trim().length === 0 ||
+      typeof parsed.asset_id !== "string" ||
+      parsed.asset_id.trim().length === 0 ||
+      typeof parsed.owner_id !== "string" ||
+      parsed.owner_id.trim().length === 0 ||
+      typeof parsed.format !== "string" ||
+      !ALLOWED_FORMATS.has(parsed.format as StudioSourceFormat) ||
+      typeof parsed.max_bytes !== "number" ||
+      !Number.isInteger(parsed.max_bytes) ||
+      parsed.max_bytes < 1 ||
+      parsed.max_bytes > MAX_STUDIO_UPLOAD_BYTES ||
+      typeof parsed.exp_ms !== "number" ||
+      !Number.isFinite(parsed.exp_ms) ||
+      parsed.exp_ms <= nowMs
+    ) {
+      return null
+    }
+    return {
+      jti: parsed.jti.trim(),
+      asset_id: parsed.asset_id.trim(),
+      owner_id: parsed.owner_id.trim(),
+      format: parsed.format as StudioSourceFormat,
+      max_bytes: parsed.max_bytes,
+      exp_ms: parsed.exp_ms,
+    }
   } catch {
     return null
   }

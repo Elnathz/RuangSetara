@@ -20,12 +20,27 @@ const STUDIO_RPC_PATH = resolve(
   "../../../supabase/migrations/20261229000004_studio_upload_rpcs.sql"
 )
 
-test("SQL Studio RPC migration defines reserve_studio_upload and soft_delete_studio_asset with hardened grants", () => {
+test("SQL Studio RPC migration defines reserve_studio_upload, release_expired_studio_uploads, and soft_delete_studio_asset with hardened grants", () => {
   const sql = readFileSync(STUDIO_RPC_PATH, "utf8")
+  assert.match(sql, /ADD COLUMN IF NOT EXISTS source_verified_at timestamptz/)
+  assert.match(sql, /REVOKE UPDATE \(deleted_at\) ON public\.studio_assets FROM authenticated/)
+  assert.match(sql, /CREATE INDEX IF NOT EXISTS idx_studio_assets_uploading_created_at/)
+  assert.match(sql, /IF p_source_format IS NULL OR p_source_format NOT IN/)
   assert.match(sql, /CREATE OR REPLACE FUNCTION public\.reserve_studio_upload/)
+  assert.match(sql, /CREATE OR REPLACE FUNCTION public\.release_expired_studio_uploads/)
   assert.match(sql, /CREATE OR REPLACE FUNCTION public\.soft_delete_studio_asset/)
   assert.match(sql, /REVOKE EXECUTE ON FUNCTION public\.reserve_studio_upload/)
+  assert.match(
+    sql,
+    /REVOKE EXECUTE ON FUNCTION public\.release_expired_studio_uploads\(integer\) FROM PUBLIC, anon, authenticated/
+  )
+  assert.match(
+    sql,
+    /GRANT EXECUTE ON FUNCTION public\.release_expired_studio_uploads\(integer\) TO service_role/
+  )
   assert.match(sql, /REVOKE EXECUTE ON FUNCTION public\.soft_delete_studio_asset/)
+  assert.match(sql, /UPLOAD_LIMIT_REACHED/)
+  assert.match(sql, /lease_until = NULL/)
   assert.match(sql, /SET search_path = ''/)
 })
 
@@ -100,14 +115,106 @@ test("detectMagicMediaFormat verifies MP4, WAV, MP3 headers and rejects spoofed 
   assert.equal(detectMagicMediaFormat(spoofedHtml), null)
 })
 
-test("computeCanRetry follows studio-v1.md retryable vs non-retryable rules", () => {
-  assert.equal(computeCanRetry({ status: "failed", errorCode: "PROVIDER_UNAVAILABLE", hasSource: true }), true)
-  assert.equal(computeCanRetry({ status: "failed", errorCode: "NO_SPEECH", hasSource: true }), false)
-  assert.equal(computeCanRetry({ status: "failed", errorCode: "UNSUPPORTED_MEDIA", hasSource: true }), false)
-  assert.equal(computeCanRetry({ status: "failed", errorCode: "DURATION_LIMIT", hasSource: true }), false)
-  assert.equal(computeCanRetry({ status: "failed", errorCode: "UPLOAD_TOO_LARGE", hasSource: true }), false)
-  assert.equal(computeCanRetry({ status: "failed", errorCode: "PROVIDER_UNAVAILABLE", hasSource: false }), false)
-  assert.equal(computeCanRetry({ status: "ready", errorCode: null, hasSource: true }), false)
+test("computeCanRetry is fail-closed and follows studio-v1.md retryable vs non-retryable rules", () => {
+  assert.equal(
+    computeCanRetry({
+      status: "failed",
+      errorCode: "PROVIDER_UNAVAILABLE",
+      sourceVerified: true,
+      hasOtherActiveJob: false,
+    }),
+    true
+  )
+  assert.equal(
+    computeCanRetry({
+      status: "failed",
+      errorCode: null,
+      sourceVerified: true,
+      hasOtherActiveJob: false,
+    }),
+    false
+  )
+  assert.equal(
+    computeCanRetry({
+      status: "failed",
+      errorCode: "PROVIDER_UNAVAILABLE",
+      sourceVerified: false,
+      hasOtherActiveJob: false,
+    }),
+    false
+  )
+  assert.equal(
+    computeCanRetry({
+      status: "failed",
+      errorCode: "PROVIDER_UNAVAILABLE",
+      sourceVerified: true,
+      hasOtherActiveJob: true,
+    }),
+    false
+  )
+  assert.equal(
+    computeCanRetry({
+      status: "failed",
+      errorCode: "NO_SPEECH",
+      sourceVerified: true,
+      hasOtherActiveJob: false,
+    }),
+    false
+  )
+  assert.equal(
+    computeCanRetry({
+      status: "failed",
+      errorCode: "UNSUPPORTED_MEDIA",
+      sourceVerified: true,
+      hasOtherActiveJob: false,
+    }),
+    false
+  )
+  assert.equal(
+    computeCanRetry({
+      status: "failed",
+      errorCode: "DURATION_LIMIT",
+      sourceVerified: true,
+      hasOtherActiveJob: false,
+    }),
+    false
+  )
+  assert.equal(
+    computeCanRetry({
+      status: "failed",
+      errorCode: "UPLOAD_TOO_LARGE",
+      sourceVerified: true,
+      hasOtherActiveJob: false,
+    }),
+    false
+  )
+  assert.equal(
+    computeCanRetry({
+      status: "failed",
+      errorCode: "INVALID_INPUT",
+      sourceVerified: true,
+      hasOtherActiveJob: false,
+    }),
+    false
+  )
+  assert.equal(
+    computeCanRetry({
+      status: "failed",
+      errorCode: "   ",
+      sourceVerified: true,
+      hasOtherActiveJob: false,
+    }),
+    false
+  )
+  assert.equal(
+    computeCanRetry({
+      status: "ready",
+      errorCode: null,
+      sourceVerified: true,
+      hasOtherActiveJob: false,
+    }),
+    false
+  )
 })
 
 test("signUploadCapabilityToken and verifyUploadCapabilityToken reject tampering and expiry", () => {
@@ -117,6 +224,7 @@ test("signUploadCapabilityToken and verifyUploadCapabilityToken reject tampering
   try {
     const now = 1_700_000_000_000
     const token = signUploadCapabilityToken({
+      jti: "00000000-0000-4000-8000-000000000901",
       asset_id: "00000000-0000-4000-8000-000000000401",
       owner_id: "00000000-0000-4000-8000-000000000301",
       format: "mp4",
@@ -125,6 +233,7 @@ test("signUploadCapabilityToken and verifyUploadCapabilityToken reject tampering
     })
 
     const verified = verifyUploadCapabilityToken(token, now + 1_000)
+    assert.equal(verified?.jti, "00000000-0000-4000-8000-000000000901")
     assert.equal(verified?.asset_id, "00000000-0000-4000-8000-000000000401")
     assert.equal(verified?.format, "mp4")
 
@@ -132,6 +241,16 @@ test("signUploadCapabilityToken and verifyUploadCapabilityToken reject tampering
     assert.equal(verifyUploadCapabilityToken(token + "x", now + 1_000), null)
     // Expired token rejected
     assert.equal(verifyUploadCapabilityToken(token, now + 61_000), null)
+    // Malformed claim payload (missing jti / NaN exp_ms) rejected even if validly signed
+    const missingJtiToken = signUploadCapabilityToken({
+      jti: "",
+      asset_id: "00000000-0000-4000-8000-000000000401",
+      owner_id: "00000000-0000-4000-8000-000000000301",
+      format: "mp4",
+      max_bytes: 5_000_000,
+      exp_ms: Number.NaN,
+    })
+    assert.equal(verifyUploadCapabilityToken(missingJtiToken, now + 1_000), null)
   } finally {
     if (prev === undefined) delete process.env.UPLOAD_SIGNING_KEY
     else process.env.UPLOAD_SIGNING_KEY = prev

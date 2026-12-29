@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto"
 import {
   apiError,
   apiSuccess,
@@ -98,6 +99,13 @@ export async function POST(request: Request): Promise<Response> {
 
     if (error) {
       const msg = error.message ?? ""
+      if (msg.includes("UPLOAD_LIMIT_REACHED")) {
+        return apiError(
+          "RATE_LIMITED",
+          "Anda masih memiliki 3 unggahan yang belum selesai. Tunggu atau hapus unggahan lama terlebih dahulu.",
+          { status: 429, retryable: true, requestId }
+        )
+      }
       if (msg.includes("STORAGE_CAPACITY")) {
         return apiError(
           "STORAGE_CAPACITY",
@@ -130,6 +138,7 @@ export async function POST(request: Request): Promise<Response> {
 
     const expMs = Date.now() + UPLOAD_TOKEN_TTL_MS
     const uploadToken = signUploadCapabilityToken({
+      jti: randomUUID(),
       asset_id: row.asset_id,
       owner_id: user.id,
       format: validated.data.format,
