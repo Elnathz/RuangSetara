@@ -134,8 +134,24 @@ test("SmartRepeatStore supports idempotent request_id, ack/close transitions, an
   )
   assert.equal(r2.kind, "created")
 
-  // Idempotent retry by request_id
-  const retry = store.createOrDedupe(
+  // Idempotent retry with identical payload returns deduped
+  const retrySame = store.createOrDedupe(
+    {
+      roomId: ROOM_ID,
+      requesterId: USER_A,
+      requesterName: "Peserta A",
+      requestId: reqId,
+      segmentId: SEG_1,
+    },
+    t0 + 2_000
+  )
+  assert.equal(retrySame.kind, "deduped")
+  if (retrySame.kind === "deduped") {
+    assert.equal(retrySame.item.request_id, reqId)
+  }
+
+  // Same request_id with different payload must return conflict (TDD §15.1)
+  const retryMismatch = store.createOrDedupe(
     {
       roomId: ROOM_ID,
       requesterId: USER_A,
@@ -143,12 +159,22 @@ test("SmartRepeatStore supports idempotent request_id, ack/close transitions, an
       requestId: reqId,
       segmentId: SEG_2,
     },
-    t0 + 2_000
+    t0 + 2_100
   )
-  assert.equal(retry.kind, "deduped")
-  if (retry.kind === "deduped") {
-    assert.equal(retry.item.request_id, reqId)
-  }
+  assert.equal(retryMismatch.kind, "conflict")
+
+  // Cross-user request_id collision must return conflict
+  const crossUserCollision = store.createOrDedupe(
+    {
+      roomId: ROOM_ID,
+      requesterId: USER_B,
+      requesterName: "Peserta B",
+      requestId: reqId,
+      segmentId: SEG_1,
+    },
+    t0 + 2_200
+  )
+  assert.equal(crossUserCollision.kind, "conflict")
 
   // Participant snapshot hides host_queue; host snapshot returns FIFO queue
   const participantSnap = store.getSnapshotState(ROOM_ID, USER_A, false)

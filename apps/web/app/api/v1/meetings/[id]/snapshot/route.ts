@@ -40,7 +40,9 @@ export async function GET(
       )
     }
 
-    const access = await getAuthorizedMeetingMember(supabase, id, user.id)
+    const access = await getAuthorizedMeetingMember(supabase, id, user.id, {
+      requireActiveSeat: true,
+    })
     if (!access.ok) {
       return apiError(access.code, access.message, {
         status: access.status,
@@ -49,14 +51,36 @@ export async function GET(
     }
 
     const { meeting, role } = access.ctx
+    if (meeting.status !== "active") {
+      return apiError(
+        "ROOM_NOT_ACTIVE",
+        "Snapshot Live hanya tersedia saat pertemuan sedang berlangsung.",
+        { status: 409, requestId }
+      )
+    }
+
     const repeatState = smartRepeatStore.getSnapshotState(
       id,
       user.id,
       role === "host"
     )
 
-    // Graceful fallback snapshot when AI worker bridge (S3-01) is not active yet:
-    // always return HTTP 200 from authoritative DB + transient repeat state.
+    const { data: rosterRows, error: rosterError } = await supabase
+      .rpc("get_meeting_roster", { p_meeting_id: id })
+      .returns<{ id: string; display_name: string; role: "host" | "participant" }[]>()
+
+    if (rosterError) {
+      return apiError(
+        "INTERNAL_ERROR",
+        "Gagal memuat daftar peserta pertemuan.",
+        { status: 500, retryable: true, requestId }
+      )
+    }
+
+    const participants = Array.isArray(rosterRows) ? rosterRows : []
+
+    // Graceful fallback snapshot while AI worker bridge (S3-01) is not attached:
+    // bot_identity is null, so status honestly reports "disrupted" with "bot_error".
     return apiSuccess(
       {
         room_id: meeting.id,
@@ -67,9 +91,9 @@ export async function GET(
         speaker_epoch: 0,
         last_seq: null,
         active_speaker_id: null,
-        status: meeting.status === "active" ? "idle" : "disrupted",
-        reason: meeting.status === "active" ? null : "bot_error",
-        participants: [],
+        status: "disrupted",
+        reason: "bot_error",
+        participants,
         recent_segments: [],
         repeat: repeatState,
       },

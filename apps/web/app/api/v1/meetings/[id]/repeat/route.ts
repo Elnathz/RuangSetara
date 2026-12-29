@@ -3,7 +3,6 @@ import {
   apiSuccess,
   createRequestId,
   isSameOriginRequest,
-  parseJsonBody,
 } from "@/lib/server/api-response"
 import { getAuthorizedMeetingMember } from "@/lib/server/meeting-access"
 import { isValidUuid } from "@/lib/server/meeting-validation"
@@ -82,12 +81,11 @@ export async function POST(
   }
 
   let rawBody: unknown = {}
-  const contentLength = request.headers.get("content-length")
-  if (contentLength !== "0") {
-    const parsed = await parseJsonBody(request)
-    if (parsed.ok) {
-      rawBody = parsed.value
-    } else if (contentLength !== null) {
+  const rawText = (await request.text()).trim()
+  if (rawText.length > 0) {
+    try {
+      rawBody = JSON.parse(rawText) as unknown
+    } catch {
       return apiError("INVALID_INPUT", "Isi permintaan harus berupa JSON yang valid.", {
         status: 400,
         requestId,
@@ -101,6 +99,20 @@ export async function POST(
       status: 400,
       requestId,
     })
+  }
+
+  // TDD §15.1: Also accept Idempotency-Key header as fallback for request_id.
+  let effectiveRequestId = validated.requestId
+  const idempotencyHeader = request.headers.get("idempotency-key")?.trim()
+  if (!effectiveRequestId && idempotencyHeader) {
+    if (!isValidUuid(idempotencyHeader)) {
+      return apiError(
+        "INVALID_INPUT",
+        "Header Idempotency-Key harus berupa UUID yang valid.",
+        { status: 400, requestId }
+      )
+    }
+    effectiveRequestId = idempotencyHeader
   }
 
   try {
@@ -132,7 +144,9 @@ export async function POST(
       )
     }
 
-    const access = await getAuthorizedMeetingMember(supabase, id, user.id)
+    const access = await getAuthorizedMeetingMember(supabase, id, user.id, {
+      requireActiveSeat: true,
+    })
     if (!access.ok) {
       return apiError(access.code, access.message, {
         status: access.status,
@@ -163,11 +177,19 @@ export async function POST(
       roomId: id,
       requesterId: user.id,
       requesterName,
-      requestId: validated.requestId,
+      requestId: effectiveRequestId,
       segmentId: validated.lastSeenSegmentId,
       contextText: null,
       speakerName: null,
     })
+
+    if (outcome.kind === "conflict") {
+      return apiError(
+        "CONFLICT",
+        "request_id atau Idempotency-Key sudah digunakan dengan payload berbeda.",
+        { status: 409, requestId }
+      )
+    }
 
     if (outcome.kind === "cooldown") {
       return apiError(

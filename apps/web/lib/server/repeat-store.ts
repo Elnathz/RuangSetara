@@ -33,6 +33,7 @@ export interface RepeatPublicItem {
 export type CreateRepeatOutcome =
   | { kind: "created"; item: RepeatPublicItem }
   | { kind: "deduped"; item: RepeatPublicItem }
+  | { kind: "conflict" }
   | { kind: "cooldown"; retryAfterSeconds: number }
 
 export type TransitionRepeatOutcome =
@@ -85,18 +86,21 @@ export class SmartRepeatStore {
     const bucket = this.getOrCreateBucket(params.roomId, nowMs)
 
     const requestedId = params.requestId?.trim() || null
+    const segmentId = params.segmentId?.trim() || null
+
     if (requestedId) {
-      const byId = bucket.requests.find(
-        (item) =>
-          item.request_id === requestedId &&
-          item.requester_id === params.requesterId
-      )
+      const byId = bucket.requests.find((item) => item.request_id === requestedId)
       if (byId) {
+        // Reject cross-user request_id collision or same-key payload mismatch (TDD §15.1).
+        if (
+          byId.requester_id !== params.requesterId ||
+          byId.segment_id !== segmentId
+        ) {
+          return { kind: "conflict" }
+        }
         return { kind: "deduped", item: toPublicItem(byId) }
       }
     }
-
-    const segmentId = params.segmentId?.trim() || null
 
     // Deduplicate pending requests from the same requester on the same segment
     // or within the 30-second generic bucket (TDD §13).
