@@ -23,7 +23,7 @@ def write_wav(path, pcm, *, rate=16000):
     return path
 
 
-def manifest(path, *, clip_ms=900, review="approved"):
+def manifest(path, *, clip_ms=900, review="approved", variant="local", **options):
     return asyncio.run(build_manifest(
         path,
         asset_id=ASSET_ID,
@@ -32,7 +32,8 @@ def manifest(path, *, clip_ms=900, review="approved"):
         context_id="math_bangun_datar",
         allowed_contexts={"general", "math_bangun_datar"},
         glossary_version="0.1.0",
-        variant="local",
+        variant=variant,
+        **options,
         rig_version="rig1",
         library_version="lib1",
         rules=(Rule(("2",), "test:two", "local", "approved", "fixture-review"),),
@@ -73,6 +74,45 @@ def test_studio_cue_stops_at_next_subtitle(tmp_path, monkeypatch, clip_ms, revie
     assert (last["start_ms"], last["end_ms"]) == (1000, 1300)
     assert (last["text_id"], last["mode"], last["cues"]) == ("ini persegi", "text_only", [])
     assert UUID(first["segment_id"]) != UUID(last["segment_id"])
+
+
+@pytest.mark.parametrize("empty", ["  ", None])
+def test_noise_does_not_cut_previous_cue(tmp_path, monkeypatch, empty):
+    path = write_wav(tmp_path / "gap.wav", SPEECH * 15 + QUIET * 30 + SPEECH * 15)
+    monkeypatch.setattr(local, "new_vad", lambda: lambda frame: frame != QUIET)
+    texts = iter(["2", empty])
+
+    async def recognize(_):
+        return next(texts)
+
+    segment, = manifest(path, clip_ms=1100, transcribe=recognize)["segments"]
+    assert segment["mode"] == "supported"
+    assert segment["end_ms"] == 1100
+
+
+def test_reject_blank_variant_before_open(tmp_path):
+    with pytest.raises(ValueError, match="variant"):
+        manifest(tmp_path / "missing.wav", variant=" ")
+
+
+def test_silent_scan_yields_to_other_tasks(tmp_path, monkeypatch):
+    path = write_wav(tmp_path / "quiet.wav", QUIET * 200)
+    ticks = []
+
+    def detect(frame):
+        if not ticks:
+            ticks.append(False)
+            asyncio.get_running_loop().call_soon(ticks.append, True)
+        elif len(ticks) == 1:
+            return False
+        else:
+            ticks.append("resumed")
+        return False
+
+    monkeypatch.setattr(local, "new_vad", lambda: detect)
+    with pytest.raises(NoSpeechError):
+        manifest(path)
+    assert "resumed" in ticks
 
 
 def test_studio_cue_cannot_use_padding_past_end_of_media(tmp_path, monkeypatch):

@@ -1,7 +1,8 @@
 """Build a Studio playback manifest from a normalized local WAV."""
 
+import asyncio
 import wave
-from collections.abc import Collection, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
 from pathlib import Path
 from uuid import UUID, uuid4
 
@@ -30,25 +31,32 @@ async def build_manifest(
     library_version: str,
     rules: Sequence[Rule],
     clips: Mapping[str, Clip],
+    transcribe: Callable[[bytes], Awaitable[str | None]] | None = None,
 ) -> dict:
     """Return a versioned timeline from 16 kHz, mono, PCM16 WAV."""
     validate_context(context_id, allowed_contexts)
+    if not isinstance(variant, str) or not variant.strip():
+        raise ValueError("Expected a non-empty variant")
     if type(result_version) is not int or result_version < 1:
         raise ValueError("result_version must be a positive integer")
     if not all(value.strip() for value in (engine_version, glossary_version, rig_version, library_version)):
         raise ValueError("Studio manifest versions must be non-empty")
 
     resolved: list[tuple[int, int, Resolution]] = []
+    recognize = local.transcribe if transcribe is None else transcribe
 
     async def translate(segment: Segment) -> None:
-        text = (await local.transcribe(segment.pcm)).strip()
+        text = await recognize(segment.pcm)
+        if text is None or not text.strip():
+            return
         result = resolve(
-            text, rules, clips, variant=variant,
+            text.strip(), rules, clips, variant=variant,
             rig_version=rig_version, library_version=library_version,
             context_id=context_id, allowed_contexts=allowed_contexts,
             glossary_version=glossary_version,
         )
-        resolved.append((segment.start_ms, segment.end_ms, result))
+        if result.subtitle and segment.start_ms < min(segment.end_ms, duration_ms):
+            resolved.append((segment.start_ms, segment.end_ms, result))
 
     with wave.open(str(wav_path), "rb") as source:
         if (source.getnchannels(), source.getsampwidth(), source.getframerate()) != (1, 2, local.RATE):
@@ -62,6 +70,9 @@ async def build_manifest(
         detect = local.new_vad()
         samples_per_frame = FRAME_BYTES // source.getsampwidth()
         for offset in range(0, samples, samples_per_frame):
+            # Silent stretches never await STT. Yield once per second of input.
+            if offset and offset % local.RATE == 0:
+                await asyncio.sleep(0)
             count = min(samples_per_frame, samples - offset)
             pcm = source.readframes(count)
             if len(pcm) != count * 2:
@@ -75,8 +86,6 @@ async def build_manifest(
     segments = []
     for idx, (start_ms, speech_end_ms, result) in enumerate(resolved):
         end_ms = min(speech_end_ms, duration_ms)
-        if not result.subtitle or start_ms >= end_ms:
-            continue
         limit = resolved[idx + 1][0] if idx + 1 < len(resolved) else duration_ms
         cues = []
         for cue in result.cues:
