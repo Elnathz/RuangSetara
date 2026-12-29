@@ -7,6 +7,7 @@ import { handRaiseStore } from "@/lib/server/hand-raise-store"
 import { smartRepeatStore } from "@/lib/server/repeat-store"
 import {
   LiveKitConfigError,
+  isLiveKitParticipantPresent,
   removeLiveKitParticipant,
   verifyAndParseLiveKitWebhook,
 } from "@/lib/server/livekit"
@@ -143,6 +144,8 @@ export async function POST(request: Request): Promise<Response> {
       })
     }
 
+    let finalOutcome = row.outcome
+
     // Revoke unauthorized / ejected / over-capacity / closed-room joins on the SFU.
     // Surface transient failures as 503 so LiveKit retries and completes the pending kick.
     if (row.should_kick && row.room_name && row.participant_identity) {
@@ -183,12 +186,64 @@ export async function POST(request: Request): Promise<Response> {
     ) {
       handRaiseStore.clearUser(row.meeting_id, row.participant_identity)
       smartRepeatStore.clearUser(row.meeting_id, row.participant_identity)
+    } else if (
+      eventType === "participant_left" &&
+      row.outcome === "left_ambiguous_reconcile" &&
+      row.room_name &&
+      row.participant_identity
+    ) {
+      // Confirm against LiveKit provider roster before releasing seat on ambiguous leave
+      // (e.g., null-SID join followed by named-SID leave, or foreign-SID delayed leave).
+      let stillPresent: boolean
+      try {
+        stillPresent = await isLiveKitParticipantPresent(
+          row.room_name,
+          row.participant_identity
+        )
+      } catch (lkErr) {
+        if (lkErr instanceof LiveKitConfigError) {
+          stillPresent = true
+        } else {
+          return apiError(
+            "PROVIDER_UNAVAILABLE",
+            "Gagal memverifikasi roster LiveKit untuk rekonsiliasi peserta keluar.",
+            { status: 503, retryable: true, requestId }
+          )
+        }
+      }
+
+      if (!stillPresent) {
+        const { data: recRows, error: recError } = await adminSupabase
+          .rpc("reconcile_livekit_participant_absent", { p_event_id: eventId })
+          .returns<{ outcome: string; meeting_id: string | null; participant_identity: string | null }[]>()
+
+        if (recError) {
+          return apiError(
+            "INTERNAL_ERROR",
+            "Gagal merekonsiliasi status peserta keluar.",
+            { status: 500, retryable: true, requestId }
+          )
+        }
+
+        const rec = Array.isArray(recRows) ? recRows[0] : null
+        if (rec?.outcome === "left") {
+          finalOutcome = "left"
+          if (rec.meeting_id && rec.participant_identity) {
+            handRaiseStore.clearUser(rec.meeting_id, rec.participant_identity)
+            smartRepeatStore.clearUser(rec.meeting_id, rec.participant_identity)
+          }
+        } else {
+          finalOutcome = rec?.outcome ?? "left_other_sid_active"
+        }
+      } else {
+        finalOutcome = "left_other_sid_active"
+      }
     }
 
     return apiSuccess(
       {
         event_id: eventId,
-        outcome: row.outcome,
+        outcome: finalOutcome,
       },
       { status: 200, requestId }
     )

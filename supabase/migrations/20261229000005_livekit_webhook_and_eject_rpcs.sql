@@ -183,6 +183,7 @@ DECLARE
   v_open_sids integer := 0;
   v_open_null_joins integer := 0;
   v_unmatched_null_leaves integer := 0;
+  v_sid_was_joined boolean := false;
   v_other_active_sid text;
   v_retry_kick boolean := false;
   v_outcome text := 'ignored_event_type';
@@ -289,6 +290,20 @@ BEGIN
 
       RETURN QUERY
       SELECT 'duplicate_kick_superseded'::text, v_existing_event.meeting_id, v_existing_event.room_name, v_existing_event.participant_identity, false;
+      RETURN;
+    END IF;
+
+    -- Retry pending provider roster reconciliation if a previous delivery failed with 503.
+    IF FOUND
+      AND v_existing_event.event_type = 'participant_left'
+      AND v_existing_event.outcome = 'left_ambiguous_reconcile' THEN
+      RETURN QUERY
+      SELECT
+        'left_ambiguous_reconcile'::text,
+        v_existing_event.meeting_id,
+        v_existing_event.room_name,
+        v_existing_event.participant_identity,
+        false;
       RETURN;
     END IF;
 
@@ -566,10 +581,22 @@ BEGIN
             AND l.applied_seq > v_last_left_seq
             AND l.event_type = 'participant_left'
             AND l.participant_sid IS NULL
-            AND l.outcome = 'left_other_sid_active';
+            AND l.outcome IN ('left_other_sid_active', 'left_ambiguous_reconcile');
 
           IF v_sid IS NULL THEN
             v_unmatched_null_leaves := v_unmatched_null_leaves + 1;
+          ELSE
+            SELECT EXISTS (
+              SELECT 1
+              FROM public.livekit_webhook_events j
+              WHERE j.meeting_id = v_meeting.id
+                AND j.participant_identity = v_identity
+                AND j.applied_seq > v_last_left_seq
+                AND j.event_type = 'participant_joined'
+                AND j.outcome IN ('joined', 'joined_concurrent_sid')
+                AND j.participant_sid = v_sid
+            )
+            INTO v_sid_was_joined;
           END IF;
 
           IF (v_open_sids + v_open_null_joins - v_unmatched_null_leaves) > 0 THEN
@@ -580,7 +607,13 @@ BEGIN
             WHERE mm.meeting_id = v_meeting.id
               AND mm.user_id = v_target_uid;
 
-            v_outcome := 'left_other_sid_active';
+            -- Signal provider roster reconciliation when connection identity is ambiguous
+            -- (null-SID leave, or unseen SID while null-SID joins exist).
+            IF v_sid IS NULL OR (v_open_null_joins > 0 AND NOT v_sid_was_joined) THEN
+              v_outcome := 'left_ambiguous_reconcile';
+            ELSE
+              v_outcome := 'left_other_sid_active';
+            END IF;
           ELSE
             UPDATE public.meeting_members mm
             SET
@@ -695,6 +728,117 @@ $$;
 REVOKE EXECUTE ON FUNCTION public.mark_livekit_webhook_kick_completed(text)
   FROM PUBLIC, anon, authenticated;
 GRANT EXECUTE ON FUNCTION public.mark_livekit_webhook_kick_completed(text)
+  TO service_role;
+
+-- ---------------------------------------------------------------------------
+-- 3b. Reconcile ambiguous participant_left after LiveKit roster confirms absent (service_role ONLY)
+-- Lock order: meetings -> meeting_members -> livekit_webhook_events.
+-- ---------------------------------------------------------------------------
+
+CREATE OR REPLACE FUNCTION public.reconcile_livekit_participant_absent(p_event_id text)
+RETURNS TABLE (
+  outcome text,
+  meeting_id uuid,
+  participant_identity text
+)
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = ''
+AS $$
+DECLARE
+  v_event_id text := btrim(coalesce(p_event_id, ''));
+  v_event public.livekit_webhook_events%ROWTYPE;
+  v_meeting public.meetings%ROWTYPE;
+  v_member public.meeting_members%ROWTYPE;
+  v_target_uid uuid;
+BEGIN
+  IF v_event_id = '' THEN
+    RETURN;
+  END IF;
+
+  SELECT *
+  INTO v_event
+  FROM public.livekit_webhook_events e
+  WHERE e.event_id = v_event_id;
+
+  IF NOT FOUND
+    OR v_event.event_type <> 'participant_left'
+    OR v_event.outcome <> 'left_ambiguous_reconcile'
+    OR v_event.meeting_id IS NULL
+    OR v_event.participant_identity IS NULL
+    OR v_event.participant_identity !~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' THEN
+    RETURN QUERY SELECT 'ignored_not_ambiguous'::text, v_event.meeting_id, v_event.participant_identity;
+    RETURN;
+  END IF;
+
+  SELECT *
+  INTO v_meeting
+  FROM public.meetings m
+  WHERE m.id = v_event.meeting_id
+  FOR UPDATE;
+
+  IF NOT FOUND OR v_meeting.status <> 'active' THEN
+    RETURN QUERY SELECT 'ignored_room_not_active'::text, v_event.meeting_id, v_event.participant_identity;
+    RETURN;
+  END IF;
+
+  v_target_uid := v_event.participant_identity::uuid;
+
+  SELECT *
+  INTO v_member
+  FROM public.meeting_members mm
+  WHERE mm.meeting_id = v_meeting.id
+    AND mm.user_id = v_target_uid
+  FOR UPDATE;
+
+  IF NOT FOUND OR v_member.state <> 'joined' THEN
+    RETURN QUERY SELECT 'ignored_not_joined'::text, v_meeting.id, v_event.participant_identity;
+    RETURN;
+  END IF;
+
+  -- Guard against a newer join that arrived while the LiveKit roster check was in flight.
+  IF EXISTS (
+    SELECT 1
+    FROM public.livekit_webhook_events j
+    WHERE j.meeting_id = v_meeting.id
+      AND j.participant_identity = v_event.participant_identity
+      AND j.event_type = 'participant_joined'
+      AND j.outcome IN ('joined', 'joined_concurrent_sid')
+      AND j.applied_seq > v_event.applied_seq
+  ) THEN
+    RETURN QUERY SELECT 'ignored_newer_join'::text, v_meeting.id, v_event.participant_identity;
+    RETURN;
+  END IF;
+
+  UPDATE public.meeting_members mm
+  SET
+    state = 'left',
+    reserved_until = NULL,
+    left_at = now(),
+    last_seen_at = now(),
+    last_provider_event_at = CASE
+      WHEN v_event.event_created_at IS NULL THEN mm.last_provider_event_at
+      WHEN mm.last_provider_event_at IS NULL THEN v_event.event_created_at
+      ELSE greatest(mm.last_provider_event_at, v_event.event_created_at)
+    END,
+    last_provider_event_type = 'participant_left',
+    last_participant_sid = coalesce(v_event.participant_sid, mm.last_participant_sid)
+  WHERE mm.meeting_id = v_meeting.id
+    AND mm.user_id = v_target_uid;
+
+  UPDATE public.livekit_webhook_events e
+  SET
+    outcome = 'left',
+    applied_seq = nextval('public.livekit_webhook_events_applied_seq')
+  WHERE e.event_id = v_event_id;
+
+  RETURN QUERY SELECT 'left'::text, v_meeting.id, v_event.participant_identity;
+END;
+$$;
+
+REVOKE EXECUTE ON FUNCTION public.reconcile_livekit_participant_absent(text)
+  FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.reconcile_livekit_participant_absent(text)
   TO service_role;
 
 -- ---------------------------------------------------------------------------

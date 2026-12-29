@@ -94,6 +94,27 @@ export async function removeLiveKitParticipant(
   }
 }
 
+/**
+ * Query LiveKit RoomService to confirm whether a participant identity is still
+ * present in the room (used to reconcile ambiguous null-SID / unseen-SID leaves).
+ */
+export async function isLiveKitParticipantPresent(
+  roomName: string,
+  identity: string
+): Promise<boolean> {
+  const { httpUrl, apiKey, apiSecret } = getLiveKitConfig()
+  const client = new RoomServiceClient(httpUrl, apiKey, apiSecret)
+  try {
+    await client.getParticipant(roomName, identity)
+    return true
+  } catch (err) {
+    if (isLiveKitNotFoundError(err)) {
+      return false
+    }
+    throw err
+  }
+}
+
 export async function verifyAndParseLiveKitWebhook(
   rawBody: string,
   authHeader: string,
