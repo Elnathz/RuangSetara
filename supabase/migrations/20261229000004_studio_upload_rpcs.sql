@@ -1,0 +1,151 @@
+-- RuangSetara P0 Studio Upload Atomic Disk Reservation RPCs
+-- WBS S2-05 | FR-08, FR-13 | Acuan: TDD v1.1 §5.2–5.3, §15.2, §18.2
+
+DROP FUNCTION IF EXISTS public.reserve_studio_upload(text, text, text, text, text, text, text, bigint, bigint, bigint);
+
+CREATE OR REPLACE FUNCTION public.reserve_studio_upload(
+  p_title text,
+  p_topic text,
+  p_description text,
+  p_context_id text,
+  p_original_name text,
+  p_source_format text,
+  p_bytes bigint
+)
+RETURNS TABLE (
+  asset_id uuid,
+  context_id text,
+  status text
+)
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = ''
+AS $$
+DECLARE
+  v_uid uuid := auth.uid();
+  v_reserved bigint;
+  v_budget_bytes constant bigint := 15000000000; -- 15 GB media budget (TDD §18.2)
+  v_worst_case_bytes bigint;
+  v_media_type text;
+  v_asset_id uuid := gen_random_uuid();
+  v_source_key text;
+BEGIN
+  IF v_uid IS NULL THEN
+    RAISE EXCEPTION 'AUTH_REQUIRED' USING ERRCODE = '42501';
+  END IF;
+
+  IF p_bytes IS NULL OR p_bytes < 1 OR p_bytes > 150000000 THEN
+    RAISE EXCEPTION 'UPLOAD_TOO_LARGE' USING ERRCODE = 'P0001';
+  END IF;
+
+  IF p_source_format NOT IN ('mp4', 'mp3', 'wav') THEN
+    RAISE EXCEPTION 'UNSUPPORTED_MEDIA' USING ERRCODE = 'P0001';
+  END IF;
+
+  v_media_type := CASE WHEN p_source_format = 'mp4' THEN 'video' ELSE 'audio' END;
+  v_worst_case_bytes := (p_bytes * 3) + 100000000; -- 3x source + 100 MB headroom (TDD §18.2)
+
+  SELECT sc.reserved_bytes
+  INTO v_reserved
+  FROM public.system_capacity sc
+  WHERE sc.resource_key = 'global'
+  FOR UPDATE;
+
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'STORAGE_CAPACITY' USING ERRCODE = 'P0001';
+  END IF;
+
+  IF coalesce(v_reserved, 0) + v_worst_case_bytes > v_budget_bytes THEN
+    RAISE EXCEPTION 'STORAGE_CAPACITY' USING ERRCODE = 'P0001';
+  END IF;
+
+  v_source_key := 'staging/' || v_uid::text || '/' || v_asset_id::text || '.' || p_source_format;
+
+  INSERT INTO public.studio_assets (
+    id,
+    owner_id,
+    title,
+    topic,
+    description,
+    context_id,
+    original_name,
+    media_type,
+    source_format,
+    source_key,
+    bytes,
+    status
+  )
+  VALUES (
+    v_asset_id,
+    v_uid,
+    p_title,
+    p_topic,
+    p_description,
+    p_context_id,
+    p_original_name,
+    v_media_type,
+    p_source_format,
+    v_source_key,
+    p_bytes,
+    'uploading'
+  );
+
+  UPDATE public.system_capacity sc
+  SET reserved_bytes = sc.reserved_bytes + v_worst_case_bytes
+  WHERE sc.resource_key = 'global';
+
+  RETURN QUERY
+  SELECT v_asset_id, p_context_id, 'uploading'::text;
+END;
+$$;
+
+REVOKE EXECUTE ON FUNCTION public.reserve_studio_upload(text, text, text, text, text, text, bigint) FROM PUBLIC, anon;
+GRANT EXECUTE ON FUNCTION public.reserve_studio_upload(text, text, text, text, text, text, bigint) TO authenticated;
+
+CREATE OR REPLACE FUNCTION public.soft_delete_studio_asset(p_asset_id uuid)
+RETURNS TABLE (
+  asset_id uuid,
+  status text
+)
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = ''
+AS $$
+DECLARE
+  v_uid uuid := auth.uid();
+  v_asset public.studio_assets%ROWTYPE;
+BEGIN
+  IF v_uid IS NULL THEN
+    RAISE EXCEPTION 'AUTH_REQUIRED' USING ERRCODE = '42501';
+  END IF;
+
+  SELECT *
+  INTO v_asset
+  FROM public.studio_assets a
+  WHERE a.id = p_asset_id
+    AND a.owner_id = v_uid
+  FOR UPDATE;
+
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'RESOURCE_NOT_FOUND' USING ERRCODE = 'P0002';
+  END IF;
+
+  IF v_asset.status <> 'deleting' OR v_asset.deleted_at IS NULL THEN
+    UPDATE public.studio_assets a
+    SET status = 'deleting', deleted_at = coalesce(a.deleted_at, now())
+    WHERE a.id = p_asset_id
+    RETURNING * INTO v_asset;
+
+    UPDATE public.studio_jobs j
+    SET status = 'cancelled', finished_at = coalesce(j.finished_at, now())
+    WHERE j.asset_id = p_asset_id
+      AND j.status IN ('queued', 'running', 'paused');
+  END IF;
+
+  RETURN QUERY
+  SELECT v_asset.id, v_asset.status;
+END;
+$$;
+
+REVOKE EXECUTE ON FUNCTION public.soft_delete_studio_asset(uuid) FROM PUBLIC, anon;
+GRANT EXECUTE ON FUNCTION public.soft_delete_studio_asset(uuid) TO authenticated;
