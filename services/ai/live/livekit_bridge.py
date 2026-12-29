@@ -19,8 +19,8 @@ from translation.resolver import (
     Clip,
     Resolution,
     Rule,
-    UnknownContextError,
     resolve,
+    validate_context,
 )
 
 from .segmenter import FRAME_MS, LiveSegmenter, Segment, Turn
@@ -44,10 +44,7 @@ def build_translator(
     glossary_version: str = "",
 ) -> Callable[[str], Resolution]:
     """Bind a room's immutable context and approved manifest to resolve()."""
-    if not context_id or not context_id.strip():
-        raise UnknownContextError("context_id must be non-empty")
-    if allowed_contexts is not None and context_id not in allowed_contexts:
-        raise UnknownContextError(f"Unknown context_id: {context_id!r}")
+    validate_context(context_id, allowed_contexts)
 
     def translate(text: str) -> Resolution:
         return resolve(
@@ -384,7 +381,11 @@ class LiveKitBridge:
             )
             plan_packet = json.dumps(plan_event, ensure_ascii=False).encode("utf-8")
             if len(plan_packet) <= MAX_PACKET:
-                await self._send_packet("rs.animation.plan", plan_packet)
+                sent = await self._send_packet("rs.animation.plan", plan_packet)
+                if not sent and self.audio.is_current(segment) and self._authorized():
+                    await self._publish_status(
+                        turn, segment_id, status="disrupted", reason="bot_error"
+                    )
                 return
             self.seq -= 1
             await self._publish_status(
@@ -393,8 +394,9 @@ class LiveKitBridge:
             return
 
         if resolution.mode == "unrecognized":
+            # STT already produced a caption. Only the translation failed.
             await self._publish_status(
-                turn, segment_id, status="disrupted", reason="stt_unrecognized"
+                turn, segment_id, status="disrupted", reason="bot_error"
             )
             return
 

@@ -404,6 +404,14 @@ def test_public_audio_demo(monkeypatch):
     print("Audio tiap giliran cocok dengan sumber. Dua subtitle terkirim ke penerima uji.")
 
 
+def test_room_requires_registry_for_non_default_context():
+    with pytest.raises(UnknownContextError):
+        build_translator(
+            rules=(), manifest={}, variant="local", rig_version="rig1",
+            library_version="v1", context_id="db_basic",
+        )
+
+
 def test_live_translation_publishes_animation_plan_and_text_only_fallback(monkeypatch):
     rules = (
         Rule(
@@ -483,6 +491,76 @@ def test_live_translation_publishes_animation_plan_and_text_only_fallback(monkey
     assert status2["data"]["status"] == "text_only"
     assert status2["data"]["reason"] == "no_supported_sign"
     assert status2["data"]["epoch"] == 9
+
+
+@pytest.mark.parametrize("disconnect", [False, True])
+def test_failed_plan_reports_disruption_only_for_current_speaker(monkeypatch, disconnect):
+    translator = build_translator(
+        rules=(Rule(("dua",), "test:two", "local", "approved", "fixture-review"),),
+        manifest={"test:two": Clip("two_v1", 1967, "rig1", "v1", "local", "approved")},
+        variant="local",
+        rig_version="rig1",
+        library_version="v1",
+    )
+
+    async def recognize(_pcm):
+        return "dua"
+
+    async def scenario():
+        room, bridge = setup_bridge(monkeypatch, recognize, translate=translator)
+        publish = room.publish_data
+        failed = asyncio.Event()
+
+        async def fail_plan(payload, *, reliable, topic):
+            if topic == "rs.animation.plan":
+                if disconnect:
+                    room.emit("participant_disconnected", room.remote_participants["A"])
+                failed.set()
+                raise RuntimeError("Plan transport unavailable")
+            await publish(payload, reliable=reliable, topic=topic)
+
+        monkeypatch.setattr(room, "publish_data", fail_plan)
+        async with bridge:
+            room.active("A")
+            room.connect_mic("A").send(SOUND * 15 + QUIET * 30)
+            caption = await asyncio.wait_for(room.packets.get(), 2)
+            assert caption["topic"] == "rs.caption.final"
+            await asyncio.wait_for(failed.wait(), 2)
+            if disconnect:
+                assert room.packets.empty()
+                return
+            status = await asyncio.wait_for(room.packets.get(), 2)
+            assert status["topic"] == "rs.status"
+            assert status["data"]["segment_id"] == caption["data"]["segment_id"]
+            assert status["data"]["status"] == "disrupted"
+            assert status["data"]["reason"] == "bot_error"
+
+    asyncio.run(scenario())
+
+
+def test_unrecognized_translation_after_caption_reports_bot_error(monkeypatch):
+    translator = build_translator(
+        rules=(), manifest={}, variant="local", rig_version="rig1", library_version="v1",
+    )
+
+    async def recognize(_pcm):
+        return "dua"
+
+    async def scenario():
+        room, bridge = setup_bridge(monkeypatch, recognize, translate=lambda _: translator(""))
+        async with bridge:
+            room.active("A")
+            room.connect_mic("A").send(SOUND * 15 + QUIET * 30)
+            caption = await asyncio.wait_for(room.packets.get(), 2)
+            status = await asyncio.wait_for(room.packets.get(), 2)
+            assert caption["topic"] == "rs.caption.final"
+            assert caption["data"]["text_id"] == "dua"
+            assert status["topic"] == "rs.status"
+            assert status["data"]["segment_id"] == caption["data"]["segment_id"]
+            assert status["data"]["status"] == "disrupted"
+            assert status["data"]["reason"] == "bot_error"
+
+    asyncio.run(scenario())
 
 
 def test_live_translation_drops_late_segment_with_late_segment_status(monkeypatch):
