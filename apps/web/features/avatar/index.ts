@@ -4,6 +4,7 @@ export {
   AVATAR_CATALOG,
   AVATAR_STATUS_META,
   SUPPORTED_RIG_VERSION,
+  resolveEffectiveAvatarStatus,
   validateCanonicalClip,
 } from "./contracts"
 export type {

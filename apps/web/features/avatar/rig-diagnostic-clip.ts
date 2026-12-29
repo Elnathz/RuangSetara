@@ -1,4 +1,3 @@
-import * as THREE from "three"
 import {
   SUPPORTED_RIG_VERSION,
   type CanonicalBoneTrack,
@@ -6,12 +5,23 @@ import {
 } from "./contracts"
 
 function eulerToQuat(x: number, y: number, z: number): [number, number, number, number] {
-  const q = new THREE.Quaternion().setFromEuler(new THREE.Euler(x, y, z, "XYZ"))
+  const c1 = Math.cos(x / 2)
+  const c2 = Math.cos(y / 2)
+  const c3 = Math.cos(z / 2)
+  const s1 = Math.sin(x / 2)
+  const s2 = Math.sin(y / 2)
+  const s3 = Math.sin(z / 2)
+
+  const qx = s1 * c2 * c3 + c1 * s2 * s3
+  const qy = c1 * s2 * c3 - s1 * c2 * s3
+  const qz = c1 * c2 * s3 + s1 * s2 * c3
+  const qw = c1 * c2 * c3 - s1 * s2 * s3
+
   return [
-    Number(q.x.toFixed(5)),
-    Number(q.y.toFixed(5)),
-    Number(q.z.toFixed(5)),
-    Number(q.w.toFixed(5)),
+    Number(qx.toFixed(5)),
+    Number(qy.toFixed(5)),
+    Number(qz.toFixed(5)),
+    Number(qw.toFixed(5)),
   ]
 }
 

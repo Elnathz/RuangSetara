@@ -8,9 +8,25 @@ const repoRoot = path.resolve(webRoot, "..", "..")
 const sourceDir = path.join(repoRoot, "assets", "avatars")
 const targetDir = path.join(webRoot, "public", "avatars")
 
+const REQUIRED_VRMS = ["bisindo-male.vrm", "bisindo-female.vrm"]
+
 if (!fs.existsSync(sourceDir)) {
-  console.warn(`[sync-avatars] Source directory not found: ${sourceDir}`)
-  process.exit(0)
+  console.error(
+    `[sync-avatars] ERROR: Source directory not found: ${sourceDir}. Ensure assets/avatars is present (e.g. COPY assets/avatars assets/avatars in Dockerfile.web before pnpm build).`
+  )
+  process.exit(1)
+}
+
+const missingRequired = REQUIRED_VRMS.filter((filename) => {
+  const candidate = path.join(sourceDir, filename)
+  return !fs.existsSync(candidate) || fs.statSync(candidate).size <= 0
+})
+
+if (missingRequired.length > 0) {
+  console.error(
+    `[sync-avatars] ERROR: Missing required VRM avatar assets in ${sourceDir}: ${missingRequired.join(", ")}`
+  )
+  process.exit(1)
 }
 
 fs.mkdirSync(targetDir, { recursive: true })

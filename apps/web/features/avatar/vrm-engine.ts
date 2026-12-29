@@ -14,6 +14,7 @@ import type {
 } from "@/features/auth/accessibility-preferences"
 import {
   AVATAR_CATALOG,
+  SUPPORTED_RIG_VERSION,
   type AvatarEngineState,
   type AvatarRigDiagnostics,
   type CanonicalBoneTrack,
@@ -24,6 +25,7 @@ import { NEUTRAL_POSE_ROTATIONS } from "./rig-diagnostic-clip"
 
 const MAX_DPR = 1.5
 const TRANSITION_MS = 120
+const PROGRESS_EMIT_INTERVAL_MS = 80
 const REQUIRED_HAND_BONES: VRMHumanBoneName[] = [
   VRMHumanBoneName.LeftUpperArm,
   VRMHumanBoneName.LeftLowerArm,
@@ -158,6 +160,8 @@ export class VrmAvatarEngine {
   private clipTimeMs = 0
   private clipPaused = false
   private clipLoop = false
+  private lastProgressEmitMs = 0
+  private contextLost = false
   private readonly controlledExpressions = new Set<string>()
 
   // Reusable math objects (zero per-frame allocations)
@@ -260,6 +264,7 @@ export class VrmAvatarEngine {
 
   private handleContextLost = (event: Event): void => {
     event.preventDefault()
+    this.contextLost = true
     this.stopLoop()
     this.callbacks.onStateChange(
       "fallback_context_lost",
@@ -269,9 +274,15 @@ export class VrmAvatarEngine {
 
   private handleContextRestored = (): void => {
     if (this.disposed) return
+    this.contextLost = false
     this.callbacks.onStateChange(this.activeClip ? "playing" : "ready")
+    this.syncViewportSize()
     this.frameCamera()
-    this.startLoop()
+    this.renderOnce()
+    if (!this.hidden) {
+      this.lastTimestamp = performance.now()
+      this.startLoop()
+    }
   }
 
   private handleVisibilityChange = (): void => {
@@ -522,18 +533,27 @@ export class VrmAvatarEngine {
 
   public playClip(
     clip: CanonicalClipData,
-    options?: { startOffsetMs?: number; loop?: boolean }
+    options?: { startOffsetMs?: number; loop?: boolean; paused?: boolean }
   ): void {
+    if (clip.rig_version !== SUPPORTED_RIG_VERSION) {
+      this.resetNeutral()
+      return
+    }
     this.activeClip = clip
-    this.clipTimeMs = Math.max(0, options?.startOffsetMs ?? 0)
-    this.clipPaused = false
+    this.clipTimeMs = Math.min(
+      clip.duration_ms,
+      Math.max(0, options?.startOffsetMs ?? 0)
+    )
+    this.clipPaused = options?.paused ?? false
     this.clipLoop = options?.loop ?? false
+    this.lastProgressEmitMs = 0
     if (this.vrm) {
       this.callbacks.onStateChange("playing")
       this.applyPoseAtCurrentState(0)
       this.vrm.update(0)
       this.renderOnce()
     }
+    this.callbacks.onClipProgress?.(this.clipTimeMs, clip.duration_ms)
   }
 
   public seekTo(timeMs: number): void {
@@ -544,11 +564,17 @@ export class VrmAvatarEngine {
       this.vrm.update(0)
       this.renderOnce()
     }
+    this.lastProgressEmitMs =
+      typeof performance !== "undefined" ? performance.now() : 0
     this.callbacks.onClipProgress?.(this.clipTimeMs, this.activeClip.duration_ms)
   }
 
   public setPaused(paused: boolean): void {
     this.clipPaused = paused
+  }
+
+  public setLoop(loop: boolean): void {
+    this.clipLoop = loop
   }
 
   public resetNeutral(): void {
@@ -682,6 +708,47 @@ export class VrmAvatarEngine {
     }
   }
 
+  private stepFrame(deltaSec: number, nowMs: number): void {
+    if (this.activeClip && !this.clipPaused) {
+      this.clipTimeMs += deltaSec * 1000
+      if (this.clipTimeMs >= this.activeClip.duration_ms) {
+        if (this.clipLoop) {
+          this.clipTimeMs = this.clipTimeMs % this.activeClip.duration_ms
+        } else {
+          const finishedId = this.activeClip.clip_id
+          this.activeClip = null
+          this.clipTimeMs = 0
+          this.clipPaused = false
+          this.lastProgressEmitMs = nowMs
+          this.applyNeutralPose(this.idleClockSec)
+          this.vrm?.update(deltaSec)
+          this.renderOnce()
+          this.callbacks.onClipProgress?.(0, 0)
+          // Notify ready before onClipComplete so a sequencer starting the next cue stays in "playing".
+          this.callbacks.onStateChange("ready")
+          this.callbacks.onClipComplete?.(finishedId)
+          return
+        }
+      }
+      if (
+        this.lastProgressEmitMs === 0 ||
+        nowMs - this.lastProgressEmitMs >= PROGRESS_EMIT_INTERVAL_MS
+      ) {
+        this.lastProgressEmitMs = nowMs
+        this.callbacks.onClipProgress?.(
+          this.clipTimeMs,
+          this.activeClip.duration_ms
+        )
+      }
+    }
+
+    if (this.vrm) {
+      this.applyPoseAtCurrentState(deltaSec)
+      this.vrm.update(deltaSec)
+      this.renderOnce()
+    }
+  }
+
   private startLoop(): void {
     if (this.rafId !== null || this.disposed || this.hidden) return
     const tick = (now: number) => {
@@ -692,37 +759,7 @@ export class VrmAvatarEngine {
       const deltaSec = Math.min(0.05, Math.max(0, (now - this.lastTimestamp) / 1000))
       this.lastTimestamp = now
 
-      if (this.activeClip && !this.clipPaused) {
-        this.clipTimeMs += deltaSec * 1000
-        if (this.clipTimeMs >= this.activeClip.duration_ms) {
-          if (this.clipLoop) {
-            this.clipTimeMs = this.clipTimeMs % this.activeClip.duration_ms
-          } else {
-            const finishedId = this.activeClip.clip_id
-            this.activeClip = null
-            this.clipTimeMs = 0
-            this.applyNeutralPose(this.idleClockSec)
-            this.vrm?.update(deltaSec)
-            this.renderOnce()
-            this.callbacks.onClipProgress?.(0, 0)
-            this.callbacks.onClipComplete?.(finishedId)
-            this.callbacks.onStateChange("ready")
-            this.rafId = window.requestAnimationFrame(tick)
-            return
-          }
-        }
-        this.callbacks.onClipProgress?.(
-          this.clipTimeMs,
-          this.activeClip.duration_ms
-        )
-      }
-
-      if (this.vrm) {
-        this.applyPoseAtCurrentState(deltaSec)
-        this.vrm.update(deltaSec)
-        this.renderOnce()
-      }
-
+      this.stepFrame(deltaSec, now)
       this.rafId = window.requestAnimationFrame(tick)
     }
 
@@ -763,6 +800,13 @@ export class VrmAvatarEngine {
         "webglcontextrestored",
         this.handleContextRestored
       )
+      if (!this.contextLost) {
+        try {
+          this.renderer.forceContextLoss()
+        } catch {
+          // Ignore if browser already released the context
+        }
+      }
       this.renderer.dispose()
       this.renderer.domElement.remove()
       this.renderer = null

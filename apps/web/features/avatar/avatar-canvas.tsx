@@ -100,14 +100,36 @@ function AvatarCanvasInner({
     }
   }, [onStateChange, onDiagnostics, onClipProgress, onClipComplete])
 
-  const latestPropsRef = useRef({ avatarId, scale, hidden, overrideUrl })
+  const latestPropsRef = useRef({
+    avatarId,
+    scale,
+    hidden,
+    overrideUrl,
+    clip,
+    clipPaused,
+    clipLoop,
+  })
   useEffect(() => {
-    latestPropsRef.current = { avatarId, scale, hidden, overrideUrl }
-  }, [avatarId, scale, hidden, overrideUrl])
+    latestPropsRef.current = {
+      avatarId,
+      scale,
+      hidden,
+      overrideUrl,
+      clip,
+      clipPaused,
+      clipLoop,
+    }
+  }, [avatarId, scale, hidden, overrideUrl, clip, clipPaused, clipLoop])
+
+  const lastLoadedRef = useRef<{
+    avatarId: AvatarCharacterOption
+    overrideUrl: string | undefined
+  } | null>(null)
 
   // Initialize WebGL renderer & engine lifecycle
   useEffect(() => {
     if (forceNoWebGL) {
+      lastLoadedRef.current = null
       callbacksRef.current.onStateChange(
         "fallback_no_webgl",
         "Mode simulasi tanpa WebGL aktif. Subtitle bahasa Indonesia tetap tersedia."
@@ -128,33 +150,49 @@ function AvatarCanvasInner({
 
     const ready = engine.init()
     if (!ready) {
+      lastLoadedRef.current = null
       engine.dispose()
       return
     }
 
     engineRef.current = engine
-    engine.setScale(latestPropsRef.current.scale)
-    engine.setHidden(latestPropsRef.current.hidden)
-    void engine.loadAvatar(
-      latestPropsRef.current.avatarId,
-      latestPropsRef.current.overrideUrl
-    )
+    const current = latestPropsRef.current
+    engine.setScale(current.scale)
+    engine.setHidden(current.hidden)
+    if (current.clip) {
+      engine.playClip(current.clip, {
+        loop: current.clipLoop,
+        paused: current.clipPaused,
+      })
+    } else {
+      engine.setLoop(current.clipLoop)
+      engine.setPaused(current.clipPaused)
+    }
+    lastLoadedRef.current = {
+      avatarId: current.avatarId,
+      overrideUrl: current.overrideUrl,
+    }
+    void engine.loadAvatar(current.avatarId, current.overrideUrl)
 
     return () => {
       engineRef.current = null
+      lastLoadedRef.current = null
       engine.dispose()
     }
   }, [forceNoWebGL, reloadNonce])
 
   // Reload VRM when character or overrideUrl changes on an active engine
-  const initializedLoadRef = useRef(false)
   useEffect(() => {
-    if (!initializedLoadRef.current) {
-      initializedLoadRef.current = true
-      return
-    }
     const engine = engineRef.current
     if (!engine) return
+    if (
+      lastLoadedRef.current &&
+      lastLoadedRef.current.avatarId === avatarId &&
+      lastLoadedRef.current.overrideUrl === overrideUrl
+    ) {
+      return
+    }
+    lastLoadedRef.current = { avatarId, overrideUrl }
     void engine.loadAvatar(avatarId, overrideUrl)
   }, [avatarId, overrideUrl])
 
@@ -168,7 +206,7 @@ function AvatarCanvasInner({
     engineRef.current?.setHidden(hidden)
   }, [hidden])
 
-  // Play or reset clip whenever clipRunId or clip changes
+  // Play or reset clip whenever clip or clipRunId changes (never restart on clipLoop toggle)
   useEffect(() => {
     const engine = engineRef.current
     if (!engine) return
@@ -176,8 +214,16 @@ function AvatarCanvasInner({
       engine.resetNeutral()
       return
     }
-    engine.playClip(clip, { loop: clipLoop })
-  }, [clip, clipRunId, clipLoop])
+    engine.playClip(clip, {
+      loop: latestPropsRef.current.clipLoop,
+      paused: latestPropsRef.current.clipPaused,
+    })
+  }, [clip, clipRunId])
+
+  // Update loop mode without resetting clip playback position or pause state
+  useEffect(() => {
+    engineRef.current?.setLoop(clipLoop)
+  }, [clipLoop])
 
   // Pause/resume active clip
   useEffect(() => {
@@ -200,8 +246,10 @@ function AvatarCanvasInner({
 }
 
 export function AvatarCanvas(props: AvatarCanvasProps) {
+  const boundaryKey = `${props.reloadNonce ?? 0}:${props.forceNoWebGL ? 1 : 0}:${props.avatarId}:${props.overrideUrl ?? ""}`
   return (
     <CanvasErrorBoundary
+      key={boundaryKey}
       onError={(msg) => props.onStateChange("fallback_load_error", msg)}
     >
       <AvatarCanvasInner {...props} />

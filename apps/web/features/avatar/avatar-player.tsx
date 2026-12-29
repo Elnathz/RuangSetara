@@ -10,6 +10,7 @@ import type {
 import {
   AVATAR_CATALOG,
   AVATAR_STATUS_META,
+  resolveEffectiveAvatarStatus,
   type AvatarEngineState,
   type AvatarRigDiagnostics,
   type AvatarTranslationStatus,
@@ -87,9 +88,51 @@ export function AvatarPlayer({
   allowCharacterSwitch = true,
   className = "",
 }: AvatarPlayerProps) {
-  const [engineState, setEngineState] = useState<AvatarEngineState>("loading")
+  const [engineState, setEngineState] = useState<AvatarEngineState>(
+    forceNoWebGL ? "fallback_no_webgl" : "loading"
+  )
   const [engineError, setEngineError] = useState<string | null>(null)
   const [reloadNonce, setReloadNonce] = useState(0)
+  const [hasMounted3D, setHasMounted3D] = useState(avatarEnabled)
+
+  if (avatarEnabled && !hasMounted3D) {
+    setHasMounted3D(true)
+  }
+
+  const [prevRecovery, setPrevRecovery] = useState({
+    avatarId,
+    overrideVrmUrl,
+    forceNoWebGL,
+    reloadNonce,
+  })
+
+  if (
+    prevRecovery.avatarId !== avatarId ||
+    prevRecovery.overrideVrmUrl !== overrideVrmUrl ||
+    prevRecovery.forceNoWebGL !== forceNoWebGL ||
+    prevRecovery.reloadNonce !== reloadNonce
+  ) {
+    const forceNoWebGLRecovered = prevRecovery.forceNoWebGL && !forceNoWebGL
+    const sourceChanged =
+      prevRecovery.avatarId !== avatarId ||
+      prevRecovery.overrideVrmUrl !== overrideVrmUrl
+    const retried = prevRecovery.reloadNonce !== reloadNonce
+    setPrevRecovery({ avatarId, overrideVrmUrl, forceNoWebGL, reloadNonce })
+
+    if (forceNoWebGL) {
+      setEngineState("fallback_no_webgl")
+      setEngineError(
+        "Mode simulasi tanpa WebGL aktif. Subtitle bahasa Indonesia tetap tersedia."
+      )
+    } else if (
+      forceNoWebGLRecovered ||
+      retried ||
+      (sourceChanged && engineState === "fallback_load_error")
+    ) {
+      setEngineState("loading")
+      setEngineError(null)
+    }
+  }
 
   const handleEngineStateChange = useCallback(
     (nextState: AvatarEngineState, errorMessage?: string) => {
@@ -112,11 +155,11 @@ export function AvatarPlayer({
     engineState === "fallback_context_lost" ||
     engineState === "fallback_load_error"
 
-  const effectiveStatus: AvatarTranslationStatus = isFallback
-    ? "disrupted"
-    : !avatarEnabled
-      ? "text_only"
-      : translationStatus
+  const effectiveStatus = resolveEffectiveAvatarStatus({
+    isFallback,
+    avatarEnabled,
+    translationStatus,
+  })
 
   const statusMeta = AVATAR_STATUS_META[effectiveStatus]
   const currentSpec = AVATAR_CATALOG[avatarId]
@@ -201,34 +244,32 @@ export function AvatarPlayer({
         </div>
       </div>
 
-      {/* 3D Stage or honest fallback */}
-      {avatarEnabled ? (
+      {/* 3D Stage (kept mounted once activated to avoid WebGL churn and keep webglcontextrestored live) */}
+      {hasMounted3D ? (
         <div
           className={[
             "relative w-full overflow-hidden bg-[#f4edf8] transition-[height] duration-200",
-            stageHeightClass,
+            avatarEnabled ? stageHeightClass : "hidden",
           ].join(" ")}
         >
-          {!isFallback ? (
-            <LazyAvatarCanvas
-              avatarId={avatarId}
-              scale={avatarSize}
-              hidden={!avatarEnabled}
-              clip={activeClip}
-              clipRunId={clipRunId}
-              clipPaused={clipPaused}
-              clipLoop={clipLoop}
-              seekTargetMs={seekTargetMs}
-              seekNonce={seekNonce}
-              overrideUrl={overrideVrmUrl}
-              reloadNonce={reloadNonce}
-              forceNoWebGL={forceNoWebGL}
-              onStateChange={handleEngineStateChange}
-              onDiagnostics={onDiagnostics}
-              onClipProgress={onClipProgress}
-              onClipComplete={onClipComplete}
-            />
-          ) : null}
+          <LazyAvatarCanvas
+            avatarId={avatarId}
+            scale={avatarSize}
+            hidden={!avatarEnabled || isFallback}
+            clip={activeClip}
+            clipRunId={clipRunId}
+            clipPaused={clipPaused}
+            clipLoop={clipLoop}
+            seekTargetMs={seekTargetMs}
+            seekNonce={seekNonce}
+            overrideUrl={overrideVrmUrl}
+            reloadNonce={reloadNonce}
+            forceNoWebGL={forceNoWebGL}
+            onStateChange={handleEngineStateChange}
+            onDiagnostics={onDiagnostics}
+            onClipProgress={onClipProgress}
+            onClipComplete={onClipComplete}
+          />
 
           {engineState === "loading" && !isFallback ? (
             <div
@@ -249,7 +290,7 @@ export function AvatarPlayer({
           {isFallback ? (
             <div
               role="alert"
-              className="flex h-full w-full flex-col items-center justify-center gap-3 p-5 text-center"
+              className="absolute inset-0 z-10 flex h-full w-full flex-col items-center justify-center gap-3 bg-[#f4edf8] p-5 text-center"
             >
               <div className="max-w-md space-y-2">
                 <Alert
@@ -274,7 +315,9 @@ export function AvatarPlayer({
             </div>
           ) : null}
         </div>
-      ) : (
+      ) : null}
+
+      {!avatarEnabled ? (
         <div className="border-b border-[#ece6ef] bg-[#f9f7fa] px-4 py-5 text-center sm:px-6">
           <p className="text-sm font-semibold text-[#333333]">
             Avatar 3D sedang disembunyikan
@@ -283,7 +326,7 @@ export function AvatarPlayer({
             Render 3D dijeda untuk menghemat daya perangkat. Subtitle bahasa Indonesia tetap aktif di bawah.
           </p>
         </div>
-      )}
+      ) : null}
 
       {avatarEnabled && activeClip && !isFallback ? (
         <div className="flex min-w-0 items-center justify-between gap-2 border-t border-[#e3dce7] bg-[#f9f7fa] px-4 py-1.5 text-xs text-[#333333] sm:px-5">
@@ -305,9 +348,11 @@ export function AvatarPlayer({
           <span>
             {isFallback
               ? "Mode fallback teks aktif"
-              : !avatarEnabled
-                ? "Mode teks saja"
-                : statusMeta.label}
+              : translationStatus === "disrupted"
+                ? statusMeta.label
+                : !avatarEnabled
+                  ? "Mode teks saja"
+                  : statusMeta.label}
           </span>
         </div>
         {captionsEnabled ? (

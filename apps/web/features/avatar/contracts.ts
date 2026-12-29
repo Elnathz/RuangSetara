@@ -91,6 +91,20 @@ export const AVATAR_STATUS_META: Record<
   },
 }
 
+export function resolveEffectiveAvatarStatus(params: {
+  isFallback: boolean
+  avatarEnabled: boolean
+  translationStatus: AvatarTranslationStatus
+}): AvatarTranslationStatus {
+  if (params.isFallback || params.translationStatus === "disrupted") {
+    return "disrupted"
+  }
+  if (!params.avatarEnabled) {
+    return "text_only"
+  }
+  return params.translationStatus
+}
+
 export interface CanonicalBoneTrack {
   bone: string
   t_ms: number[]
