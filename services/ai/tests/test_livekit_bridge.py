@@ -54,7 +54,7 @@ class OfflineRoom(rtc.EventEmitter):
         self.packets = asyncio.Queue()
 
     async def publish_data(self, payload, *, reliable, topic):
-        assert reliable and len(payload) <= 12 * 1024
+        assert reliable == (topic != "rs.heartbeat") and len(payload) <= 12 * 1024
         event = json.loads(payload)
         assert event["topic"] == topic
         self.packets.put_nowait(event)
@@ -109,6 +109,123 @@ def setup_bridge(monkeypatch, transcribe, *, new_vad=synthetic_vad, translate=No
         new_vad=new_vad, transcribe=transcribe, translate=translate, clock=clock,
     )
     return room, bridge
+
+
+def test_heartbeat_tracks_turns_and_connection(monkeypatch):
+    async def scenario():
+        room, bridge = setup_bridge(monkeypatch, None)
+        monkeypatch.setattr("live.livekit_bridge.HEARTBEAT_SECONDS", 0.025)
+
+        async def beat():
+            event = await asyncio.wait_for(room.packets.get(), 1)
+            assert event["topic"] == "rs.heartbeat"
+            assert event["room_epoch"] == event["data"]["epoch"] == 9
+            assert event["data"]["last_seq"] == event["seq"] - 1
+            return event
+
+        async with bridge:
+            idle = await beat()
+            assert idle["speaker_epoch"] == 0
+            assert idle["data"]["status"] == "idle"
+            assert idle["data"]["active_speaker_id"] is None
+            for epoch, name in enumerate(("A", "B"), 1):
+                if name == "B":
+                    room.emit("participant_disconnected", room.remote_participants["A"])
+                room.active(name)
+                room.connect_mic(name)
+                event = await beat()
+                assert event["speaker_epoch"] == epoch
+                assert event["data"]["active_speaker_id"] == str(ROSTER[name])
+                assert event["data"]["status"] == "listening"
+            room.emit("reconnecting")
+            await asyncio.sleep(0.06)
+            assert room.packets.empty()
+            room.emit("reconnected")
+            resumed = await beat()
+            assert resumed["speaker_epoch"] == 2
+            assert resumed["data"]["active_speaker_id"] is None
+            room.emit("disconnected", None)
+            await asyncio.sleep(0.06)
+            assert room.packets.empty()
+
+    asyncio.run(scenario())
+
+
+def test_heartbeat_waits_for_caption_and_recovers_from_failed_send(monkeypatch):
+    async def scenario():
+        async def recognize(_):
+            return "dua"
+
+        room, bridge = setup_bridge(monkeypatch, recognize)
+        monkeypatch.setattr("live.livekit_bridge.HEARTBEAT_SECONDS", 0.03)
+        publish = room.publish_data
+        started, release = asyncio.Event(), asyncio.Event()
+        failed = False
+
+        async def delayed(payload, *, reliable, topic):
+            nonlocal failed
+            if topic == "rs.caption.final":
+                started.set()
+                await release.wait()
+            elif not failed:
+                failed = True
+                raise RuntimeError("offline")
+            await publish(payload, reliable=reliable, topic=topic)
+
+        room.publish_data = delayed
+        async with bridge:
+            room.active("A")
+            room.connect_mic("A").send(SOUND * 15 + QUIET * 30)
+            await asyncio.wait_for(started.wait(), 1)
+            await asyncio.sleep(0.07)
+            assert not failed and room.packets.empty()
+            release.set()
+            caption = await asyncio.wait_for(room.packets.get(), 1)
+            pulse = await asyncio.wait_for(room.packets.get(), 1)
+            assert caption["topic"] == "rs.caption.final"
+            assert failed and pulse["topic"] == "rs.heartbeat"
+            assert pulse["data"]["last_seq"] == caption["seq"] < pulse["seq"]
+        await asyncio.sleep(0.07)
+        assert room.packets.empty()
+
+    asyncio.run(scenario())
+
+
+def test_heartbeat_does_not_release_old_caption_after_speaker_leaves(monkeypatch):
+    async def scenario():
+        started, release, recognized = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+        async def recognize(_):
+            recognized.set()
+            return "dua"
+
+        room, bridge = setup_bridge(monkeypatch, recognize)
+        monkeypatch.setattr("live.livekit_bridge.HEARTBEAT_SECONDS", 0.05)
+        publish = room.publish_data
+
+        async def delayed(payload, *, reliable, topic):
+            if topic == "rs.heartbeat":
+                started.set()
+                await release.wait()
+            await publish(payload, reliable=reliable, topic=topic)
+
+        room.publish_data = delayed
+        async with bridge:
+            room.active("A")
+            track = room.connect_mic("A")
+            await asyncio.wait_for(started.wait(), 1)
+            track.send(SOUND * 15 + QUIET * 30)
+            await asyncio.wait_for(recognized.wait(), 1)
+            room.emit("participant_disconnected", room.remote_participants["A"])
+            room.active("B")
+            release.set()
+            first = await asyncio.wait_for(room.packets.get(), 1)
+            second = await asyncio.wait_for(room.packets.get(), 1)
+            assert first["topic"] == second["topic"] == "rs.heartbeat"
+            assert second["data"]["active_speaker_id"] == str(ROSTER["B"])
+            assert second["data"]["last_seq"] == first["seq"]
+
+    asyncio.run(scenario())
 
 
 def test_confirmed_microphone_only_and_cleanup(monkeypatch):
@@ -305,12 +422,16 @@ async def replay(monkeypatch, recognize, samples, expected, *, new_vad=synthetic
             assert room.mic(name).requests == [True]
             track = room.connect_mic(name)
             track.send(samples[number - 1] + QUIET * 45)
-            event = await asyncio.wait_for(room.packets.get(), 20)
+            async with asyncio.timeout(20):
+                event = await room.packets.get()
+                while event["topic"] == "rs.heartbeat":
+                    event = await room.packets.get()
             data = event["data"]
             assert event["schema_version"] == 1
             assert event["topic"] == "rs.caption.final"
             assert event["room_id"] == str(ROOM_ID) and event["room_epoch"] == 9
-            assert event["seq"] == data["seq"] == number
+            assert event["seq"] == data["seq"]
+            assert not events or event["seq"] > events[-1]["seq"]
             assert event["speaker_epoch"] == data["speaker_epoch"] == number
             assert data["speaker_id"] == str(ROSTER[name])
             assert data["text_id"] == expected[number - 1]

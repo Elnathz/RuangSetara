@@ -26,6 +26,7 @@ from translation.resolver import (
 from .segmenter import FRAME_MS, LiveSegmenter, Segment, Turn
 
 SWITCH_SECONDS = 0.4
+HEARTBEAT_SECONDS = 2.0
 STT_TIMEOUT = 8.0
 SEGMENT_TTL_SECONDS = 8.0
 MAX_PACKET = 12 * 1024
@@ -85,6 +86,10 @@ class LiveKitBridge:
         self._clock = clock or (lambda: datetime.now(UTC))
         self.audio = LiveSegmenter()
         self.seq = 0
+        self._last_sent = 0
+        self._speaker_epoch = 0
+        self._sending = asyncio.Lock()
+        self._heartbeat: asyncio.Task | None = None
         self._speaker: rtc.RemoteParticipant | None = None
         self._mic: rtc.RemoteTrackPublication | None = None
         self._track: rtc.RemoteAudioTrack | None = None
@@ -99,25 +104,54 @@ class LiveKitBridge:
             "track_unpublished": self._unpublished,
             "track_muted": lambda participant, publication: self._unpublished(publication, participant),
             "participant_disconnected": self._left,
-            "reconnecting": self._reset,
-            "disconnected": self._reset,
+            "reconnecting": self._disconnect,
+            "reconnected": self._start_heartbeat,
+            "disconnected": self._disconnect,
         }
 
     async def __aenter__(self):
         for event, callback in self._events.items():
             self.room.on(event, callback)
         self._worker = asyncio.create_task(self._recognize())
+        self._start_heartbeat()
         return self
 
     async def __aexit__(self, *_):
         for event, callback in self._events.items():
             self.room.off(event, callback)
         tasks = [self._worker]
+        if self._heartbeat:
+            tasks.append(self._heartbeat)
         if self._reader:
             tasks.append(self._reader)
-        self._reset()
+        self._disconnect()
         self._worker.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
+
+    def _disconnect(self, *_):
+        self._reset()
+        if self._heartbeat:
+            self._heartbeat.cancel()
+            self._heartbeat = None
+
+    def _start_heartbeat(self):
+        if self._heartbeat is None:
+            self._heartbeat = asyncio.create_task(self._heartbeat_loop())
+
+    async def _heartbeat_loop(self):
+        while True:
+            await asyncio.sleep(HEARTBEAT_SECONDS)
+            # A pending reliable packet takes priority over a periodic pulse.
+            if self._sending.locked():
+                continue
+            turn = self.audio.turn if self._authorized() else None
+            _, event = self._envelope(turn, "rs.heartbeat", {
+                "epoch": self.room_epoch,
+                "status": "listening" if turn and self._track else "idle",
+                "active_speaker_id": turn.speaker_id if turn else None,
+                "last_seq": self._last_sent,
+            })
+            await self._send_packet("rs.heartbeat", json.dumps(event).encode("utf-8"))
 
     def _cancel_switch(self):
         if self._switch:
@@ -162,6 +196,7 @@ class LiveKitBridge:
         self._speaker = speaker
         self._mic = mic
         self.audio.select(str(self.roster[speaker.identity]))
+        self._speaker_epoch = self.audio.turn.epoch
         # A previous unsubscribe can still be in flight on a rapid A-B-A switch.
         # Only the SDK's next subscribed event supplies frames for this turn.
         mic.set_subscribed(True)
@@ -262,30 +297,36 @@ class LiveKitBridge:
                 continue
             await self._publish(segment, spoken_end, text, reason)
 
-    def _envelope(self, turn: Turn, topic: str, data: dict) -> tuple[int, dict]:
+    def _envelope(self, turn: Turn | None, topic: str, data: dict) -> tuple[int, dict]:
         self.seq += 1
         return self.seq, {
             "schema_version": 1,
             "event_id": str(uuid4()),
             "room_id": self.room_id,
             "room_epoch": self.room_epoch,
-            "speaker_epoch": turn.epoch,
+            "speaker_epoch": turn.epoch if turn else self._speaker_epoch,
             "seq": self.seq,
             "topic": topic,
             "sent_at": self._clock().isoformat(),
             "data": data,
         }
 
-    async def _send_packet(self, topic: str, packet: bytes) -> bool:
-        try:
-            async with asyncio.timeout(STT_TIMEOUT):
-                await self.room.local_participant.publish_data(
-                    packet, reliable=True, topic=topic
-                )
-            return True
-        except Exception:
-            logger.warning("Live packet could not be published")
-            return False
+    async def _send_packet(self, topic: str, packet: bytes, turn: Turn | None = None) -> bool:
+        seq = self.seq
+        heartbeat = topic == "rs.heartbeat"
+        async with self._sending:
+            if turn and (turn is not self.audio.turn or not self._authorized()):
+                return False
+            try:
+                async with asyncio.timeout(HEARTBEAT_SECONDS if heartbeat else STT_TIMEOUT):
+                    await self.room.local_participant.publish_data(
+                        packet, reliable=not heartbeat, topic=topic
+                    )
+                self._last_sent = seq
+                return True
+            except Exception:
+                logger.warning("Live packet could not be published")
+                return False
 
     async def _publish_status(
         self, turn: Turn, segment_id: str, *, status: str, reason: str | None
@@ -301,7 +342,7 @@ class LiveKitBridge:
                 "reason": reason,
             },
         )
-        await self._send_packet("rs.status", json.dumps(event).encode("utf-8"))
+        await self._send_packet("rs.status", json.dumps(event).encode("utf-8"), turn)
 
     async def _publish(self, segment, spoken_end, text, reason):
         turn = segment.turn
@@ -324,7 +365,7 @@ class LiveKitBridge:
             event["data"]["seq"] = seq
             packet = json.dumps(event, ensure_ascii=False).encode("utf-8")
             if len(packet) <= MAX_PACKET:
-                caption_sent = await self._send_packet("rs.caption.final", packet)
+                caption_sent = await self._send_packet("rs.caption.final", packet, turn)
                 if not caption_sent:
                     return
             else:
@@ -381,7 +422,7 @@ class LiveKitBridge:
             )
             plan_packet = json.dumps(plan_event, ensure_ascii=False).encode("utf-8")
             if len(plan_packet) <= MAX_PACKET:
-                sent = await self._send_packet("rs.animation.plan", plan_packet)
+                sent = await self._send_packet("rs.animation.plan", plan_packet, turn)
                 if not sent and self.audio.is_current(segment) and self._authorized():
                     await self._publish_status(
                         turn, segment_id, status="disrupted", reason="bot_error"
