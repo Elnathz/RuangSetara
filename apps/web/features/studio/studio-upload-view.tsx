@@ -3,6 +3,7 @@
 import Link from "next/link"
 import { useRouter } from "next/navigation"
 import {
+  useEffect,
   useRef,
   useState,
   useSyncExternalStore,
@@ -34,17 +35,28 @@ import {
   type StudioMediaFormat,
 } from "./contracts"
 import {
-  createStudioPreviewAsset,
-  isStudioPreviewStorageDegraded,
-} from "./preview-studio-store"
+  buildStudioLoginRedirectHref,
+  initStudioUpload,
+  uploadStudioBinary,
+  validateStudioMetadataInput,
+  type StudioUploadInitResponse,
+} from "./studio-api"
 
 interface SelectedFileState {
+  file: File
   name: string
   sizeBytes: number
   format: StudioMediaFormat
   durationSec: number | null
   objectUrl: string
 }
+
+type UploadPhase =
+  | "idle"
+  | "reserving"
+  | "uploading"
+  | "completed"
+  | "binary_failed"
 
 function readLocalMediaDuration(
   objectUrl: string,
@@ -77,6 +89,9 @@ function readLocalMediaDuration(
 export function StudioUploadView() {
   const router = useRouter()
   const fileInputRef = useRef<HTMLInputElement>(null)
+  const objectUrlRef = useRef<string | null>(null)
+  const uploadAbortRef = useRef<AbortController | null>(null)
+
   const prefs = useSyncExternalStore(
     subscribePreferences,
     getPreferencesSnapshot,
@@ -99,14 +114,35 @@ export function StudioUploadView() {
   const [topic, setTopic] = useState("")
   const [description, setDescription] = useState("")
   const [formError, setFormError] = useState<string | null>(null)
-  const [submittedAssetId, setSubmittedAssetId] = useState<string | null>(null)
-  const [storageWarning, setStorageWarning] = useState(false)
   const [prefNotice, setPrefNotice] = useState<string | null>(null)
 
+  const [phase, setPhase] = useState<UploadPhase>("idle")
+  const [reservedUpload, setReservedUpload] =
+    useState<StudioUploadInitResponse | null>(null)
+  const [uploadProgress, setUploadProgress] = useState<{
+    loaded: number
+    total: number
+  }>({ loaded: 0, total: 0 })
+  const [transferError, setTransferError] = useState<string | null>(null)
+
+  useEffect(() => {
+    return () => {
+      uploadAbortRef.current?.abort()
+      if (objectUrlRef.current) {
+        URL.revokeObjectURL(objectUrlRef.current)
+      }
+    }
+  }, [])
+
+  const isBusy = phase === "reserving" || phase === "uploading"
+
   async function inspectCandidateFile(file: File) {
+    if (isBusy) return
     setFileError(null)
     setFormError(null)
-    setSubmittedAssetId(null)
+    setTransferError(null)
+    setReservedUpload(null)
+    setPhase("idle")
 
     const initialCheck = validateStudioUploadFile({
       name: file.name,
@@ -142,11 +178,13 @@ export function StudioUploadView() {
       return
     }
 
-    if (selectedFile?.objectUrl) {
-      URL.revokeObjectURL(selectedFile.objectUrl)
+    if (objectUrlRef.current) {
+      URL.revokeObjectURL(objectUrlRef.current)
     }
+    objectUrlRef.current = objectUrl
 
     setSelectedFile({
+      file,
       name: file.name,
       sizeBytes: file.size,
       format: fullCheck.format,
@@ -190,38 +228,112 @@ export function StudioUploadView() {
     }
   }
 
-  function handleSubmit(event: FormEvent<HTMLFormElement>) {
+  async function runBinaryTransfer(
+    reservation: StudioUploadInitResponse,
+    fileState: SelectedFileState
+  ) {
+    setPhase("uploading")
+    setTransferError(null)
+    setUploadProgress({ loaded: 0, total: fileState.sizeBytes })
+
+    const controller = new AbortController()
+    uploadAbortRef.current = controller
+
+    const putRes = await uploadStudioBinary({
+      uploadUrl: reservation.upload_url,
+      uploadToken: reservation.upload_token,
+      file: fileState.file,
+      contentType: fileState.file.type || undefined,
+      signal: controller.signal,
+      onProgress: (loaded, total) => {
+        setUploadProgress({ loaded, total })
+      },
+    })
+
+    if (uploadAbortRef.current === controller) {
+      uploadAbortRef.current = null
+    }
+
+    if (!putRes.ok) {
+      setPhase("binary_failed")
+      setTransferError(putRes.message)
+      return
+    }
+
+    setPhase("completed")
+  }
+
+  async function handleSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
+    if (isBusy) return
     setFormError(null)
+    setTransferError(null)
 
     if (!selectedFile) {
-      setFormError("Pilih file MP4, MP3, atau WAV terlebih dahulu sebelum memulai proses.")
+      setFormError(
+        "Pilih file MP4, MP3, atau WAV terlebih dahulu sebelum memulai proses."
+      )
       return
     }
 
-    const trimmedTitle = title.trim()
-    if (!trimmedTitle) {
-      setFormError("Judul materi wajib diisi agar mudah dikenali di koleksi pribadi.")
-      return
-    }
-    if (trimmedTitle.length > 120) {
-      setFormError("Judul materi maksimal 120 karakter.")
-      return
-    }
-
-    const created = createStudioPreviewAsset({
-      title: trimmedTitle,
+    const validatedMeta = validateStudioMetadataInput({
+      title,
       topic,
       description,
-      contextId,
-      format: selectedFile.format,
-      durationSec: selectedFile.durationSec ?? 32,
-      sizeBytes: selectedFile.sizeBytes,
-      localMediaUrl: selectedFile.objectUrl,
     })
-    setStorageWarning(isStudioPreviewStorageDegraded())
-    setSubmittedAssetId(created.id)
+    if (!validatedMeta.ok) {
+      setFormError(validatedMeta.message)
+      return
+    }
+
+    setPhase("reserving")
+    const initRes = await initStudioUpload({
+      title: validatedMeta.data.title,
+      topic: validatedMeta.data.topic,
+      description: validatedMeta.data.description,
+      context_id: contextId,
+      original_name: selectedFile.name,
+      format: selectedFile.format.toLowerCase() as "mp4" | "mp3" | "wav",
+      bytes: selectedFile.sizeBytes,
+    })
+
+    if (!initRes.ok) {
+      setPhase("idle")
+      if (initRes.status === 401 || initRes.code === "AUTH_REQUIRED") {
+        router.replace(buildStudioLoginRedirectHref("/studio/upload"))
+        return
+      }
+      setFormError(initRes.message)
+      return
+    }
+
+    setReservedUpload(initRes.data)
+    await runBinaryTransfer(initRes.data, selectedFile)
   }
+
+  async function handleRetryBinaryUpload() {
+    if (!selectedFile || !reservedUpload || isBusy) return
+    const expiresAtMs = Date.parse(reservedUpload.expires_at)
+    if (Number.isFinite(expiresAtMs) && Date.now() >= expiresAtMs - 10_000) {
+      setTransferError(
+        "Token unggahan sebelumnya sudah kedaluwarsa. Klik Proses materi sekarang untuk membuat reservasi baru."
+      )
+      return
+    }
+    await runBinaryTransfer(reservedUpload, selectedFile)
+  }
+
+  function handleCancelBinaryUpload() {
+    uploadAbortRef.current?.abort()
+  }
+
+  const progressPct =
+    uploadProgress.total > 0
+      ? Math.min(
+          100,
+          Math.round((uploadProgress.loaded / uploadProgress.total) * 100)
+        )
+      : 0
 
   const limitStatus = fileError
     ? {
@@ -239,7 +351,7 @@ export function StudioUploadView() {
         }
 
   const fieldClass =
-    "min-h-11 w-full rounded-[12px] border border-transparent bg-[#f4f1f8] px-3.5 text-[13px] text-[#1e1e24] placeholder:text-[#6b6b76] transition-colors focus:border-[#9312aa] focus:bg-white focus-visible:outline-[3px] focus-visible:outline-offset-2 focus-visible:outline-[#9312aa]"
+    "min-h-11 w-full rounded-[12px] border border-transparent bg-[#f4f1f8] px-3.5 text-[13px] text-[#1e1e24] placeholder:text-[#6b6b76] transition-colors focus:border-[#9312aa] focus:bg-white focus-visible:outline-[3px] focus-visible:outline-offset-2 focus-visible:outline-[#9312aa] disabled:opacity-60"
 
   return (
     <AppShell
@@ -267,39 +379,53 @@ export function StudioUploadView() {
           </p>
         </header>
 
-        <Alert
-          tone="info"
-          title="Mode pratinjau lokal unggahan Studio"
-          description="Pemeriksaan format, ukuran 150 MB, durasi 10 menit, dan konteks materi berjalan lokal di browser. Pengiriman file nyata ke server disambungkan pada integrasi API S2-05 dan S2-11."
-        />
-
-        {storageWarning ? (
+        {phase === "completed" && reservedUpload ? (
           <Alert
-            tone="warning"
-            title="Penyimpanan lokal browser penuh"
-            description="Materi yang baru ditambahkan tetap tersimpan di tab ini selama halaman terbuka."
+            tone="success"
+            title="Berkas berhasil diunggah ke Studio"
+            description="Materi Anda telah diterima server dan masuk antrean pemrosesan pribadi."
+            action={
+              <div className="flex flex-wrap gap-2">
+                <Link
+                  href={`/studio/${encodeURIComponent(reservedUpload.asset_id)}`}
+                  className="inline-flex min-h-10 items-center rounded-full bg-[#9312aa] px-4 text-[12px] font-semibold text-white hover:bg-[#7b0e8f]"
+                >
+                  Pantau Status Materi
+                </Link>
+                <button
+                  type="button"
+                  onClick={() => router.push("/studio")}
+                  className="inline-flex min-h-10 items-center rounded-full border border-[#9312aa] bg-white px-4 text-[12px] font-semibold text-[#9312aa] hover:bg-[#fdf4ff]"
+                >
+                  Lihat di Koleksi
+                </button>
+              </div>
+            }
           />
         ) : null}
 
-        {submittedAssetId ? (
+        {phase === "binary_failed" && reservedUpload ? (
           <Alert
-            tone="success"
-            title="Materi masuk ke daftar pratinjau Studio"
-            description="File Anda lolos pemeriksaan awal dan ditambahkan ke koleksi pribadi dengan konteks materi yang dipilih."
+            tone="warning"
+            title="Reservasi tercatat, tetapi pengiriman berkas belum selesai"
+            description={
+              transferError ??
+              "Pengiriman berkas biner ke layanan media terhenti sebelum selesai."
+            }
             action={
               <div className="flex flex-wrap gap-2">
                 <button
                   type="button"
-                  onClick={() => router.push("/studio")}
+                  onClick={() => void handleRetryBinaryUpload()}
                   className="inline-flex min-h-10 items-center rounded-full bg-[#9312aa] px-4 text-[12px] font-semibold text-white hover:bg-[#7b0e8f]"
                 >
-                  Lihat di Koleksi
+                  Coba unggah berkas lagi
                 </button>
                 <Link
-                  href={`/studio/${encodeURIComponent(submittedAssetId)}`}
+                  href={`/studio/${encodeURIComponent(reservedUpload.asset_id)}`}
                   className="inline-flex min-h-10 items-center rounded-full border border-[#9312aa] bg-white px-4 text-[12px] font-semibold text-[#9312aa] hover:bg-[#fdf4ff]"
                 >
-                  Buka Status Materi
+                  Lihat Status Aset
                 </Link>
               </div>
             }
@@ -310,7 +436,7 @@ export function StudioUploadView() {
         <div className="grid gap-6 lg:grid-cols-[minmax(0,1fr)_360px] lg:items-start">
           {/* Left: Upload Form Card */}
           <form
-            onSubmit={handleSubmit}
+            onSubmit={(event) => void handleSubmit(event)}
             noValidate
             className="flex flex-col gap-[18px] rounded-[22px] bg-white px-6 py-6 shadow-[0_12px_32px_-4px_rgba(36,18,54,0.06),0_2px_6px_0_rgba(36,18,54,0.04)]"
           >
@@ -324,6 +450,7 @@ export function StudioUploadView() {
                 ref={fileInputRef}
                 id="studio-upload-file"
                 type="file"
+                disabled={isBusy}
                 accept=".mp4,.mp3,.wav,video/mp4,audio/mpeg,audio/wav"
                 onChange={handleFileInputChange}
                 className="peer sr-only"
@@ -332,15 +459,17 @@ export function StudioUploadView() {
                 htmlFor="studio-upload-file"
                 onDragOver={(event) => {
                   event.preventDefault()
-                  setDragActive(true)
+                  if (!isBusy) setDragActive(true)
                 }}
                 onDragLeave={() => setDragActive(false)}
                 onDrop={handleDrop}
                 className={[
                   "flex w-full flex-col items-center justify-center gap-2.5 rounded-[18px] border-2 border-dashed px-6 py-7 text-center transition-colors peer-focus-visible:outline-[3px] peer-focus-visible:outline-offset-2 peer-focus-visible:outline-[#9312aa]",
-                  dragActive
-                    ? "border-[#9312aa] bg-[#f8dcff]"
-                    : "border-[#d8b4e2] bg-[#fdf4ff] hover:bg-[#f8e7ff]",
+                  isBusy
+                    ? "cursor-not-allowed border-[#e3dce7] bg-[#f7f7fa] opacity-70"
+                    : dragActive
+                      ? "border-[#9312aa] bg-[#f8dcff]"
+                      : "border-[#d8b4e2] bg-[#fdf4ff] hover:bg-[#f8e7ff]",
                 ].join(" ")}
               >
                 {/* eslint-disable-next-line @next/next/no-img-element */}
@@ -356,8 +485,8 @@ export function StudioUploadView() {
                   Pilih video atau audio dari perangkat
                 </span>
                 <span className="text-[12px] text-[#6b6b76]">
-                  Format MP4, MP3, WAV · Maks. {STUDIO_MAX_DURATION_SECONDS / 60} menit /{" "}
-                  {STUDIO_MAX_UPLOAD_BYTES / 1_000_000} MB
+                  Format MP4, MP3, WAV · Maks. {STUDIO_MAX_DURATION_SECONDS / 60}{" "}
+                  menit / {STUDIO_MAX_UPLOAD_BYTES / 1_000_000} MB
                 </span>
               </label>
             </div>
@@ -387,11 +516,53 @@ export function StudioUploadView() {
                 </div>
                 <button
                   type="button"
+                  disabled={isBusy}
                   onClick={() => fileInputRef.current?.click()}
-                  className="min-h-9 shrink-0 rounded-full bg-white px-3.5 text-[12px] font-bold text-[#9312aa] transition-colors hover:bg-[#fdf4ff]"
+                  className="min-h-9 shrink-0 rounded-full bg-white px-3.5 text-[12px] font-bold text-[#9312aa] transition-colors hover:bg-[#fdf4ff] disabled:opacity-60"
                 >
                   Ganti file
                 </button>
+              </div>
+            ) : null}
+
+            {/* Real binary upload progress bar */}
+            {phase === "uploading" ? (
+              <div
+                role="status"
+                aria-live="polite"
+                className="space-y-2 rounded-[14px] border border-[#e3dce7] bg-[#faf8fc] p-3.5"
+              >
+                <div className="flex items-center justify-between gap-2 text-[12px]">
+                  <span className="font-semibold text-[#1e1e24]">
+                    Mengirim berkas ke server... ({progressPct}%)
+                  </span>
+                  <span className="text-[#6b6b76]">
+                    {formatFileSizeMb(uploadProgress.loaded)} /{" "}
+                    {formatFileSizeMb(uploadProgress.total)}
+                  </span>
+                </div>
+                <div
+                  role="progressbar"
+                  aria-valuenow={progressPct}
+                  aria-valuemin={0}
+                  aria-valuemax={100}
+                  aria-label="Progres unggahan berkas Studio"
+                  className="h-2 w-full overflow-hidden rounded-full bg-[#e9e3ef]"
+                >
+                  <div
+                    className="h-full rounded-full bg-[#9312aa] transition-all"
+                    style={{ width: `${progressPct}%` }}
+                  />
+                </div>
+                <div className="flex justify-end">
+                  <button
+                    type="button"
+                    onClick={handleCancelBinaryUpload}
+                    className="inline-flex min-h-8 items-center rounded-full border border-[#fca5a5] bg-white px-3 text-[11px] font-semibold text-[#b91c1c] hover:bg-[#fee2e2]"
+                  >
+                    Batalkan unggahan
+                  </button>
+                </div>
               </div>
             ) : null}
 
@@ -403,7 +574,7 @@ export function StudioUploadView() {
               />
             ) : null}
 
-            {/* Title (required) */}
+            {/* Title (required, 1..120) */}
             <div className="space-y-1.5">
               <label
                 htmlFor="studio-upload-title"
@@ -415,6 +586,7 @@ export function StudioUploadView() {
                 id="studio-upload-title"
                 type="text"
                 required
+                disabled={isBusy}
                 maxLength={120}
                 placeholder="Contoh: Perubahan Wujud Benda"
                 value={title}
@@ -436,6 +608,7 @@ export function StudioUploadView() {
               </label>
               <select
                 id="studio-upload-context"
+                disabled={isBusy}
                 value={contextId}
                 onChange={(event) =>
                   setContextId(event.target.value as LearningContextId)
@@ -453,7 +626,7 @@ export function StudioUploadView() {
               </p>
             </div>
 
-            {/* Topic (optional) */}
+            {/* Topic (optional, <= 100) */}
             <div className="space-y-1.5">
               <label
                 htmlFor="studio-upload-topic"
@@ -464,7 +637,8 @@ export function StudioUploadView() {
               <input
                 id="studio-upload-topic"
                 type="text"
-                maxLength={120}
+                disabled={isBusy}
+                maxLength={100}
                 placeholder="Contoh: IPA SMP, perubahan zat"
                 value={topic}
                 onChange={(event) => setTopic(event.target.value)}
@@ -472,7 +646,7 @@ export function StudioUploadView() {
               />
             </div>
 
-            {/* Description (optional) */}
+            {/* Description (optional, <= 500) */}
             <div className="space-y-1.5">
               <label
                 htmlFor="studio-upload-desc"
@@ -483,7 +657,8 @@ export function StudioUploadView() {
               <input
                 id="studio-upload-desc"
                 type="text"
-                maxLength={300}
+                disabled={isBusy}
+                maxLength={500}
                 placeholder="Contoh perubahan zat padat, cair, dan gas."
                 value={description}
                 onChange={(event) => setDescription(event.target.value)}
@@ -491,16 +666,21 @@ export function StudioUploadView() {
               />
             </div>
 
-            {/* Privacy bar matching Figma 498:1035 (no decorative emoji) */}
+            {/* Privacy bar matching Figma 498:1035 */}
             <div className="rounded-[12px] bg-[#fdfb95] px-3.5 py-2.5 text-[12px] font-semibold text-[#4a4300]">
               Akses Pribadi: hanya akun Anda yang dapat membuka hasil pengolahan ini.
             </div>
 
             <button
               type="submit"
-              className="inline-flex min-h-12 w-full items-center justify-center rounded-full bg-[#9312aa] px-5 text-[14px] font-semibold text-white shadow-[0_2px_4px_0_rgba(147,18,170,0.08),0_6px_16px_-2px_rgba(147,18,170,0.16)] transition-colors hover:bg-[#7b0e8f]"
+              disabled={isBusy}
+              className="inline-flex min-h-12 w-full items-center justify-center rounded-full bg-[#9312aa] px-5 text-[14px] font-semibold text-white shadow-[0_2px_4px_0_rgba(147,18,170,0.08),0_6px_16px_-2px_rgba(147,18,170,0.16)] transition-colors hover:bg-[#7b0e8f] disabled:cursor-not-allowed disabled:opacity-60"
             >
-              Proses materi sekarang
+              {phase === "reserving"
+                ? "Menyiapkan ruang unggahan..."
+                : phase === "uploading"
+                  ? `Mengunggah berkas (${progressPct}%)...`
+                  : "Proses materi sekarang"}
             </button>
           </form>
 
@@ -585,7 +765,7 @@ export function StudioUploadView() {
                 {limitStatus.label}
               </span>
               <p className="text-[11px] leading-[1.45] text-[#6b6b76]">
-                Maksimal 1 proses aktif per akun pada satu waktu. Materi yang gagal karena kendala sementara dapat dicoba ulang.
+                Maksimal 1 proses aktif per akun dan 3 unggahan belum selesai. Materi yang gagal karena kendala sementara dapat dicoba ulang.
               </p>
             </section>
           </aside>

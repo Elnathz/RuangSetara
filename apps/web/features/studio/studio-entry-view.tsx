@@ -2,123 +2,266 @@
 
 import Link from "next/link"
 import { useRouter } from "next/navigation"
-import { useMemo, useState, useSyncExternalStore } from "react"
+import { useEffect, useState, type FormEvent } from "react"
 import { AppShell } from "@/components/layout/app-shell"
-import { Alert, Button, Dialog, EmptyState } from "@/components/ui"
+import {
+  Alert,
+  Button,
+  Dialog,
+  EmptyState,
+  ErrorState,
+  InputField,
+  LoadingState,
+  TextareaField,
+} from "@/components/ui"
 import { getLearningContextMeta } from "@/features/live/contracts"
 import {
-  STUDIO_STAGE_LABELS,
-  STUDIO_STAGE_ORDER,
-  STUDIO_STATUS_META,
   formatDurationHuman,
   formatFileSizeMb,
-  isActiveStudioStatus,
-  type StudioPreviewAsset,
+  type StudioAssetStatus,
 } from "./contracts"
 import {
-  advanceStudioPreviewAssetToReady,
-  canRetryStudioAsset,
-  getServerStudioPreviewAssetsSnapshot,
-  getStudioPreviewAssetsSnapshot,
-  isStudioPreviewStorageDegraded,
-  removeStudioPreviewAsset,
-  retryStudioPreviewAsset,
-  subscribeStudioPreviewAssets,
-} from "./preview-studio-store"
+  buildStudioLoginRedirectHref,
+  deleteStudioAsset,
+  formatStudioDateLabel,
+  getStudioDisplayStatusMeta,
+  listStudioAssets,
+  patchStudioAsset,
+  retryStudioAsset,
+  validateStudioMetadataInput,
+  type ServerStudioAssetListItem,
+} from "./studio-api"
 
-type CollectionFilter = "all" | "ready" | "in_progress" | "failed"
+type CollectionStatusFilter =
+  | "all"
+  | "ready"
+  | "processing"
+  | "queued"
+  | "failed"
+
+const FILTER_OPTIONS: ReadonlyArray<{
+  id: CollectionStatusFilter
+  label: string
+}> = [
+  { id: "all", label: "Semua" },
+  { id: "ready", label: "Siap diputar" },
+  { id: "processing", label: "Diproses" },
+  { id: "queued", label: "Menunggu" },
+  { id: "failed", label: "Gagal" },
+]
 
 export function StudioEntryView() {
   const router = useRouter()
-  const assets = useSyncExternalStore(
-    subscribeStudioPreviewAssets,
-    getStudioPreviewAssetsSnapshot,
-    getServerStudioPreviewAssetsSnapshot
-  )
 
   const [query, setQuery] = useState("")
-  const [filter, setFilter] = useState<CollectionFilter>("all")
-  const [deleteTarget, setDeleteTarget] = useState<StudioPreviewAsset | null>(
+  const [debouncedQuery, setDebouncedQuery] = useState("")
+  const [filter, setFilter] = useState<CollectionStatusFilter>("all")
+  const [reloadNonce, setReloadNonce] = useState(0)
+
+  const [assets, setAssets] = useState<ServerStudioAssetListItem[]>([])
+  const [loadError, setLoadError] = useState<string | null>(null)
+  const [loadedKey, setLoadedKey] = useState<string | null>(null)
+
+  // Edit metadata dialog (PATCH /api/v1/studio/assets/[id])
+  const [editTarget, setEditTarget] = useState<ServerStudioAssetListItem | null>(
     null
   )
-  const [statusTargetId, setStatusTargetId] = useState<string | null>(null)
+  const [editTitle, setEditTitle] = useState("")
+  const [editTopic, setEditTopic] = useState("")
+  const [editDescription, setEditDescription] = useState("")
+  const [editError, setEditError] = useState<string | null>(null)
+  const [editSaving, setEditSaving] = useState(false)
+
+  // Delete confirmation dialog (DELETE /api/v1/studio/assets/[id])
+  const [deleteTarget, setDeleteTarget] =
+    useState<ServerStudioAssetListItem | null>(null)
+  const [deleting, setDeleting] = useState(false)
+  const [deleteError, setDeleteError] = useState<string | null>(null)
+
+  // Retry busy tracking
+  const [retryingId, setRetryingId] = useState<string | null>(null)
+
   const [actionNotice, setActionNotice] = useState<{
-    tone: "info" | "success" | "warning"
+    tone: "info" | "success" | "warning" | "error"
     title: string
     description: string
   } | null>(null)
 
-  const statusTarget = useMemo(
-    () => assets.find((item) => item.id === statusTargetId) ?? null,
-    [assets, statusTargetId]
-  )
+  // Debounce search input without synchronous setState in effect
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      setDebouncedQuery(query.trim())
+    }, 250)
+    return () => window.clearTimeout(timer)
+  }, [query])
 
-  const counts = useMemo(() => {
-    return {
-      all: assets.length,
-      ready: assets.filter((item) => item.status === "ready").length,
-      in_progress: assets.filter((item) => isActiveStudioStatus(item.status))
-        .length,
-      failed: assets.filter((item) => item.status === "failed").length,
-    }
-  }, [assets])
+  const requestKey = `${filter}|${debouncedQuery}|${reloadNonce}`
+  const isInitialLoading = loadedKey === null && !loadError
+  const isRefreshing = loadedKey !== null && loadedKey !== requestKey
 
-  const filteredAssets = useMemo(() => {
-    const q = query.trim().toLowerCase()
-    return assets.filter((asset) => {
-      const matchFilter =
-        filter === "all" ||
-        (filter === "ready" && asset.status === "ready") ||
-        (filter === "in_progress" && isActiveStudioStatus(asset.status)) ||
-        (filter === "failed" && asset.status === "failed")
-      if (!matchFilter) return false
-      if (!q) return true
-      const contextLabel = getLearningContextMeta(asset.contextId).label.toLowerCase()
-      return (
-        asset.title.toLowerCase().includes(q) ||
-        asset.topic.toLowerCase().includes(q) ||
-        contextLabel.includes(q)
-      )
+  useEffect(() => {
+    const controller = new AbortController()
+    const apiStatus: StudioAssetStatus | "" = filter === "all" ? "" : filter
+
+    void listStudioAssets(
+      { search: debouncedQuery, status: apiStatus },
+      { signal: controller.signal }
+    ).then((res) => {
+      if (controller.signal.aborted || (!res.ok && res.code === "ABORTED")) {
+        return
+      }
+      if (!res.ok) {
+        if (res.status === 401 || res.code === "AUTH_REQUIRED") {
+          router.replace(buildStudioLoginRedirectHref("/studio"))
+          return
+        }
+        setLoadError(res.message)
+        setLoadedKey(requestKey)
+        return
+      }
+      setAssets(res.data)
+      setLoadError(null)
+      setLoadedKey(requestKey)
     })
-  }, [assets, filter, query])
 
-  function handleConfirmDelete() {
+    return () => {
+      controller.abort()
+    }
+  }, [debouncedQuery, filter, reloadNonce, requestKey, router])
+
+  function handleRetryLoad() {
+    setLoadError(null)
+    setReloadNonce((prev) => prev + 1)
+  }
+
+  function openEditDialog(asset: ServerStudioAssetListItem) {
+    setEditTarget(asset)
+    setEditTitle(asset.title)
+    setEditTopic(asset.topic ?? "")
+    setEditDescription(asset.description ?? "")
+    setEditError(null)
+  }
+
+  async function handleSaveEdit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    if (!editTarget) return
+    setEditError(null)
+
+    const validated = validateStudioMetadataInput({
+      title: editTitle,
+      topic: editTopic,
+      description: editDescription,
+    })
+    if (!validated.ok) {
+      setEditError(validated.message)
+      return
+    }
+
+    setEditSaving(true)
+    const res = await patchStudioAsset(editTarget.asset_id, validated.data)
+    setEditSaving(false)
+
+    if (!res.ok) {
+      if (res.status === 401 || res.code === "AUTH_REQUIRED") {
+        router.replace(buildStudioLoginRedirectHref("/studio"))
+        return
+      }
+      setEditError(res.message)
+      return
+    }
+
+    setAssets((prev) =>
+      prev.map((item) =>
+        item.asset_id === editTarget.asset_id
+          ? {
+              ...item,
+              title: res.data.title,
+              topic: res.data.topic,
+              description: res.data.description,
+              updated_at: res.data.updated_at,
+            }
+          : item
+      )
+    )
+    setActionNotice({
+      tone: "success",
+      title: "Informasi materi diperbarui",
+      description: `Perubahan untuk "${res.data.title}" berhasil disimpan.`,
+    })
+    setEditTarget(null)
+  }
+
+  async function handleConfirmDelete() {
     if (!deleteTarget) return
-    const removedTitle = deleteTarget.title
-    removeStudioPreviewAsset(deleteTarget.id)
+    setDeleting(true)
+    setDeleteError(null)
+
+    const res = await deleteStudioAsset(deleteTarget.asset_id)
+    setDeleting(false)
+
+    if (!res.ok) {
+      if (res.status === 401 || res.code === "AUTH_REQUIRED") {
+        router.replace(buildStudioLoginRedirectHref("/studio"))
+        return
+      }
+      setDeleteError(res.message)
+      return
+    }
+
+    const deletedTitle = deleteTarget.title
+    setAssets((prev) =>
+      prev.map((item) =>
+        item.asset_id === deleteTarget.asset_id
+          ? { ...item, status: res.data.status, can_retry: false }
+          : item
+      )
+    )
     setDeleteTarget(null)
     setActionNotice({
       tone: "info",
-      title: "Materi dihapus dari daftar pratinjau",
-      description: `"${removedTitle}" sudah dihapus dari koleksi lokal.`,
+      title: "Penghapusan materi dijadwalkan",
+      description: `"${deletedTitle}" ditandai sedang dihapus dari koleksi pribadi Anda.`,
     })
   }
 
-  function handleRetryAsset(asset: StudioPreviewAsset) {
-    const ok = retryStudioPreviewAsset(asset.id)
-    if (ok) {
+  async function handleRetryAsset(asset: ServerStudioAssetListItem) {
+    if (!asset.can_retry || retryingId) return
+    setActionNotice(null)
+    setRetryingId(asset.asset_id)
+    const res = await retryStudioAsset(asset.asset_id)
+    setRetryingId(null)
+
+    if (!res.ok) {
+      if (res.status === 401 || res.code === "AUTH_REQUIRED") {
+        router.replace(buildStudioLoginRedirectHref("/studio"))
+        return
+      }
       setActionNotice({
-        tone: "success",
-        title: "Pemrosesan ulang dimulai (pratinjau)",
-        description: `"${asset.title}" kembali masuk pemrosesan dari tahap memeriksa sumber.`,
-      })
-    } else {
-      setActionNotice({
-        tone: "warning",
-        title: "Materi belum dapat dicoba ulang",
+        tone: "error",
+        title: "Belum dapat memulai proses ulang",
         description:
-          "Pastikan tidak ada proses aktif lain di akun Anda dan kegagalan bersifat sementara.",
+          res.status === 404
+            ? "Endpoint proses ulang Studio belum tersedia pada server ini."
+            : res.message,
       })
+      return
     }
+
+    setAssets((prev) =>
+      prev.map((item) =>
+        item.asset_id === asset.asset_id
+          ? { ...item, status: res.data.status, can_retry: false }
+          : item
+      )
+    )
+    setActionNotice({
+      tone: "success",
+      title: "Pemrosesan ulang dijadwalkan",
+      description: `"${asset.title}" kembali masuk antrean pemrosesan Studio.`,
+    })
   }
 
-  function handleSimulateReady(asset: StudioPreviewAsset) {
-    advanceStudioPreviewAssetToReady(asset.id)
-    setStatusTargetId(null)
-    router.push(`/studio/${encodeURIComponent(asset.id)}`)
-  }
-
-  const storageDegraded = isStudioPreviewStorageDegraded()
+  const hasActiveFilter = filter !== "all" || debouncedQuery.length > 0
 
   return (
     <AppShell
@@ -161,20 +304,6 @@ export function StudioEntryView() {
           </span>
         </header>
 
-        <Alert
-          tone="info"
-          title="Mode pratinjau lokal RuangSetara Studio"
-          description="Daftar materi dan status pemrosesan di bawah memakai data contoh lokal di browser sampai sambungan API S2-05 dan worker S2-11 aktif."
-        />
-
-        {storageDegraded ? (
-          <Alert
-            tone="warning"
-            title="Penyimpanan lokal browser penuh"
-            description="Perubahan koleksi Studio tetap aktif selama tab ini terbuka, tetapi belum tersimpan permanen ke localStorage."
-          />
-        ) : null}
-
         {actionNotice ? (
           <Alert
             tone={actionNotice.tone}
@@ -190,7 +319,7 @@ export function StudioEntryView() {
         >
           <div className="min-w-0 flex-1">
             <label htmlFor="studio-collection-search" className="sr-only">
-              Cari judul materi, topik, atau konteks
+              Cari judul materi atau topik
             </label>
             <input
               id="studio-collection-search"
@@ -207,17 +336,7 @@ export function StudioEntryView() {
             aria-label="Filter status materi Studio"
             className="flex flex-wrap items-center gap-2"
           >
-            {(
-              [
-                { id: "all" as const, label: `Semua (${counts.all})` },
-                { id: "ready" as const, label: `Siap diputar (${counts.ready})` },
-                {
-                  id: "in_progress" as const,
-                  label: `Diproses (${counts.in_progress})`,
-                },
-                { id: "failed" as const, label: `Gagal (${counts.failed})` },
-              ] as const
-            ).map((option) => {
+            {FILTER_OPTIONS.map((option) => {
               const active = filter === option.id
               return (
                 <button
@@ -239,49 +358,69 @@ export function StudioEntryView() {
           </div>
         </section>
 
+        {isRefreshing ? (
+          <p role="status" className="text-[12px] font-medium text-[#6b6b76]">
+            Memperbarui daftar koleksi Studio...
+          </p>
+        ) : null}
+
         {/* Collection Grid matching Figma 497:1206 / 497:1207 */}
-        {assets.length === 0 ? (
-          <EmptyState
-            title="Koleksi Studio Anda masih kosong"
-            description="Unggah video MP4 atau audio MP3/WAV berbahasa Indonesia (maks. 150 MB dan 10 menit) untuk membuat subtitle dan visual BISINDO."
-            action={
-              <Link
-                href="/studio/upload"
-                className="inline-flex min-h-11 items-center justify-center rounded-full bg-[#9312aa] px-5 text-[13px] font-semibold text-white transition-colors hover:bg-[#7b0e8f]"
-              >
-                Olah materi pertama
-              </Link>
-            }
+        {isInitialLoading ? (
+          <LoadingState label="Memuat koleksi materi Studio..." rows={4} />
+        ) : loadError ? (
+          <ErrorState
+            title="Gagal memuat koleksi Studio"
+            description={loadError}
+            onRetry={handleRetryLoad}
           />
-        ) : filteredAssets.length === 0 ? (
-          <EmptyState
-            title="Tidak ada materi yang cocok"
-            description="Ubah kata kunci pencarian atau pilih filter status lain untuk melihat koleksi materi Anda."
-            action={
-              <Button
-                variant="outline"
-                size="sm"
-                onClick={() => {
-                  setQuery("")
-                  setFilter("all")
-                }}
-              >
-                Atur ulang filter
-              </Button>
-            }
-          />
+        ) : assets.length === 0 ? (
+          hasActiveFilter ? (
+            <EmptyState
+              title="Tidak ada materi yang cocok"
+              description="Ubah kata kunci pencarian atau pilih filter status lain untuk melihat koleksi materi Anda."
+              action={
+                <Button
+                  variant="outline"
+                  size="sm"
+                  onClick={() => {
+                    setQuery("")
+                    setDebouncedQuery("")
+                    setFilter("all")
+                  }}
+                >
+                  Atur ulang filter
+                </Button>
+              }
+            />
+          ) : (
+            <EmptyState
+              title="Koleksi Studio Anda masih kosong"
+              description="Unggah video MP4 atau audio MP3/WAV berbahasa Indonesia (maks. 150 MB dan 10 menit) untuk membuat subtitle dan visual BISINDO."
+              action={
+                <Link
+                  href="/studio/upload"
+                  className="inline-flex min-h-11 items-center justify-center rounded-full bg-[#9312aa] px-5 text-[13px] font-semibold text-white transition-colors hover:bg-[#7b0e8f]"
+                >
+                  Olah materi pertama
+                </Link>
+              }
+            />
+          )
         ) : (
           <div className="grid gap-5 md:grid-cols-2">
-            {filteredAssets.map((asset) => {
-              const statusMeta = STUDIO_STATUS_META[asset.status]
-              const contextMeta = getLearningContextMeta(asset.contextId)
-              const canRetry = canRetryStudioAsset(asset, assets)
-              const stageLabel =
-                asset.job?.stage ? STUDIO_STAGE_LABELS[asset.job.stage] : null
+            {assets.map((asset) => {
+              const statusMeta = getStudioDisplayStatusMeta(asset.status)
+              const contextMeta = getLearningContextMeta(asset.context_id)
+              const mediaKind = asset.source_format === "MP4" ? "VIDEO" : "AUDIO"
+              const isDeleting = asset.status === "deleting"
+              const durationText =
+                typeof asset.duration_ms === "number" && asset.duration_ms > 0
+                  ? formatDurationHuman(asset.duration_ms / 1000)
+                  : null
 
               return (
                 <article
-                  key={asset.id}
+                  key={asset.asset_id}
                   className="flex min-w-0 flex-col justify-between gap-3.5 rounded-[20px] bg-white p-5 shadow-[0_8px_18px_-3px_rgba(36,18,54,0.05),0_2px_4px_0_rgba(36,18,54,0.03)]"
                 >
                   <div className="space-y-3.5">
@@ -291,7 +430,7 @@ export function StudioEntryView() {
                     >
                       <div className="flex flex-wrap items-center justify-between gap-2">
                         <span className="inline-flex items-center rounded-full bg-white px-2.5 py-1 text-[10px] font-semibold tracking-[0.03em] text-[#1e1e24]">
-                          {asset.mediaKind} · {asset.format}
+                          {mediaKind} · {asset.source_format}
                         </span>
                         <span
                           className={`inline-flex items-center rounded-full px-2.5 py-1 text-[10px] font-semibold ${statusMeta.badgeClass}`}
@@ -304,9 +443,9 @@ export function StudioEntryView() {
                         <span className="inline-flex items-center rounded-full bg-white/90 px-2.5 py-0.5 text-[10px] font-semibold text-[#6f0d82]">
                           Konteks: {contextMeta.shortLabel}
                         </span>
-                        {asset.status === "processing" && stageLabel ? (
-                          <span className="truncate rounded-full bg-white/90 px-2.5 py-0.5 text-[10px] font-semibold text-[#1d4ed8]">
-                            Tahap: {stageLabel}
+                        {asset.topic ? (
+                          <span className="truncate rounded-full bg-white/90 px-2.5 py-0.5 text-[10px] font-semibold text-[#52525b]">
+                            {asset.topic}
                           </span>
                         ) : null}
                       </div>
@@ -317,71 +456,82 @@ export function StudioEntryView() {
                       <h2 className="truncate text-[15px] font-bold text-[#1e1e24]">
                         {asset.title}
                       </h2>
-                      {asset.status === "failed" && asset.errorMessage ? (
-                        <p className="text-[12px] font-medium leading-relaxed text-[#b91c1c]">
-                          {asset.errorMessage}
+                      <p className="truncate text-[12px] text-[#6b6b76]">
+                        {durationText ? `${durationText} · ` : ""}
+                        {formatFileSizeMb(asset.bytes)} ·{" "}
+                        {formatStudioDateLabel(asset.created_at)}
+                      </p>
+                      {asset.description ? (
+                        <p className="line-clamp-2 text-[12px] leading-relaxed text-[#52525b]">
+                          {asset.description}
                         </p>
-                      ) : (
-                        <p className="truncate text-[12px] text-[#6b6b76]">
-                          {formatDurationHuman(asset.durationSec)} ·{" "}
-                          {formatFileSizeMb(asset.sizeBytes)} ·{" "}
-                          {asset.createdLabel}
-                        </p>
-                      )}
+                      ) : null}
                     </div>
                   </div>
 
                   {/* Card Actions (P0 functional controls only) */}
                   <div className="flex flex-wrap items-center gap-2 pt-0.5">
-                    {asset.status === "ready" ? (
+                    {isDeleting ? (
+                      <span className="inline-flex min-h-11 flex-1 items-center justify-center rounded-full bg-[#f4f1f8] px-5 text-[12px] font-semibold text-[#52525b]">
+                        Sedang dihapus...
+                      </span>
+                    ) : asset.status === "ready" ? (
                       <Link
-                        href={`/studio/${encodeURIComponent(asset.id)}`}
+                        href={`/studio/${encodeURIComponent(asset.asset_id)}`}
                         className="inline-flex min-h-11 flex-1 items-center justify-center rounded-full bg-[#9312aa] px-5 text-[12px] font-semibold text-white shadow-[0_2px_4px_0_rgba(147,18,170,0.08),0_6px_16px_-2px_rgba(147,18,170,0.16)] transition-colors hover:bg-[#7b0e8f]"
                       >
                         Putar materi
                       </Link>
-                    ) : asset.status === "processing" ? (
-                      <button
-                        type="button"
-                        onClick={() => setStatusTargetId(asset.id)}
+                    ) : asset.status === "failed" ? (
+                      asset.can_retry ? (
+                        <button
+                          type="button"
+                          disabled={retryingId === asset.asset_id}
+                          onClick={() => void handleRetryAsset(asset)}
+                          className="inline-flex min-h-11 flex-1 items-center justify-center rounded-full border border-[#9312aa] bg-white px-5 text-[12px] font-semibold text-[#9312aa] transition-colors hover:bg-[#fdf4ff] disabled:opacity-60"
+                        >
+                          {retryingId === asset.asset_id
+                            ? "Menjadwalkan..."
+                            : "Coba lagi"}
+                        </button>
+                      ) : (
+                        <Link
+                          href={`/studio/${encodeURIComponent(asset.asset_id)}`}
+                          className="inline-flex min-h-11 flex-1 items-center justify-center rounded-full border border-[#e3dce7] bg-white px-5 text-[12px] font-semibold text-[#9312aa] transition-colors hover:bg-[#fdf4ff]"
+                        >
+                          Lihat detail gagal
+                        </Link>
+                      )
+                    ) : (
+                      <Link
+                        href={`/studio/${encodeURIComponent(asset.asset_id)}`}
                         className="inline-flex min-h-11 flex-1 items-center justify-center rounded-full bg-[#f8dcff] px-5 text-[12px] font-semibold text-[#6f0d82] transition-colors hover:bg-[#f2c6ff]"
                       >
                         Lihat status
-                      </button>
-                    ) : asset.status === "queued" || asset.status === "uploading" ? (
-                      <button
-                        type="button"
-                        onClick={() => setStatusTargetId(asset.id)}
-                        className="inline-flex min-h-11 flex-1 items-center justify-center rounded-full border border-[#e3dce7] bg-white px-5 text-[12px] font-semibold text-[#1e1e24] transition-colors hover:bg-[#fdf4ff]"
-                      >
-                        {asset.queuePosition
-                          ? `Antrean #${asset.queuePosition} · Status`
-                          : "Lihat status"}
-                      </button>
-                    ) : canRetry ? (
-                      <button
-                        type="button"
-                        onClick={() => handleRetryAsset(asset)}
-                        className="inline-flex min-h-11 flex-1 items-center justify-center rounded-full border border-[#9312aa] bg-white px-5 text-[12px] font-semibold text-[#9312aa] transition-colors hover:bg-[#fdf4ff]"
-                      >
-                        Coba lagi
-                      </button>
-                    ) : (
-                      <Link
-                        href="/studio/upload"
-                        className="inline-flex min-h-11 flex-1 items-center justify-center rounded-full border border-[#e3dce7] bg-white px-5 text-[12px] font-semibold text-[#9312aa] transition-colors hover:bg-[#fdf4ff]"
-                      >
-                        Unggah file baru
                       </Link>
                     )}
 
-                    <button
-                      type="button"
-                      onClick={() => setDeleteTarget(asset)}
-                      className="inline-flex min-h-11 shrink-0 items-center justify-center rounded-full border border-[#e3dce7] bg-white px-4 text-[12px] font-semibold text-[#1e1e24] transition-colors hover:border-[#fca5a5] hover:bg-[#fee2e2] hover:text-[#b91c1c]"
-                    >
-                      Hapus
-                    </button>
+                    {!isDeleting ? (
+                      <>
+                        <button
+                          type="button"
+                          onClick={() => openEditDialog(asset)}
+                          className="inline-flex min-h-11 shrink-0 items-center justify-center rounded-full border border-[#e3dce7] bg-white px-4 text-[12px] font-semibold text-[#1e1e24] transition-colors hover:bg-[#fdf4ff]"
+                        >
+                          Ubah
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setDeleteError(null)
+                            setDeleteTarget(asset)
+                          }}
+                          className="inline-flex min-h-11 shrink-0 items-center justify-center rounded-full border border-[#e3dce7] bg-white px-4 text-[12px] font-semibold text-[#1e1e24] transition-colors hover:border-[#fca5a5] hover:bg-[#fee2e2] hover:text-[#b91c1c]"
+                        >
+                          Hapus
+                        </button>
+                      </>
+                    ) : null}
                   </div>
                 </article>
               )
@@ -390,91 +540,104 @@ export function StudioEntryView() {
         )}
       </div>
 
-      {/* Processing / Queue Status Dialog matching studio-v1.md 5-stage pipeline */}
+      {/* Edit Metadata Dialog (PATCH /api/v1/studio/assets/[id]) */}
       <Dialog
-        open={Boolean(statusTarget)}
-        onClose={() => setStatusTargetId(null)}
-        title={statusTarget ? `Status pemrosesan: ${statusTarget.title}` : "Status pemrosesan"}
-        description="Ringkasan tahap sesuai kontrak Studio v1. Maksimal 1 proses aktif per akun pada satu waktu."
+        open={Boolean(editTarget)}
+        onClose={() => {
+          if (!editSaving) setEditTarget(null)
+        }}
+        title="Ubah informasi materi"
+        description="Anda dapat memperbarui judul, topik, dan deskripsi materi. Konteks materi BISINDO tetap terkunci."
         footer={
-          statusTarget ? (
-            <>
-              <Button
-                variant="ghost"
-                size="sm"
-                onClick={() => setStatusTargetId(null)}
-              >
-                Tutup
-              </Button>
-              <Button
-                variant="primary"
-                size="sm"
-                onClick={() => handleSimulateReady(statusTarget)}
-              >
-                Simulasikan selesai &amp; buka pemutar
-              </Button>
-            </>
-          ) : undefined
+          <>
+            <Button
+              variant="ghost"
+              size="sm"
+              disabled={editSaving}
+              onClick={() => setEditTarget(null)}
+            >
+              Batal
+            </Button>
+            <Button
+              type="submit"
+              form="form-edit-studio-asset"
+              variant="primary"
+              size="sm"
+              disabled={editSaving}
+            >
+              {editSaving ? "Menyimpan..." : "Simpan perubahan"}
+            </Button>
+          </>
         }
       >
-        {statusTarget ? (
-          <div className="space-y-4">
-            <div className="flex flex-wrap items-center gap-2 text-[12px]">
-              <span
-                className={`inline-flex items-center rounded-full px-3 py-1 font-semibold ${STUDIO_STATUS_META[statusTarget.status].badgeClass}`}
-              >
-                {STUDIO_STATUS_META[statusTarget.status].label}
-              </span>
-              <span className="inline-flex items-center rounded-full bg-[#fdf4ff] px-3 py-1 font-semibold text-[#6f0d82]">
-                Konteks terkunci: {getLearningContextMeta(statusTarget.contextId).label}
-              </span>
-            </div>
+        <form
+          id="form-edit-studio-asset"
+          onSubmit={(event) => void handleSaveEdit(event)}
+          noValidate
+          className="space-y-4"
+        >
+          {editError ? (
+            <Alert
+              tone="error"
+              title="Gagal memperbarui materi"
+              description={editError}
+            />
+          ) : null}
 
-            <ol className="space-y-2">
-              {STUDIO_STAGE_ORDER.map((stage, idx) => {
-                const currentIdx = statusTarget.job?.stage
-                  ? STUDIO_STAGE_ORDER.indexOf(statusTarget.job.stage)
-                  : -1
-                const done = currentIdx > idx
-                const active = currentIdx === idx
-                return (
-                  <li
-                    key={stage}
-                    className={[
-                      "flex items-center justify-between gap-2 rounded-[12px] px-3.5 py-2.5 text-[12px]",
-                      active
-                        ? "bg-[#f8dcff] font-bold text-[#6f0d82]"
-                        : done
-                          ? "bg-[#dcfce7] font-semibold text-[#15803d]"
-                          : "bg-[#f7f7fa] text-[#6b6b76]",
-                    ].join(" ")}
-                  >
-                    <span>
-                      {idx + 1}. {STUDIO_STAGE_LABELS[stage]}
-                    </span>
-                    <span className="text-[11px]">
-                      {active ? "Berjalan" : done ? "Selesai" : "Menunggu"}
-                    </span>
-                  </li>
-                )
-              })}
-            </ol>
-
-            <p className="text-[12px] leading-relaxed text-[#6b6b76]">
-              Pada mode pratinjau lokal ini, Anda dapat klik tombol di bawah untuk mensimulasikan hasil siap diputar dan mencoba halaman Pemutar Aksesibel.
+          {editTarget ? (
+            <p className="rounded-xl bg-[#fdf4ff] px-3.5 py-2 text-xs font-semibold text-[#6f0d82]">
+              Konteks terkunci:{" "}
+              {getLearningContextMeta(editTarget.context_id).label}
             </p>
-          </div>
-        ) : null}
+          ) : null}
+
+          <InputField
+            id="studio-edit-title"
+            label="Judul materi"
+            required
+            maxLength={120}
+            value={editTitle}
+            onChange={(event) => {
+              setEditTitle(event.target.value)
+              if (editError) setEditError(null)
+            }}
+          />
+
+          <InputField
+            id="studio-edit-topic"
+            label="Topik (opsional)"
+            maxLength={100}
+            value={editTopic}
+            onChange={(event) => {
+              setEditTopic(event.target.value)
+              if (editError) setEditError(null)
+            }}
+          />
+
+          <TextareaField
+            id="studio-edit-description"
+            label="Deskripsi singkat (opsional)"
+            rows={3}
+            maxLength={500}
+            value={editDescription}
+            onChange={(event) => {
+              setEditDescription(event.target.value)
+              if (editError) setEditError(null)
+            }}
+          />
+        </form>
       </Dialog>
 
-      {/* Delete Confirmation Dialog */}
+      {/* Delete Confirmation Dialog (DELETE /api/v1/studio/assets/[id]) */}
       <Dialog
         open={Boolean(deleteTarget)}
-        onClose={() => setDeleteTarget(null)}
+        onClose={() => {
+          if (!deleting) setDeleteTarget(null)
+        }}
         title="Hapus materi dari koleksi?"
         description={
           deleteTarget
-            ? `Materi "${deleteTarget.title}" akan dihapus dari daftar koleksi lokal ini.`
+            ? `Materi "${deleteTarget.title}" akan ditandai untuk dihapus secara permanen dari koleksi pribadi Anda.`
             : undefined
         }
         footer={
@@ -482,19 +645,33 @@ export function StudioEntryView() {
             <Button
               variant="ghost"
               size="sm"
+              disabled={deleting}
               onClick={() => setDeleteTarget(null)}
             >
               Batal
             </Button>
-            <Button variant="danger" size="sm" onClick={handleConfirmDelete}>
-              Hapus materi
+            <Button
+              variant="danger"
+              size="sm"
+              disabled={deleting}
+              onClick={() => void handleConfirmDelete()}
+            >
+              {deleting ? "Menghapus..." : "Hapus materi"}
             </Button>
           </>
         }
       >
-        <p className="text-sm leading-relaxed text-[#6b6b76]">
-          Pada versi terintegrasi, penghapusan oleh pemilik akan membatalkan pekerjaan terkait dan membersihkan berkas sumber, subtitle, serta manifest gerakan.
-        </p>
+        {deleteError ? (
+          <Alert
+            tone="error"
+            title="Gagal menghapus materi"
+            description={deleteError}
+          />
+        ) : (
+          <p className="text-sm leading-relaxed text-[#6b6b76]">
+            Penghapusan oleh pemilik akan membatalkan pekerjaan terkait yang belum selesai dan membersihkan berkas sumber, subtitle, serta manifest gerakan.
+          </p>
+        )}
       </Dialog>
     </AppShell>
   )
