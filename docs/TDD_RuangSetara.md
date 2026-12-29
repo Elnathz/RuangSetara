@@ -42,7 +42,7 @@
 
 ### 1.1 Tujuan
 
-TDD ini menerjemahkan kebutuhan produk RuangSetara pada Product Requirements Document (PRD) v2.2 menjadi rancangan implementasi yang dapat dibangun, diintegrasikan, diuji dan dijelaskan oleh empat anggota tim. Dokumen menjadi kontrak kerja teknis lintas peran, bukan pengganti PRD, proposal lomba, WBS, atau bukti bahwa aplikasi telah selesai. Penetapan teknologi mengacu pada kebutuhan, kesepakatan pengguna pada 25 Desember, Guidebook ITC 9.0, dokumentasi resmi teknologi dan batas anggaran Rp100.000.
+TDD ini menerjemahkan kebutuhan produk RuangSetara pada Product Requirements Document (PRD) v2.3 menjadi rancangan implementasi yang dapat dibangun, diintegrasikan, diuji dan dijelaskan oleh empat anggota tim. Dokumen menjadi kontrak kerja teknis lintas peran, bukan pengganti PRD, proposal lomba, WBS, atau bukti bahwa aplikasi telah selesai. Penetapan teknologi mengacu pada kebutuhan, kesepakatan pengguna pada 25 Desember, Guidebook ITC 9.0, dokumentasi resmi teknologi dan batas anggaran Rp100.000.
 
 RuangSetara adalah aplikasi web full-stack yang mengubah ucapan bahasa Indonesia menjadi subtitle dan rangkaian gerakan BISINDO pada avatar 3D. Live mendukung pertemuan langsung, sedangkan Studio mengolah file video atau audio agar dapat diputar dengan visual isyarat. Kedua mode berbagi mesin bahasa dan koleksi animasi. Sasaran teknis adalah menampilkan hasil dari ucapan baru tanpa pemilihan gerakan manual serta mendukung partisipasi dalam ruang yang sama. Kualitas pemahaman pengguna BISINDO menjadi ukuran utama, bukan banyaknya fitur atau gerakan.
 
@@ -802,6 +802,8 @@ LiveKit reliable data packets untuk final caption, cue, repeat dan kontrol. Brow
   "data": {
     "segment_id": "seg-uuid",
     "library_version": "rs-lib-1",
+    "rig_version": "rs-humanoid-v1",
+    "starts_at": "2027-01-03T02:00:01Z",
     "expires_at": "2027-01-03T02:00:08Z",
     "cues": [
       {"clip_id": "approved_clip_id", "at_ms": 0,
