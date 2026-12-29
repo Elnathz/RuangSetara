@@ -281,7 +281,7 @@ export function AvatarPreviewView() {
 
         <div className="grid gap-6 lg:grid-cols-[minmax(0,1.25fr)_minmax(300px,0.75fr)] lg:items-start">
           {/* Primary focal point: 3D Avatar Player + high-contrast subtitle */}
-          <div className="space-y-4">
+          <div className="min-w-0 space-y-4">
             <AvatarPlayer
               avatarId={avatarId}
               onAvatarIdChange={handleAvatarIdChange}

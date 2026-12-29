@@ -130,7 +130,7 @@ export function AvatarPlayer({
     <section
       aria-label="Pemutar Avatar 3D BISINDO dan Subtitle"
       className={[
-        "overflow-hidden rounded-3xl border border-[#d8d0dc] bg-white",
+        "min-w-0 overflow-hidden rounded-3xl border border-[#d8d0dc] bg-white",
         className,
       ]
         .filter(Boolean)
@@ -273,12 +273,6 @@ export function AvatarPlayer({
               </div>
             </div>
           ) : null}
-
-          {activeClip && !isFallback ? (
-            <div className="pointer-events-none absolute left-3 top-3 max-w-[calc(100%-1.5rem)] rounded-lg bg-[#26202b]/88 px-2.5 py-1 text-xs font-medium text-white">
-              {activeClip.label ?? activeClip.clip_id}
-            </div>
-          ) : null}
         </div>
       ) : (
         <div className="border-b border-[#ece6ef] bg-[#f9f7fa] px-4 py-5 text-center sm:px-6">
@@ -290,6 +284,17 @@ export function AvatarPlayer({
           </p>
         </div>
       )}
+
+      {avatarEnabled && activeClip && !isFallback ? (
+        <div className="flex min-w-0 items-center justify-between gap-2 border-t border-[#e3dce7] bg-[#f9f7fa] px-4 py-1.5 text-xs text-[#333333] sm:px-5">
+          <span className="min-w-0 flex-1 truncate font-semibold">
+            Klip aktif: {activeClip.label ?? activeClip.clip_id}
+          </span>
+          <span className="shrink-0 font-mono text-[11px] text-[#595959]">
+            {Math.round(activeClip.duration_ms)} ms
+          </span>
+        </div>
+      ) : null}
 
       {/* High-contrast subtitle bar: ALWAYS visible when captionsEnabled */}
       <div className="bg-[#26202b] px-4 py-4 text-white sm:px-5">
