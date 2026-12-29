@@ -1,10 +1,10 @@
 # Kontrak hasil Studio v1
 
-Draf S1-09 untuk FR-08, FR-09, dan FR-10. Acuan bentuk data adalah TDD §5.2, §12.2–12.3, dan §15.1–15.3.
+Kontrak final v1 (WBS S1-09 · FR-08, FR-09, FR-10, FR-13) berdasarkan kesepakatan lintas-role pada Issue #3. Acuan bentuk data adalah TDD v1.1 §5.2, §12.2–12.3, dan §15.1–15.3.
 
 ## Status aset dan job
 
-`GET /api/v1/studio/assets/{id}` memberi metadata aset dan ringkasan pemrosesan kepada pemilik. Aset mewakili materi di koleksi. Satu job dapat menjalani beberapa percobaan otomatis dengan ID yang sama. Retry manual membuat job baru untuk file sumber yang sama.
+`GET /api/v1/studio/assets/{id}` memberi metadata aset dan ringkasan pemrosesan kepada pemilik. Aset mewakili materi di koleksi dan menyimpan `context_id` (`general | ipa_wujud | math_bangun_datar | db_basic`, default `general`, immutable setelah masuk antrean). Satu job dapat menjalani beberapa percobaan otomatis dengan ID yang sama. Retry manual membuat job baru untuk file sumber yang sama.
 
 | Status aset | Status job terkait | Perilaku browser |
 | --- | --- | --- |
@@ -15,7 +15,7 @@ Draf S1-09 untuk FR-08, FR-09, dan FR-10. Acuan bentuk data adalah TDD §5.2, §
 | `failed` | `failed`, atau belum ada jika validasi unggahan gagal | Tampilkan error yang dikembalikan. Tawarkan **Coba lagi** jika `data.can_retry` bernilai `true`. |
 | `deleting` | `cancelled` jika job telah dibatalkan | Tutup akses ke pemutar dan tampilkan status penghapusan. |
 
-Ringkasan aset selalu memuat `can_retry` sebagai boolean. Server mengirim `true` jika aset gagal, sumber yang valid masih tersedia, dan penyebab gagal bisa dicoba lagi. `NO_SPEECH` dan `UNSUPPORTED_MEDIA` menghasilkan `false`. `job` bernilai `null` sebelum job dibuat. Saat menerima permintaan retry, server memeriksa lagi akses, status, dan ketersediaan sumber.
+Ringkasan aset selalu memuat `context_id` dan `can_retry` sebagai boolean. Server mengirim `can_retry: true` jika aset gagal karena penyebab sementara (mis. `PROVIDER_UNAVAILABLE` atau worker restart), file sumber yang valid masih tersedia di volume, dan tidak ada job aktif lain di akun yang sama. Kegagalan permanen — termasuk `NO_SPEECH`, `UNSUPPORTED_MEDIA`, `DURATION_LIMIT`, `UPLOAD_TOO_LARGE`, atau ketika file sumber sudah hilang — selalu menghasilkan `can_retry: false`. `job` bernilai `null` sebelum job dibuat. Saat menerima permintaan retry, server memeriksa lagi akses, status, dan ketersediaan sumber.
 
 | `job.stage` | Tahap pemrosesan |
 | --- | --- |
@@ -31,6 +31,7 @@ Ringkasan aset selalu memuat `can_retry` sebagai boolean. Server mengirim `true`
 {
   "data": {
     "asset_id": "00000000-0000-4000-8000-000000000401",
+    "context_id": "ipa_wujud",
     "status": "processing",
     "can_retry": false,
     "job": {
@@ -45,12 +46,13 @@ Ringkasan aset selalu memuat `can_retry` sebagai boolean. Server mengirim `true`
 }
 ```
 
-Contoh kegagalan sementara ketika file sumber masih tersedia.
+Contoh kegagalan sementara yang **boleh dicoba ulang** (`can_retry: true`) ketika file sumber masih tersedia:
 
 ```json
 {
   "data": {
     "asset_id": "00000000-0000-4000-8000-000000000402",
+    "context_id": "ipa_wujud",
     "status": "failed",
     "can_retry": true,
     "job": {
@@ -65,6 +67,27 @@ Contoh kegagalan sementara ketika file sumber masih tersedia.
 }
 ```
 
+Contoh kegagalan permanen yang **dilarang dicoba ulang** (`can_retry: false`):
+
+```json
+{
+  "data": {
+    "asset_id": "00000000-0000-4000-8000-000000000403",
+    "context_id": "general",
+    "status": "failed",
+    "can_retry": false,
+    "job": {
+      "job_id": "00000000-0000-4000-8000-000000000503",
+      "status": "failed",
+      "stage": "stt",
+      "progress": null,
+      "error_code": "NO_SPEECH"
+    }
+  },
+  "request_id": "00000000-0000-4000-8000-000000000605"
+}
+```
+
 ## Manifest pemutaran
 
 `GET /api/v1/studio/assets/{id}/manifest` mengembalikan manifest hasil yang sudah tersimpan untuk aset milik pengguna. Parameter `version` opsional. Jika kosong, server mengembalikan versi aktif yang sudah tersimpan. Contoh di bawah menunjukkan isi `data` pada respons sukses, dengan klip ilustratif.
@@ -73,8 +96,10 @@ Contoh kegagalan sementara ketika file sumber masih tersedia.
 {
   "schema_version": 1,
   "asset_id": "00000000-0000-4000-8000-000000000401",
+  "context_id": "ipa_wujud",
   "result_version": 1,
   "engine_version": "rs-fixture-engine-1",
+  "glossary_version": "rs-glossary-1",
   "library_version": "rs-fixture-1",
   "rig_version": "rs-humanoid-v1",
   "duration_ms": 9000,
@@ -108,7 +133,7 @@ Contoh kegagalan sementara ketika file sumber masih tersedia.
 
 - Waktu segmen dan cue adalah milidetik bulat dari awal media. Gunakan interval `[start_ms, end_ms)` untuk segmen dan `[t_start_ms, t_end_ms)` untuk cue. Segmen terurut dan tidak tumpang tindih. Cue berada di dalam segmennya, terurut menurut `t_start_ms`, dengan paling banyak satu cue aktif untuk setiap posisi media. `transition_ms` mengatur blend pemutar tanpa memperpanjang interval aktif cue.
 - `text_id` berisi teks Bahasa Indonesia dari STT. `supported` mempunyai cue untuk bagian yang didukung. `partial` menyediakan cue hanya untuk bagian yang padanannya dapat dipercaya. `text_only` mempertahankan subtitle dengan `cues: []`. Pada `unrecognized`, tampilkan status gangguan tanpa membuat subtitle.
-- `rig_version` mencatat versi rig yang ditargetkan oleh klip dalam hasil tersebut. Pemutar memeriksa `rig_version` dan `library_version` sebelum memutar cue. Jika klip hilang, versi tidak kompatibel, atau 3D gagal tampil, pertahankan subtitle yang valid.
+- `context_id`, `glossary_version`, `library_version`, dan `rig_version` mencatat versi konteks dan aset yang digunakan saat pemrosesan. Pemutar memeriksa `rig_version` dan `library_version` sebelum memutar cue. Jika klip hilang, versi tidak kompatibel, atau 3D gagal tampil, pertahankan subtitle yang valid.
 - Gunakan `currentTime` pemutar sebagai jam utama. Saat pause atau buffering, hentikan kemajuan animasi. Saat seek, hentikan cue lama dan hitung ulang posisi animasi dari waktu media yang baru.
 
 ## Respons error API
@@ -128,8 +153,7 @@ API memakai bentuk `{ error: { code, message, retryable }, request_id }` menurut
 
 Kode lain yang relevan mencakup `UPLOAD_TOO_LARGE` (`413`), `DURATION_LIMIT` (`422`), dan `NO_SPEECH` (`422` jika diketahui sebelum operasi API selesai). Jika `NO_SPEECH` baru diketahui setelah job berjalan, tampilkan dari ringkasan kegagalan job. Gunakan `request_id` untuk menelusuri error operasional. Respons publik tidak memuat stack trace.
 
-## Untuk review
+## Keputusan final & catatan lanjutan (Issue #3)
 
-- Bentuk ringkasan `job`, nilai `stage`, dan `can_retry` di tingkat aset diusulkan untuk review Farros, Ilham, dan Iqbal. TDD memuat kolom internal job. Contoh di atas mengusulkan bentuk respons untuk browser.
-- Farros dan Iqbal menyepakati penyajian segmen `partial` dan `unrecognized`, termasuk apakah `unrecognized` perlu masuk manifest v1. Contoh di atas mencakup `supported` dan `text_only`.
-- Untuk P0, Farros dan Iqbal perlu mengonfirmasi apakah ekspresi nonmanual cukup dibawa di dalam klip atau memerlukan `expression_preset` opsional seperti di TDD §12.3.
+- Disepakati oleh Farros, Ilham, dan Iqbal: bentuk ringkasan `job`, lima nilai `stage`, aturan `can_retry`, penambahan `context_id` pada ringkasan aset serta `context_id` dan `glossary_version` pada manifest pemutaran.
+- Catatan lanjutan Farros & Iqbal: penyajian segmen `partial`/`unrecognized` pada pemutar (`S2-13`) dan apakah ekspresi nonmanual cukup dibawa di dalam klip atau memerlukan `expression_preset` opsional (TDD §12.3).
