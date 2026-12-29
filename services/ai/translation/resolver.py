@@ -14,6 +14,13 @@ class UnknownContextError(ValueError):
     """Raised when a caller requests a context_id outside the allowed registry."""
 
 
+def validate_context(context_id: str, allowed_contexts: Collection[str] | None) -> None:
+    """Only the general context is available without a registry."""
+    contexts = (DEFAULT_CONTEXT_ID,) if allowed_contexts is None else allowed_contexts
+    if not context_id or not context_id.strip() or context_id not in contexts:
+        raise UnknownContextError(f"Unknown context_id: {context_id!r}")
+
+
 @dataclass(frozen=True)
 class ContextRegistry:
     version: str
@@ -116,6 +123,7 @@ def load_glossary(
         ctx_id = str(item.get("context_id", "")).strip()
         term_id = str(item.get("term_id", "")).strip()
         aliases_raw = item.get("aliases", [])
+        review_ref = item.get("semantic_review_ref")
         status = str(item.get("status", "")).strip()
         if not concept_id or concept_id in seen_concepts:
             raise ValueError(f"Duplicate or empty concept_id at line {line_no}")
@@ -131,7 +139,7 @@ def load_glossary(
                 gloss_id=str(item.get("gloss_id") or "").strip(),
                 variant=str(item.get("variant") or default_variant).strip(),
                 review_status=status,
-                review_ref=str(item.get("semantic_review_ref") or "").strip(),
+                review_ref=review_ref.strip() if isinstance(review_ref, str) else "",
                 context_id=ctx_id,
                 concept_id=concept_id,
             )
@@ -152,10 +160,7 @@ def resolve(
     glossary_version: str = "",
 ) -> Resolution:
     """Match one complete segment to one approved clip within active contexts."""
-    if not context_id or not context_id.strip():
-        raise UnknownContextError("context_id must be non-empty")
-    if allowed_contexts is not None and context_id not in allowed_contexts:
-        raise UnknownContextError(f"Unknown context_id: {context_id!r}")
+    validate_context(context_id, allowed_contexts)
 
     versions = {
         "glossary_version": glossary_version,
@@ -196,6 +201,14 @@ def resolve(
         if rule.context_id in active_scopes
         and any(_phrase(alias) == phrase for alias in rule.aliases)
     ]
+    # Review status determines clip eligibility, not the meaning of an alias.
+    meanings = {
+        ("concept", rule.concept_id) if rule.concept_id else ("gloss", rule.gloss_id)
+        for rule in scoped_matches
+    }
+    if len(meanings) > 1:
+        return fallback("ambiguous_context")
+
     approved_matches = [
         rule
         for rule in scoped_matches
