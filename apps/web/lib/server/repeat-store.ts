@@ -1,0 +1,264 @@
+import { randomUUID } from "node:crypto"
+
+export type RepeatRequestStatus = "pending" | "acknowledged" | "closed"
+
+export interface RepeatRequestRecord {
+  request_id: string
+  room_id: string
+  requester_id: string
+  requester_name: string
+  segment_id: string | null
+  context_text: string | null
+  speaker_name: string | null
+  status: RepeatRequestStatus
+  created_at: string
+  acknowledged_at: string | null
+  closed_at: string | null
+  created_at_ms: number
+}
+
+export interface RepeatPublicItem {
+  request_id: string
+  requester_id: string
+  requester_name: string
+  segment_id: string | null
+  context_text: string | null
+  speaker_name: string | null
+  status: RepeatRequestStatus
+  created_at: string
+  acknowledged_at: string | null
+  closed_at: string | null
+}
+
+export type CreateRepeatOutcome =
+  | { kind: "created"; item: RepeatPublicItem }
+  | { kind: "deduped"; item: RepeatPublicItem }
+  | { kind: "cooldown"; retryAfterSeconds: number }
+
+export type TransitionRepeatOutcome =
+  | { ok: true; item: RepeatPublicItem }
+  | { ok: false; code: "RESOURCE_NOT_FOUND" | "CONFLICT" }
+
+// TDD §13: 30s generic bucket dedupe, 5s cooldown, transient in-memory per room (no DB persistence).
+const GENERIC_DEDUPE_WINDOW_MS = 30_000
+const REQUESTER_COOLDOWN_MS = 5_000
+const ROOM_IDLE_TTL_MS = 2 * 60 * 60 * 1_000
+const MAX_REQUESTS_PER_ROOM = 200
+
+interface RoomRepeatBucket {
+  requests: RepeatRequestRecord[]
+  lastCreatedByUser: Map<string, number>
+  touchedAtMs: number
+}
+
+function toPublicItem(rec: RepeatRequestRecord): RepeatPublicItem {
+  return {
+    request_id: rec.request_id,
+    requester_id: rec.requester_id,
+    requester_name: rec.requester_name,
+    segment_id: rec.segment_id,
+    context_text: rec.context_text,
+    speaker_name: rec.speaker_name,
+    status: rec.status,
+    created_at: rec.created_at,
+    acknowledged_at: rec.acknowledged_at,
+    closed_at: rec.closed_at,
+  }
+}
+
+export class SmartRepeatStore {
+  private readonly rooms = new Map<string, RoomRepeatBucket>()
+
+  createOrDedupe(
+    params: {
+      roomId: string
+      requesterId: string
+      requesterName: string
+      requestId?: string | null
+      segmentId?: string | null
+      contextText?: string | null
+      speakerName?: string | null
+    },
+    nowMs = Date.now()
+  ): CreateRepeatOutcome {
+    this.pruneExpiredRooms(nowMs)
+    const bucket = this.getOrCreateBucket(params.roomId, nowMs)
+
+    const requestedId = params.requestId?.trim() || null
+    if (requestedId) {
+      const byId = bucket.requests.find(
+        (item) =>
+          item.request_id === requestedId &&
+          item.requester_id === params.requesterId
+      )
+      if (byId) {
+        return { kind: "deduped", item: toPublicItem(byId) }
+      }
+    }
+
+    const segmentId = params.segmentId?.trim() || null
+
+    // Deduplicate pending requests from the same requester on the same segment
+    // or within the 30-second generic bucket (TDD §13).
+    const existingPending = bucket.requests.find((item) => {
+      if (item.requester_id !== params.requesterId || item.status !== "pending") {
+        return false
+      }
+      if (segmentId !== null) {
+        return item.segment_id === segmentId
+      }
+      return (
+        item.segment_id === null &&
+        nowMs - item.created_at_ms < GENERIC_DEDUPE_WINDOW_MS
+      )
+    })
+
+    if (existingPending) {
+      return { kind: "deduped", item: toPublicItem(existingPending) }
+    }
+
+    // 5-second cooldown for creating a new distinct request per requester.
+    const lastCreated = bucket.lastCreatedByUser.get(params.requesterId)
+    if (lastCreated !== undefined && nowMs - lastCreated < REQUESTER_COOLDOWN_MS) {
+      const retryMs = Math.max(1_000, REQUESTER_COOLDOWN_MS - (nowMs - lastCreated))
+      return { kind: "cooldown", retryAfterSeconds: Math.ceil(retryMs / 1_000) }
+    }
+
+    const record: RepeatRequestRecord = {
+      request_id: requestedId ?? randomUUID(),
+      room_id: params.roomId,
+      requester_id: params.requesterId,
+      requester_name: params.requesterName,
+      segment_id: segmentId,
+      context_text: params.contextText?.trim() || null,
+      speaker_name: params.speakerName?.trim() || null,
+      status: "pending",
+      created_at: new Date(nowMs).toISOString(),
+      acknowledged_at: null,
+      closed_at: null,
+      created_at_ms: nowMs,
+    }
+
+    bucket.requests.push(record)
+    if (bucket.requests.length > MAX_REQUESTS_PER_ROOM) {
+      bucket.requests.splice(0, bucket.requests.length - MAX_REQUESTS_PER_ROOM)
+    }
+    bucket.lastCreatedByUser.set(params.requesterId, nowMs)
+
+    return { kind: "created", item: toPublicItem(record) }
+  }
+
+  acknowledge(
+    roomId: string,
+    requestId: string,
+    nowMs = Date.now()
+  ): TransitionRepeatOutcome {
+    const bucket = this.rooms.get(roomId)
+    if (!bucket) return { ok: false, code: "RESOURCE_NOT_FOUND" }
+    bucket.touchedAtMs = nowMs
+
+    const record = bucket.requests.find((item) => item.request_id === requestId)
+    if (!record) return { ok: false, code: "RESOURCE_NOT_FOUND" }
+
+    if (record.status === "closed") {
+      return { ok: false, code: "CONFLICT" }
+    }
+
+    if (record.status === "pending") {
+      record.status = "acknowledged"
+      record.acknowledged_at = new Date(nowMs).toISOString()
+    }
+
+    return { ok: true, item: toPublicItem(record) }
+  }
+
+  close(
+    roomId: string,
+    requestId: string,
+    nowMs = Date.now()
+  ): TransitionRepeatOutcome {
+    const bucket = this.rooms.get(roomId)
+    if (!bucket) return { ok: false, code: "RESOURCE_NOT_FOUND" }
+    bucket.touchedAtMs = nowMs
+
+    const record = bucket.requests.find((item) => item.request_id === requestId)
+    if (!record) return { ok: false, code: "RESOURCE_NOT_FOUND" }
+
+    // Idempotent close (TDD §15.2).
+    if (record.status !== "closed") {
+      record.status = "closed"
+      record.closed_at = new Date(nowMs).toISOString()
+    }
+
+    return { ok: true, item: toPublicItem(record) }
+  }
+
+  getSnapshotState(
+    roomId: string,
+    viewerId: string,
+    isHost: boolean
+  ): {
+    my_pending: RepeatPublicItem | null
+    host_queue: RepeatPublicItem[]
+  } {
+    const bucket = this.rooms.get(roomId)
+    if (!bucket) {
+      return { my_pending: null, host_queue: [] }
+    }
+
+    const ownActive = [...bucket.requests]
+      .reverse()
+      .find(
+        (item) =>
+          item.requester_id === viewerId &&
+          (item.status === "pending" || item.status === "acknowledged")
+      )
+
+    const hostQueue = isHost
+      ? bucket.requests
+          .filter(
+            (item) =>
+              item.status === "pending" || item.status === "acknowledged"
+          )
+          .map(toPublicItem)
+      : []
+
+    return {
+      my_pending: ownActive ? toPublicItem(ownActive) : null,
+      host_queue: hostQueue,
+    }
+  }
+
+  clearRoom(roomId: string): void {
+    this.rooms.delete(roomId)
+  }
+
+  resetAll(): void {
+    this.rooms.clear()
+  }
+
+  private getOrCreateBucket(roomId: string, nowMs: number): RoomRepeatBucket {
+    let bucket = this.rooms.get(roomId)
+    if (!bucket) {
+      bucket = {
+        requests: [],
+        lastCreatedByUser: new Map(),
+        touchedAtMs: nowMs,
+      }
+      this.rooms.set(roomId, bucket)
+    } else {
+      bucket.touchedAtMs = nowMs
+    }
+    return bucket
+  }
+
+  private pruneExpiredRooms(nowMs: number): void {
+    for (const [roomId, bucket] of this.rooms.entries()) {
+      if (nowMs - bucket.touchedAtMs > ROOM_IDLE_TTL_MS) {
+        this.rooms.delete(roomId)
+      }
+    }
+  }
+}
+
+export const smartRepeatStore = new SmartRepeatStore()
