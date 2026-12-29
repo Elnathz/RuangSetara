@@ -72,7 +72,7 @@ class LiveKitBridge:
         room_epoch: int,
         roster: Mapping[str, UUID],
         new_vad: Callable[[], Callable[[bytes], bool]],
-        transcribe: Callable[[bytes], Awaitable[str]],
+        transcribe: Callable[[bytes], Awaitable[str | None]],
         translate: Callable[[str], Resolution] | None = None,
         clock: Callable[[], datetime] | None = None,
     ):
@@ -288,7 +288,10 @@ class LiveKitBridge:
                 continue
             try:
                 async with asyncio.timeout(STT_TIMEOUT):
-                    text = (await self.transcribe(segment.pcm)).strip()
+                    transcript = await self.transcribe(segment.pcm)
+                if transcript is None:  # VAD rejected noise before recognition.
+                    continue
+                text = transcript.strip()
                 reason = None if text else "stt_unrecognized"
             except Exception:
                 reason = "bot_error"

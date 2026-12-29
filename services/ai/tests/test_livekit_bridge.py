@@ -302,6 +302,24 @@ def test_late_transcript_cannot_be_assigned_to_a_new_turn(monkeypatch):
     asyncio.run(scenario())
 
 
+def test_filtered_noise_does_not_report_a_bot_failure(monkeypatch):
+    async def scenario():
+        async def recognize(pcm):
+            return None if len(pcm) == 640 * 15 else "dua"
+
+        room, bridge = setup_bridge(monkeypatch, recognize)
+        async with bridge:
+            room.active("A")
+            track = room.connect_mic("A")
+            track.send(SOUND * 15 + QUIET * 30 + SOUND * 20 + QUIET * 30)
+            event = await asyncio.wait_for(room.packets.get(), 1)
+            assert event["topic"] == "rs.caption.final"
+            assert event["data"]["text_id"] == "dua"
+            assert event["seq"] == 1
+
+    asyncio.run(scenario())
+
+
 def test_blank_and_stt_error_do_not_make_fake_captions(monkeypatch):
     async def scenario():
         async def recognize(pcm):
