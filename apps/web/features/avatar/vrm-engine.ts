@@ -158,6 +158,7 @@ export class VrmAvatarEngine {
   private clipTimeMs = 0
   private clipPaused = false
   private clipLoop = false
+  private readonly controlledExpressions = new Set<string>()
 
   // Reusable math objects (zero per-frame allocations)
   private readonly identityQuat = new THREE.Quaternion()
@@ -343,6 +344,7 @@ export class VrmAvatarEngine {
         VRMUtils.deepDispose(this.vrm.scene)
         this.vrm = null
       }
+      this.controlledExpressions.clear()
 
       // Disable frustum culling on skinned meshes so raised arms never vanish near edges
       nextVrm.scene.traverse((obj) => {
@@ -555,10 +557,46 @@ export class VrmAvatarEngine {
     this.clipPaused = false
     this.clipLoop = false
     if (this.vrm) {
-      this.applyNeutralPose(0)
+      this.applyNeutralPose(this.idleClockSec)
       this.vrm.update(0)
       this.renderOnce()
       this.callbacks.onStateChange("ready")
+    }
+  }
+
+  private resetNonBlinkExpressions(): void {
+    const manager = this.vrm?.expressionManager
+    if (!manager) return
+
+    const toZero = new Set<string>(["aa"])
+    for (const name of this.controlledExpressions) {
+      if (name !== "blink") {
+        toZero.add(name)
+      }
+    }
+    if (Array.isArray(manager.expressions)) {
+      for (const expr of manager.expressions) {
+        if (expr?.expressionName && expr.expressionName !== "blink") {
+          toZero.add(expr.expressionName)
+        }
+      }
+    }
+
+    for (const name of toZero) {
+      manager.setValue(name, 0)
+    }
+
+    if (!this.activeClip) {
+      this.controlledExpressions.clear()
+    } else {
+      const nextNames = new Set(
+        (this.activeClip.expression_tracks ?? []).map((t) => t.expression)
+      )
+      for (const name of Array.from(this.controlledExpressions)) {
+        if (!nextNames.has(name)) {
+          this.controlledExpressions.delete(name)
+        }
+      }
     }
   }
 
@@ -578,6 +616,9 @@ export class VrmAvatarEngine {
       }
     }
 
+    // Zero all non-blink expressions controlled by previous clips so facial state never leaks
+    this.resetNonBlinkExpressions()
+
     // Subtle idle breathing & periodic blink unless prefers-reduced-motion
     if (!this.reducedMotion) {
       const chest = humanoid.getNormalizedBoneNode(VRMHumanBoneName.Chest)
@@ -593,11 +634,9 @@ export class VrmAvatarEngine {
             ? Math.sin(((blinkCycle - 4.15) / 0.17) * Math.PI) * 0.9
             : 0
         this.vrm.expressionManager.setValue("blink", blinkWeight)
-        this.vrm.expressionManager.setValue("aa", 0)
       }
     } else if (this.vrm.expressionManager) {
       this.vrm.expressionManager.setValue("blink", 0)
-      this.vrm.expressionManager.setValue("aa", 0)
     }
   }
 
@@ -636,6 +675,7 @@ export class VrmAvatarEngine {
 
     if (this.vrm.expressionManager && clip.expression_tracks) {
       for (const exprTrack of clip.expression_tracks) {
+        this.controlledExpressions.add(exprTrack.expression)
         const value = sampleExpressionTrack(exprTrack, this.clipTimeMs) * blendWeight
         this.vrm.expressionManager.setValue(exprTrack.expression, value)
       }
