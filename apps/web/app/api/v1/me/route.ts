@@ -6,6 +6,7 @@ import {
   parseJsonBody,
 } from "@/lib/server/api-response"
 import { validateProfilePatchInput } from "@/lib/server/auth-validation"
+import { mutationRateLimiter } from "@/lib/server/rate-limit"
 import {
   SupabaseConfigError,
   createSupabaseServerClient,
@@ -103,6 +104,20 @@ export async function PATCH(request: Request): Promise<Response> {
         status: 401,
         requestId,
       })
+    }
+
+    const rateCheck = mutationRateLimiter.check(`me:patch:${user.id}`)
+    if (!rateCheck.allowed) {
+      return apiError(
+        "RATE_LIMITED",
+        "Terlalu banyak pembaruan profil. Silakan tunggu sebentar.",
+        {
+          status: 429,
+          retryable: true,
+          requestId,
+          headers: { "Retry-After": String(rateCheck.retryAfterSeconds) },
+        }
+      )
     }
 
     await ensureUserProfile(supabase, user)

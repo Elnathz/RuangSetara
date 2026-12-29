@@ -38,10 +38,19 @@ function getSupabasePublicEnv(): { url: string; key: string } {
   return { url, key }
 }
 
+export function shouldUseSecureCookies(): boolean {
+  const appUrl = process.env.APP_URL?.trim().toLowerCase() ?? ""
+  if (appUrl.startsWith("https://")) return true
+  if (appUrl.startsWith("http://localhost") || appUrl.startsWith("http://127.0.0.1")) {
+    return false
+  }
+  return process.env.NODE_ENV === "production"
+}
+
 export async function createSupabaseServerClient(): Promise<SupabaseClient> {
   const { url, key } = getSupabasePublicEnv()
   const cookieStore = await cookies()
-  const isProduction = process.env.NODE_ENV === "production"
+  const secure = shouldUseSecureCookies()
 
   return createServerClient(url, key, {
     cookies: {
@@ -55,7 +64,7 @@ export async function createSupabaseServerClient(): Promise<SupabaseClient> {
               ...options,
               httpOnly: true,
               sameSite: "lax",
-              secure: isProduction,
+              secure,
               path: "/",
             })
           }

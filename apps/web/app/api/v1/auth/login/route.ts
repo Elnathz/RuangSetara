@@ -71,6 +71,13 @@ export async function POST(request: Request): Promise<Response> {
           { status: 429, retryable: true, requestId }
         )
       }
+      if (typeof error?.status === "number" && error.status >= 500) {
+        return apiError(
+          "PROVIDER_UNAVAILABLE",
+          "Layanan autentikasi sementara tidak tersedia. Silakan coba lagi.",
+          { status: 503, retryable: true, requestId }
+        )
+      }
       // TDD §6.1: Generic login error that never reveals whether an email is registered.
       return apiError(
         "AUTH_REQUIRED",

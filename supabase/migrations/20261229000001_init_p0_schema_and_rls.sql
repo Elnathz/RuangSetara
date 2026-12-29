@@ -403,8 +403,8 @@ DROP POLICY IF EXISTS meetings_update_host ON public.meetings;
 CREATE POLICY meetings_update_host
   ON public.meetings FOR UPDATE
   TO authenticated
-  USING (host_id = auth.uid())
-  WITH CHECK (host_id = auth.uid());
+  USING (host_id = auth.uid() AND status = 'scheduled')
+  WITH CHECK (host_id = auth.uid() AND status IN ('scheduled', 'cancelled'));
 
 -- Helper to break RLS mutual recursion between meetings and meeting_members.
 CREATE OR REPLACE FUNCTION public.is_meeting_host(p_meeting_id uuid)
