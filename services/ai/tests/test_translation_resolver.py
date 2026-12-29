@@ -1,6 +1,7 @@
 """Synthetic rules and clips only. No production vocabulary is approved here."""
 
 from dataclasses import replace
+import json
 from pathlib import Path
 
 import pytest
@@ -85,7 +86,10 @@ def test_whole_phrase_preserves_original_spacing():
     "Primary key itu bukan foreign key",
 ])
 def test_unsupported_context_keeps_whole_subtitle(text):
-    result = lookup(text, rules=(TWO, THANKS, DB_PK), context_id="db_basic")
+    result = lookup(
+        text, rules=(TWO, THANKS, DB_PK), context_id="db_basic",
+        allowed_contexts=ALLOWED_CONTEXTS,
+    )
     assert result.subtitle == text
     assert result.mode == "text_only"
     assert result.cues == []
@@ -186,11 +190,61 @@ def test_context_collision_between_general_and_topic_falls_back_as_ambiguous():
     assert result.cues == []
 
 
+@pytest.mark.parametrize("topic", [
+    replace(DB_PK, review_status="planned", review_ref="", variant="", gloss_id=""),
+    replace(DB_PK, review_ref=""),
+    replace(DB_PK, gloss_id="test:general_key"),
+])
+def test_ambiguous_meaning_blocks_motion_before_review_filter(topic):
+    general = Rule(
+        ("kunci utama",), "test:general_key", "local", "approved", "fixture-review",
+        concept_id="general.key",
+    )
+    clips = {"test:general_key": replace(CLIP, clip_id="general_key_v1")}
+    text = "Kunci   Utama."
+    result = lookup(
+        text, (general, topic), clips, context_id="db_basic", allowed_contexts=ALLOWED_CONTEXTS,
+    )
+    assert result.subtitle == text
+    assert result.mode == "text_only"
+    assert result.reason == "ambiguous_context"
+    assert result.cues == []
+    assert lookup(text, (general, topic), clips).mode == "supported"
+
+
+def test_duplicate_meaning_does_not_block_motion():
+    assert lookup("dua", (TWO, TWO)).mode == "supported"
+
+
 def test_unknown_context_raises_for_http_400_handling():
+    with pytest.raises(UnknownContextError):
+        lookup("dua", context_id="db_basic")
     with pytest.raises(UnknownContextError):
         lookup("dua", context_id="fisika_kuantum", allowed_contexts=ALLOWED_CONTEXTS)
     with pytest.raises(UnknownContextError):
         lookup("dua", context_id="   ", allowed_contexts=ALLOWED_CONTEXTS)
+
+
+@pytest.mark.parametrize("ref", [True, 1, [""], {"review": None}, "   ", "review-123"])
+def test_glossary_only_accepts_nonblank_string_review_reference(tmp_path, ref):
+    entry = {
+        "concept_id": "general.dua",
+        "context_id": "general",
+        "term_id": "dua",
+        "gloss_id": "test:two",
+        "variant": "local",
+        "status": "approved",
+        "semantic_review_ref": ref,
+    }
+    path = tmp_path / "glossary.jsonl"
+    path.write_text(json.dumps(entry), encoding="utf-8")
+    result = lookup("dua", rules=load_glossary(path))
+    if ref == "review-123":
+        assert result.mode == "supported"
+    else:
+        assert result.mode == "text_only"
+        assert result.cues == []
+        assert result.subtitle == "dua"
 
 
 def test_catalog_contexts_and_glossary_registry_integrity():
