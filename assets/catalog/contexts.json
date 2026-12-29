@@ -1,0 +1,26 @@
+{
+  "version": "0.1.0",
+  "default_context_id": "general",
+  "contexts": [
+    {
+      "id": "general",
+      "label": "Umum",
+      "target_count": 70
+    },
+    {
+      "id": "ipa_wujud",
+      "label": "IPA: Perubahan Wujud Benda",
+      "target_count": 10
+    },
+    {
+      "id": "math_bangun_datar",
+      "label": "Matematika: Bangun Datar",
+      "target_count": 10
+    },
+    {
+      "id": "db_basic",
+      "label": "Informatika: Dasar Basis Data",
+      "target_count": 10
+    }
+  ]
+}
