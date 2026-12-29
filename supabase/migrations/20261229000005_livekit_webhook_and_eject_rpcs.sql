@@ -171,6 +171,8 @@ DECLARE
   v_member public.meeting_members%ROWTYPE;
   v_target_uid uuid;
   v_active_count integer;
+  v_active_sid_count integer := 0;
+  v_closed_sid text;
   v_other_active_sid text;
   v_retry_kick boolean := false;
   v_outcome text := 'ignored_event_type';
@@ -513,25 +515,76 @@ BEGIN
         ELSE
           -- Before transitioning to left, verify no other concurrent SID for this user
           -- is still active (joined without a matching participant_left).
-          SELECT j.participant_sid
-          INTO v_other_active_sid
-          FROM public.livekit_webhook_events j
-          WHERE j.meeting_id = v_meeting.id
-            AND j.participant_identity = v_identity
-            AND j.event_type = 'participant_joined'
-            AND j.outcome IN ('joined', 'joined_concurrent_sid')
-            AND j.participant_sid IS NOT NULL
-            AND (v_sid IS NULL OR j.participant_sid <> v_sid)
-            AND NOT EXISTS (
-              SELECT 1
-              FROM public.livekit_webhook_events l
-              WHERE l.meeting_id = v_meeting.id
-                AND l.participant_identity = v_identity
-                AND l.participant_sid = j.participant_sid
-                AND l.event_type = 'participant_left'
-            )
-          ORDER BY j.processed_at DESC
-          LIMIT 1;
+          -- When v_sid IS NULL, only treat as concurrent-active if >1 distinct SIDs are open
+          -- so a single-SID user leaving without SID at t2 >= t1 releases their seat cleanly.
+          IF v_sid IS NOT NULL THEN
+            SELECT j.participant_sid
+            INTO v_other_active_sid
+            FROM public.livekit_webhook_events j
+            WHERE j.meeting_id = v_meeting.id
+              AND j.participant_identity = v_identity
+              AND j.event_type = 'participant_joined'
+              AND j.outcome IN ('joined', 'joined_concurrent_sid')
+              AND j.participant_sid IS NOT NULL
+              AND j.participant_sid <> v_sid
+              AND NOT EXISTS (
+                SELECT 1
+                FROM public.livekit_webhook_events l
+                WHERE l.meeting_id = v_meeting.id
+                  AND l.participant_identity = v_identity
+                  AND l.participant_sid = j.participant_sid
+                  AND l.event_type = 'participant_left'
+              )
+            ORDER BY j.processed_at DESC
+            LIMIT 1;
+          ELSE
+            SELECT
+              count(DISTINCT j.participant_sid)::integer,
+              (array_agg(j.participant_sid ORDER BY j.processed_at ASC))[1]
+            INTO v_active_sid_count, v_closed_sid
+            FROM public.livekit_webhook_events j
+            WHERE j.meeting_id = v_meeting.id
+              AND j.participant_identity = v_identity
+              AND j.event_type = 'participant_joined'
+              AND j.outcome IN ('joined', 'joined_concurrent_sid')
+              AND j.participant_sid IS NOT NULL
+              AND NOT EXISTS (
+                SELECT 1
+                FROM public.livekit_webhook_events l
+                WHERE l.meeting_id = v_meeting.id
+                  AND l.participant_identity = v_identity
+                  AND l.participant_sid = j.participant_sid
+                  AND l.event_type = 'participant_left'
+              );
+
+            -- Bind the null-SID leave to the oldest open SID in the ledger so it never
+            -- lingers as a zombie SID on subsequent rejoins or null-SID leaves.
+            IF v_closed_sid IS NOT NULL THEN
+              v_sid := v_closed_sid;
+            END IF;
+
+            IF v_active_sid_count > 1 THEN
+              SELECT j.participant_sid
+              INTO v_other_active_sid
+              FROM public.livekit_webhook_events j
+              WHERE j.meeting_id = v_meeting.id
+                AND j.participant_identity = v_identity
+                AND j.event_type = 'participant_joined'
+                AND j.outcome IN ('joined', 'joined_concurrent_sid')
+                AND j.participant_sid IS NOT NULL
+                AND j.participant_sid <> v_closed_sid
+                AND NOT EXISTS (
+                  SELECT 1
+                  FROM public.livekit_webhook_events l
+                  WHERE l.meeting_id = v_meeting.id
+                    AND l.participant_identity = v_identity
+                    AND l.participant_sid = j.participant_sid
+                    AND l.event_type = 'participant_left'
+                )
+              ORDER BY j.processed_at DESC
+              LIMIT 1;
+            END IF;
+          END IF;
 
           IF v_other_active_sid IS NOT NULL THEN
             UPDATE public.meeting_members mm

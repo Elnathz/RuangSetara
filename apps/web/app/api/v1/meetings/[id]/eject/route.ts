@@ -5,6 +5,7 @@ import {
   parseJsonBody,
 } from "@/lib/server/api-response"
 import { handRaiseStore } from "@/lib/server/hand-raise-store"
+import { smartRepeatStore } from "@/lib/server/repeat-store"
 import { removeLiveKitParticipant } from "@/lib/server/livekit"
 import { validateEjectInput } from "@/lib/server/meeting-controls-validation"
 import { isValidUuid } from "@/lib/server/meeting-validation"
@@ -141,6 +142,7 @@ export async function POST(
     }
 
     handRaiseStore.clearUser(id.toLowerCase(), row.target_user_id.toLowerCase())
+    smartRepeatStore.clearUser(id.toLowerCase(), row.target_user_id.toLowerCase())
 
     if (row.provider_room) {
       try {

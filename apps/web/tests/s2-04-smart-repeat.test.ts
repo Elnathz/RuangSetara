@@ -495,3 +495,29 @@ test("SmartRepeatStore refreshes 5h idle TTL on snapshot, expires after 5h idle,
   )
   assert.equal(keptLatest.host_queue.length, 1)
 })
+
+test("SmartRepeatStore.clearUser removes only target user requests & cooldown with case-insensitive matching", () => {
+  const store = new SmartRepeatStore()
+  const t0 = 1_700_000_000_000
+
+  store.createOrDedupe(
+    { roomId: ROOM_ID.toUpperCase(), requesterId: USER_A.toUpperCase(), requesterName: "A", segmentId: SEG_1 },
+    t0
+  )
+  store.createOrDedupe(
+    { roomId: ROOM_ID, requesterId: USER_B, requesterName: "B", segmentId: SEG_2 },
+    t0 + 1_000
+  )
+
+  store.clearUser(ROOM_ID, USER_A)
+  const snap = store.getSnapshotState(ROOM_ID, HOST_ID, true, t0 + 1_500)
+  assert.equal(snap.host_queue.length, 1)
+  assert.equal(snap.host_queue[0]?.requester_id, USER_B)
+
+  // Clearing USER_B removes the now-empty room bucket cleanly
+  store.clearUser(ROOM_ID.toUpperCase(), USER_B.toUpperCase())
+  assert.deepEqual(store.getSnapshotState(ROOM_ID, HOST_ID, true, t0 + 2_000), {
+    my_pending: null,
+    host_queue: [],
+  })
+})

@@ -4,6 +4,7 @@ import {
   isSameOriginRequest,
 } from "@/lib/server/api-response"
 import { handRaiseStore } from "@/lib/server/hand-raise-store"
+import { smartRepeatStore } from "@/lib/server/repeat-store"
 import { isValidUuid } from "@/lib/server/meeting-validation"
 import { mutationRateLimiter } from "@/lib/server/rate-limit"
 import {
@@ -73,6 +74,7 @@ export async function POST(
     }
 
     handRaiseStore.clearUser(id.toLowerCase(), user.id.toLowerCase())
+    smartRepeatStore.clearUser(id.toLowerCase(), user.id.toLowerCase())
 
     return new Response(null, {
       status: 204,

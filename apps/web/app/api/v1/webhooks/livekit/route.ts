@@ -4,6 +4,7 @@ import {
   createRequestId,
 } from "@/lib/server/api-response"
 import { handRaiseStore } from "@/lib/server/hand-raise-store"
+import { smartRepeatStore } from "@/lib/server/repeat-store"
 import {
   LiveKitConfigError,
   removeLiveKitParticipant,
@@ -169,9 +170,11 @@ export async function POST(request: Request): Promise<Response> {
 
       if (row.meeting_id) {
         handRaiseStore.clearUser(row.meeting_id, row.participant_identity)
+        smartRepeatStore.clearUser(row.meeting_id, row.participant_identity)
       }
     } else if (eventType === "room_finished" && row.outcome === "room_ended" && row.meeting_id) {
       handRaiseStore.clearRoom(row.meeting_id)
+      smartRepeatStore.clearRoom(row.meeting_id)
     } else if (
       eventType === "participant_left" &&
       row.outcome === "left" &&
@@ -179,6 +182,7 @@ export async function POST(request: Request): Promise<Response> {
       row.participant_identity
     ) {
       handRaiseStore.clearUser(row.meeting_id, row.participant_identity)
+      smartRepeatStore.clearUser(row.meeting_id, row.participant_identity)
     }
 
     return apiSuccess(
