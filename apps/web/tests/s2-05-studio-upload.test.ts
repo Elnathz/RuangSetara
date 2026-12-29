@@ -4,6 +4,11 @@ import { resolve } from "node:path"
 import test from "node:test"
 
 import {
+  getStudioAssetDetailForUser,
+  listStudioAssetsForUser,
+  type StudioAssetRecord,
+} from "../lib/server/studio-assets-service.ts"
+import {
   MAX_STUDIO_UPLOAD_BYTES,
   computeCanRetry,
   computeWorstCaseReservationBytes,
@@ -241,18 +246,126 @@ test("signUploadCapabilityToken and verifyUploadCapabilityToken reject tampering
     assert.equal(verifyUploadCapabilityToken(token + "x", now + 1_000), null)
     // Expired token rejected
     assert.equal(verifyUploadCapabilityToken(token, now + 61_000), null)
-    // Malformed claim payload (missing jti / NaN exp_ms) rejected even if validly signed
+    // Malformed claim payloads rejected per claim even if validly signed
     const missingJtiToken = signUploadCapabilityToken({
       jti: "",
       asset_id: "00000000-0000-4000-8000-000000000401",
       owner_id: "00000000-0000-4000-8000-000000000301",
       format: "mp4",
       max_bytes: 5_000_000,
-      exp_ms: Number.NaN,
+      exp_ms: now + 60_000,
     })
     assert.equal(verifyUploadCapabilityToken(missingJtiToken, now + 1_000), null)
+
+    const nanExpToken = signUploadCapabilityToken({
+      jti: "00000000-0000-4000-8000-000000000902",
+      asset_id: "00000000-0000-4000-8000-000000000401",
+      owner_id: "00000000-0000-4000-8000-000000000301",
+      format: "mp4",
+      max_bytes: 5_000_000,
+      exp_ms: Number.NaN,
+    })
+    assert.equal(verifyUploadCapabilityToken(nanExpToken, now + 1_000), null)
   } finally {
     if (prev === undefined) delete process.env.UPLOAD_SIGNING_KEY
     else process.env.UPLOAD_SIGNING_KEY = prev
   }
+})
+
+function makeAssetRecord(overrides: Partial<StudioAssetRecord> = {}): StudioAssetRecord {
+  return {
+    id: "00000000-0000-4000-8000-000000000401",
+    title: "Materi IPA",
+    topic: "Perubahan Wujud",
+    description: "Ringkasan",
+    context_id: "ipa_wujud",
+    source_format: "mp4",
+    bytes: 2_000_000,
+    duration_ms: 120_000,
+    status: "failed",
+    source_verified_at: "2026-12-29T10:00:00Z",
+    created_at: "2026-12-29T09:55:00Z",
+    updated_at: "2026-12-29T10:05:00Z",
+    ...overrides,
+  }
+}
+
+test("listStudioAssetsForUser computes can_retry across unverified source, active job, and valid transient failure without leaking source_verified_at", async () => {
+  const verifiedTransient = makeAssetRecord({ id: "00000000-0000-4000-8000-000000000401" })
+  const missingSource = makeAssetRecord({
+    id: "00000000-0000-4000-8000-000000000402",
+    source_verified_at: null,
+  })
+  const permanentFail = makeAssetRecord({ id: "00000000-0000-4000-8000-000000000403" })
+
+  const noActive = await listStudioAssetsForUser({
+    fetchAssets: async () => [verifiedTransient, missingSource, permanentFail],
+    fetchFailedJobErrors: async () => [
+      { asset_id: verifiedTransient.id, error_code: "PROVIDER_UNAVAILABLE" },
+      { asset_id: missingSource.id, error_code: "PROVIDER_UNAVAILABLE" },
+      { asset_id: permanentFail.id, error_code: "NO_SPEECH" },
+    ],
+    hasActiveJobForOwner: async () => false,
+  })
+
+  assert.equal(noActive.assets[0]?.can_retry, true)
+  assert.equal(noActive.assets[1]?.can_retry, false)
+  assert.equal(noActive.assets[2]?.can_retry, false)
+  assert.equal("source_verified_at" in (noActive.assets[0] ?? {}), false)
+  assert.equal(JSON.stringify(noActive).includes("source_verified_at"), false)
+
+  // Same verified transient failure becomes can_retry: false when owner has another active job
+  const withActive = await listStudioAssetsForUser({
+    fetchAssets: async () => [verifiedTransient],
+    fetchFailedJobErrors: async () => [
+      { asset_id: verifiedTransient.id, error_code: "PROVIDER_UNAVAILABLE" },
+    ],
+    hasActiveJobForOwner: async () => true,
+  })
+  assert.equal(withActive.assets[0]?.can_retry, false)
+})
+
+test("getStudioAssetDetailForUser computes can_retry across unverified source, active job, and valid transient failure without leaking internal fields", async () => {
+  const transientJob = {
+    id: "00000000-0000-4000-8000-000000000501",
+    status: "failed",
+    stage: "stt",
+    progress: null,
+    error_code: "PROVIDER_UNAVAILABLE",
+  }
+
+  // (a) Source missing / unverified -> can_retry: false
+  const unverified = await getStudioAssetDetailForUser({
+    fetchAsset: async () => makeAssetRecord({ source_verified_at: null }),
+    fetchLatestJob: async () => transientJob,
+    hasActiveJobForOwner: async () => false,
+  })
+  assert.equal(unverified?.can_retry, false)
+
+  // (b) Another active job on account -> can_retry: false
+  const blockedByActive = await getStudioAssetDetailForUser({
+    fetchAsset: async () => makeAssetRecord(),
+    fetchLatestJob: async () => transientJob,
+    hasActiveJobForOwner: async () => true,
+  })
+  assert.equal(blockedByActive?.can_retry, false)
+
+  // (c) Transient failure with verified source and no active job -> can_retry: true, no leak
+  const retryable = await getStudioAssetDetailForUser({
+    fetchAsset: async () => makeAssetRecord(),
+    fetchLatestJob: async () => transientJob,
+    hasActiveJobForOwner: async () => false,
+  })
+  assert.equal(retryable?.can_retry, true)
+  assert.equal(retryable?.job?.error_code, "PROVIDER_UNAVAILABLE")
+  assert.equal("source_verified_at" in (retryable ?? {}), false)
+  assert.equal(JSON.stringify(retryable).includes("source_verified_at"), false)
+
+  // (d) Missing asset -> null
+  const missing = await getStudioAssetDetailForUser({
+    fetchAsset: async () => null,
+    fetchLatestJob: async () => null,
+    hasActiveJobForOwner: async () => false,
+  })
+  assert.equal(missing, null)
 })

@@ -8,36 +8,17 @@ import {
 import { isValidUuid } from "@/lib/server/meeting-validation"
 import { mutationRateLimiter } from "@/lib/server/rate-limit"
 import {
-  computeCanRetry,
-  validateStudioAssetPatchInput,
-} from "@/lib/server/studio-validation"
+  getStudioAssetDetailForUser,
+  type StudioAssetRecord,
+  type StudioLatestJobRecord,
+} from "@/lib/server/studio-assets-service"
+import { validateStudioAssetPatchInput } from "@/lib/server/studio-validation"
 import {
   SupabaseConfigError,
   createSupabaseServerClient,
 } from "@/lib/server/supabase"
 
-interface AssetDetailRow {
-  id: string
-  title: string
-  topic: string | null
-  description: string | null
-  context_id: string
-  source_format: string
-  bytes: number
-  duration_ms: number | null
-  status: string
-  source_verified_at: string | null
-  created_at: string
-  updated_at: string
-}
-
-interface LatestJobRow {
-  id: string
-  status: string
-  stage: string | null
-  progress: number | null
-  error_code: string | null
-}
+type AssetDetailRow = StudioAssetRecord
 
 export async function GET(
   _request: Request,
@@ -68,95 +49,51 @@ export async function GET(
       )
     }
 
-    const { data: asset, error: assetError } = await supabase
-      .from("studio_assets")
-      .select(
-        "id, title, topic, description, context_id, source_format, bytes, duration_ms, status, source_verified_at, created_at, updated_at"
-      )
-      .eq("id", id)
-      .maybeSingle<AssetDetailRow>()
+    const detail = await getStudioAssetDetailForUser({
+      async fetchAsset() {
+        const { data, error } = await supabase
+          .from("studio_assets")
+          .select(
+            "id, title, topic, description, context_id, source_format, bytes, duration_ms, status, source_verified_at, created_at, updated_at"
+          )
+          .eq("id", id)
+          .maybeSingle<StudioAssetRecord>()
+        if (error) throw error
+        return data ?? null
+      },
+      async fetchLatestJob() {
+        const { data, error } = await supabase
+          .from("studio_jobs")
+          .select("id, status, stage, progress, error_code")
+          .eq("asset_id", id)
+          .order("created_at", { ascending: false })
+          .order("id", { ascending: false })
+          .limit(1)
+          .maybeSingle<StudioLatestJobRecord>()
+        if (error) throw error
+        return data ?? null
+      },
+      async hasActiveJobForOwner() {
+        const { data, error } = await supabase
+          .from("studio_jobs")
+          .select("id")
+          .eq("owner_id", user.id)
+          .in("status", ["queued", "running", "paused"])
+          .limit(1)
+          .returns<{ id: string }[]>()
+        if (error) throw error
+        return (data ?? []).length > 0
+      },
+    })
 
-    if (assetError) {
-      return apiError("INTERNAL_ERROR", "Gagal memuat detail materi Studio.", {
-        status: 500,
-        retryable: true,
-        requestId,
-      })
-    }
-
-    if (!asset) {
+    if (!detail) {
       return apiError("RESOURCE_NOT_FOUND", "Materi Studio tidak ditemukan.", {
         status: 404,
         requestId,
       })
     }
 
-    const [
-      { data: latestJob, error: jobError },
-      { data: activeJobs, error: activeJobError },
-    ] = await Promise.all([
-      supabase
-        .from("studio_jobs")
-        .select("id, status, stage, progress, error_code")
-        .eq("asset_id", id)
-        .order("created_at", { ascending: false })
-        .order("id", { ascending: false })
-        .limit(1)
-        .maybeSingle<LatestJobRow>(),
-      asset.status === "failed"
-        ? supabase
-            .from("studio_jobs")
-            .select("id")
-            .eq("owner_id", user.id)
-            .neq("asset_id", id)
-            .in("status", ["queued", "running", "paused"])
-            .limit(1)
-            .returns<{ id: string }[]>()
-        : Promise.resolve({ data: [] as { id: string }[], error: null }),
-    ])
-
-    if (jobError || activeJobError) {
-      return apiError("INTERNAL_ERROR", "Gagal memuat status pemrosesan Studio.", {
-        status: 500,
-        retryable: true,
-        requestId,
-      })
-    }
-
-    const canRetry = computeCanRetry({
-      status: asset.status,
-      errorCode: latestJob?.error_code ?? null,
-      sourceVerified: asset.source_verified_at !== null,
-      hasOtherActiveJob: (activeJobs ?? []).length > 0,
-    })
-
-    // studio-v1.md contract: never leak lease_until, checkpoint_key, or internal file paths.
-    return apiSuccess(
-      {
-        asset_id: asset.id,
-        title: asset.title,
-        topic: asset.topic,
-        description: asset.description,
-        context_id: asset.context_id,
-        source_format: asset.source_format,
-        bytes: asset.bytes,
-        duration_ms: asset.duration_ms,
-        status: asset.status,
-        can_retry: canRetry,
-        job: latestJob
-          ? {
-              job_id: latestJob.id,
-              status: latestJob.status,
-              stage: latestJob.stage,
-              progress: latestJob.progress,
-              error_code: latestJob.error_code,
-            }
-          : null,
-        created_at: asset.created_at,
-        updated_at: asset.updated_at,
-      },
-      { status: 200, requestId }
-    )
+    return apiSuccess(detail, { status: 200, requestId })
   } catch (err) {
     if (err instanceof SupabaseConfigError) {
       return apiError(
