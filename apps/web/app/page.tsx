@@ -1,344 +1,544 @@
 import Link from "next/link"
 import { PublicHeader } from "@/components/layout/public-header"
-import { ButtonLink, StatusBadge } from "@/components/ui"
-import { LIVE_STATUS_LEGEND } from "@/features/fixtures/non-private-samples"
+import {
+  ParallaxLayer,
+  PointerTiltCard,
+  RevealOnScroll,
+} from "@/features/landing/landing-motion"
 
-const workflowSteps = [
+const liveBullets = [
+  "Gabung pakai kode unik",
+  "Atur ukuran subtitle & avatar",
+  "Tombol Minta Ulang instan",
+]
+
+const studioBullets = [
+  "Dukung MP4, MP3, dan WAV",
+  "Putar ulang per segmen",
+  "Simpan pribadi & putar ulang sinkron",
+]
+
+const startSteps = [
   {
-    number: "01",
-    title: "Ucapan bahasa Indonesia dikenali",
+    badge: "LANGKAH 01",
+    title: "Masuk atau unggah materi",
     description:
-      "Sistem menangkap suara pembicara aktif pada Live atau audio dari file MP4, MP3, dan WAV di Studio lalu membentuk segmen subtitle berwaktu.",
+      "Gabung ke kelas RuangSetara Live dengan kode singkat, atau unggah video dan audio di Studio.",
   },
   {
-    number: "02",
-    title: "Padanan BISINDO dipilih berdasarkan konteks",
+    badge: "LANGKAH 02",
+    title: "Atur sesuai kebutuhan",
     description:
-      "Mesin mencocokkan frasa dan kosakata BISINDO yang sudah ditinjau pada ragam rujukan, bukan menyusun gerakan kata demi kata secara kaku.",
+      "Sesuaikan ukuran subtitle, posisi avatar BISINDO, dan kenyamanan audio langsung di layar.",
   },
   {
-    number: "03",
-    title: "Posisi netral saat isyarat belum tersedia",
+    badge: "LANGKAH 03",
+    title: "Belajar dengan ritmemu",
     description:
-      "Jika istilah belum memiliki padanan yang andal, avatar tetap pada posisi netral dan subtitle ditampilkan bersama status Teks ditampilkan.",
-  },
-  {
-    number: "04",
-    title: "Avatar 3D diputar langsung di perangkat peserta",
-    description:
-      "Setiap peserta mengatur ukuran avatar, ukuran subtitle, dan suara secara pribadi tanpa mengubah tampilan peserta lain.",
+      "Gunakan tombol Minta Ulang saat sesi langsung, atau ulangi segmen materi di Studio.",
   },
 ]
 
-const learningRoles = [
-  {
-    tag: "01",
-    role: "Pengajar (guru, dosen, tutor)",
-    benefit:
-      "Menjelaskan materi lewat suara dan berbagi layar seperti biasa tanpa memilih gerakan isyarat secara manual, lalu menanggapi permintaan Minta Ulang peserta.",
-    highlight: "Tanpa pilih gerakan manual",
-  },
-  {
-    tag: "02",
-    role: "Peserta Tuli dan kurang dengar",
-    benefit:
-      "Mengikuti penjelasan melalui avatar 3D BISINDO dan subtitle, memperbesar area tangan serta wajah, dan mengirim Minta Ulang tanpa menyalakan mikrofon.",
-    highlight: "Visual isyarat dan Minta Ulang",
-  },
-  {
-    tag: "03",
-    role: "Peserta dengar dan hambatan bicara",
-    benefit:
-      "Mengikuti sesi di ruang yang sama melalui suara, teks, chat, atau angkat tangan, serta dapat menyalakan avatar kapan saja untuk mengenal BISINDO.",
-    highlight: "Partisipasi suara atau teks",
-  },
-  {
-    tag: "04",
-    role: "Pembelajar mandiri",
-    benefit:
-      "Mengolah file video MP4 atau audio MP3 dan WAV (maks. 150 MB, 10 menit) di Studio untuk belajar ulang kapan saja dari koleksi pribadi.",
-    highlight: "Olah materi kapan saja",
-  },
-]
+const highlightTextClass =
+  "bg-gradient-to-r from-[#b81fc7] via-[#c7329d] to-[#b26a32] bg-clip-text font-bold text-transparent"
 
 export default function HomePage() {
   return (
-    <div className="min-h-screen bg-white text-[#333333]">
+    <div className="min-h-screen bg-white text-[#1e1e24]">
       <PublicHeader showSectionLinks />
 
       <main id="konten-utama">
-        {/* Hero section aligned with Figma node 535:258 */}
+        {/* Hero Section (Figma 503:982 + layered scroll parallax) */}
         <section
           id="beranda"
-          className="mx-auto max-w-[1280px] px-4 py-12 sm:px-6 sm:py-16 lg:px-10 lg:py-20"
+          className="relative overflow-hidden bg-[#fcf9ff]"
         >
-          <div className="grid items-center gap-10 lg:grid-cols-12 lg:gap-10">
-            <div className="space-y-6 lg:col-span-6">
-              <h1 className="font-display text-[2.5rem] font-semibold leading-[1.06] tracking-[-0.01em] text-[#333333] sm:text-[3.5rem] lg:text-[4.5rem]">
+          {/* Decorative soft radial blurs & dot grid with multi-depth scroll parallax */}
+          <div
+            aria-hidden="true"
+            className="pointer-events-none absolute inset-0 overflow-hidden select-none"
+          >
+            <ParallaxLayer
+              speed={-0.16}
+              maxOffset={54}
+              className="absolute -top-[140px] -left-[160px]"
+            >
+              {/* eslint-disable-next-line @next/next/no-img-element */}
+              <img
+                src="/images/landing/hero-ellipse-1.svg"
+                alt=""
+                width={460}
+                height={460}
+                className="h-[520px] w-[520px] max-w-none opacity-95"
+              />
+            </ParallaxLayer>
+            <ParallaxLayer
+              speed={0.18}
+              maxOffset={60}
+              className="absolute top-[20px] right-[-100px]"
+            >
+              {/* eslint-disable-next-line @next/next/no-img-element */}
+              <img
+                src="/images/landing/hero-ellipse-2.svg"
+                alt=""
+                width={480}
+                height={480}
+                className="h-[540px] w-[540px] max-w-none opacity-95"
+              />
+            </ParallaxLayer>
+            <ParallaxLayer
+              speed={-0.1}
+              maxOffset={48}
+              className="absolute -top-[320px] right-[-260px]"
+            >
+              {/* eslint-disable-next-line @next/next/no-img-element */}
+              <img
+                src="/images/landing/hero-ellipse-3.svg"
+                alt=""
+                width={827}
+                height={827}
+                className="h-[860px] w-[860px] max-w-none opacity-90"
+              />
+            </ParallaxLayer>
+            <ParallaxLayer
+              speed={0.14}
+              maxOffset={50}
+              className="absolute -bottom-[220px] left-[52%]"
+            >
+              {/* eslint-disable-next-line @next/next/no-img-element */}
+              <img
+                src="/images/landing/hero-ellipse-4.svg"
+                alt=""
+                width={500}
+                height={500}
+                className="h-[560px] w-[560px] max-w-none opacity-90"
+              />
+            </ParallaxLayer>
+            <ParallaxLayer
+              speed={-0.22}
+              maxOffset={42}
+              className="absolute top-11 right-12 hidden lg:block"
+            >
+              {/* eslint-disable-next-line @next/next/no-img-element */}
+              <img
+                src="/images/landing/hero-dots.svg"
+                alt=""
+                width={160}
+                height={120}
+                className="h-[120px] w-[160px]"
+              />
+            </ParallaxLayer>
+          </div>
+
+          <div className="relative mx-auto flex max-w-[1440px] flex-col items-center justify-between gap-10 px-5 py-14 sm:px-10 sm:py-16 lg:min-h-[620px] lg:flex-row lg:gap-12 lg:px-20 lg:py-[60px]">
+            <div className="flex w-full max-w-[560px] flex-col items-start gap-[22px]">
+              <span className="inline-flex items-center rounded-full bg-[#f8dcff] px-3 py-1.5 text-[11px] font-semibold tracking-[0.04em] text-[#6f0d82] shadow-[0_10px_24px_-4px_rgba(36,18,54,0.10)]">
+                PLATFORM BELAJAR INKLUSIF
+              </span>
+
+              <h1 className="text-[36px] font-bold leading-[1.08] tracking-[-0.02em] text-[#1e1e24] sm:text-[46px] lg:text-[54px]">
                 Satu Ruang,
                 <br />
                 Banyak Cara Belajar
               </h1>
 
-              <p className="max-w-xl text-base leading-7 text-[#656565] sm:text-lg">
-                Ikuti kelas dan materi dengan subtitle Bahasa Indonesia dan visual BISINDO otomatis, sesuai kebutuhanmu.
+              <p className="text-[15px] font-normal leading-[1.58] text-[#6b6b76] sm:text-[16px]">
+                Ikuti kelas langsung maupun materi rekaman dengan subtitle Bahasa Indonesia dan visual BISINDO otomatis, sesuai kebutuhanmu.
               </p>
 
-              <div className="flex flex-wrap items-center gap-3 pt-1">
-                <ButtonLink href="/register" variant="primary" size="lg">
-                  Daftar Akun
-                </ButtonLink>
-                <ButtonLink href="/login" variant="soft" size="lg" className="min-w-40">
-                  Masuk
-                </ButtonLink>
-              </div>
-
-              <p className="text-xs leading-relaxed text-[#595959]">
-                Atau{" "}
+              <div className="flex flex-wrap items-center gap-3.5 pt-1">
                 <Link
-                  href="/dashboard"
-                  className="font-semibold text-[#9317a8] underline underline-offset-4 hover:text-[#7b128e]"
+                  href="/register"
+                  className="inline-flex min-h-12 items-center justify-center rounded-full bg-[#9312aa] px-7 text-[14px] font-semibold text-white shadow-[0_8px_20px_-4px_rgba(147,18,170,0.22)] transition-all duration-200 hover:-translate-y-0.5 hover:bg-[#7b0e8f] hover:shadow-[0_12px_24px_-4px_rgba(147,18,170,0.32)] active:translate-y-0"
                 >
-                  buka pratinjau beranda aplikasi
-                </Link>{" "}
-                untuk melihat alur Live dan Studio tanpa membuat kelas permanen.
-              </p>
-            </div>
-
-            <div className="lg:col-span-6">
-              <div className="relative aspect-[664/284] w-full overflow-hidden rounded-3xl">
-                {/* eslint-disable-next-line @next/next/no-img-element */}
-                <img
-                  src="/images/hero-inclusivity.png"
-                  alt="Ilustrasi lima peserta belajar yang saling merangkul dalam ruang belajar inklusif RuangSetara"
-                  width={2000}
-                  height={2000}
-                  fetchPriority="high"
-                  className="h-full w-full object-cover object-center"
-                />
+                  Buat Akun
+                </Link>
+                <Link
+                  href="/login"
+                  className="inline-flex min-h-12 items-center justify-center rounded-full bg-[#fdf4ff] px-7 text-[14px] font-semibold text-[#9312aa] shadow-[0_10px_22px_-4px_rgba(36,18,54,0.06),0_2px_6px_0_rgba(36,18,54,0.03)] transition-all duration-200 hover:-translate-y-0.5 hover:bg-[#f8dcff] active:translate-y-0"
+                >
+                  Masuk
+                </Link>
               </div>
             </div>
+
+            <ParallaxLayer
+              speed={-0.08}
+              maxOffset={32}
+              className="w-full max-w-[664px] shrink-0 lg:w-[52%]"
+            >
+              <PointerTiltCard maxTiltDeg={2.8}>
+                <div className="rs-float-slow relative aspect-[664/284] w-full overflow-hidden">
+                  {/* eslint-disable-next-line @next/next/no-img-element */}
+                  <img
+                    src="/images/landing/hero-illustration.png"
+                    alt="Ilustrasi lima peserta belajar yang saling merangkul dalam ruang belajar inklusif RuangSetara"
+                    width={2000}
+                    height={2000}
+                    fetchPriority="high"
+                    className="pointer-events-none absolute -top-[67.34%] left-0 h-[233.78%] w-full max-w-none"
+                  />
+                </div>
+              </PointerTiltCard>
+            </ParallaxLayer>
           </div>
         </section>
 
-        {/* Section 1: Dua Cara untuk Belajar (Figma signature frame) */}
-        <section
-          id="layanan"
-          className="mx-auto max-w-[1280px] px-4 pb-12 sm:px-6 sm:pb-16 lg:px-10 lg:pb-20"
-        >
-          <div className="rounded-3xl border border-[#c7c7c7] bg-white px-6 py-8 sm:px-10 sm:py-10 lg:rounded-[40px] lg:px-12 lg:py-12">
-            <div className="flex flex-col justify-between gap-4 md:flex-row md:items-end">
-              <h2 className="font-display text-3xl font-semibold tracking-tight text-[#333333] sm:text-4xl">
-                Dua Cara untuk Belajar
+        {/* About Section (Figma 503:1050 + centered gradient highlight copy per user screenshot) */}
+        <section id="tentang-kami" className="bg-white">
+          <div className="mx-auto flex max-w-[1440px] flex-col items-center gap-10 px-5 py-16 sm:px-10 lg:flex-row lg:gap-16 lg:px-20 lg:py-[88px]">
+            <RevealOnScroll className="w-full shrink-0 lg:w-[520px]">
+              <ParallaxLayer speed={-0.06} maxOffset={24}>
+                <PointerTiltCard maxTiltDeg={3.5}>
+                  <div className="group relative flex h-[280px] w-full flex-col justify-end overflow-hidden rounded-[28px] bg-[#fdf4ff] p-5 shadow-[0_14px_34px_-4px_rgba(36,18,54,0.07),0_2px_6px_0_rgba(36,18,54,0.04)] transition-shadow duration-300 hover:shadow-[0_22px_44px_-8px_rgba(36,18,54,0.13)] sm:h-[350px] sm:p-7 lg:h-[388px]">
+                    {/* eslint-disable-next-line @next/next/no-img-element */}
+                    <img
+                      src="/images/landing/mini-app-preview.png"
+                      alt="Ilustrasi laptop menampilkan antarmuka pembelajaran inklusif RuangSetara"
+                      width={4096}
+                      height={3072}
+                      className="pointer-events-none absolute inset-0 h-full w-full object-cover transition-transform duration-500 ease-out group-hover:scale-[1.03]"
+                    />
+                    <div className="relative z-10 flex flex-wrap items-center gap-2.5">
+                      <span className="inline-flex items-center rounded-full bg-white px-3 py-1.5 text-[11px] font-semibold text-[#6f0d82] shadow-[0_10px_24px_-4px_rgba(36,18,54,0.10)] transition-transform duration-200 group-hover:-translate-y-0.5">
+                        Live Real-Time
+                      </span>
+                      <span className="inline-flex items-center rounded-full bg-[#fdfb95] px-3 py-1.5 text-[11px] font-semibold text-[#4a4300] shadow-[0_10px_24px_-4px_rgba(36,18,54,0.10)] transition-transform duration-200 delay-75 group-hover:-translate-y-0.5">
+                        Studio Mandiri
+                      </span>
+                      <span className="inline-flex items-center rounded-full bg-[#f8dcff] px-3 py-1.5 text-[11px] font-semibold text-[#6f0d82] shadow-[0_10px_24px_-4px_rgba(36,18,54,0.10)] transition-transform duration-200 delay-150 group-hover:-translate-y-0.5">
+                        Ramah Tuli
+                      </span>
+                    </div>
+                  </div>
+                </PointerTiltCard>
+              </ParallaxLayer>
+            </RevealOnScroll>
+
+            <RevealOnScroll delayMs={120} className="min-w-0 flex-1">
+              <h2 className="mx-auto max-w-[660px] text-center text-[22px] font-semibold leading-[1.52] tracking-[-0.01em] text-[#1e1e24] sm:text-[26px] lg:text-[30px]">
+                <span className={highlightTextClass}>RuangSetara</span> menjawab
+                keterbatasan materi berbasis suara dengan menghadirkan{" "}
+                <span className={highlightTextClass}>BISINDO otomatis</span>{" "}
+                agar peserta yang mengalami kesulitan mendengar bisa belajar
+                bersama dalam{" "}
+                <span className={highlightTextClass}>satu ruang</span>.
               </h2>
-              <p className="max-w-md text-sm leading-6 text-[#656565]">
-                Satu akun untuk pertemuan langsung maupun pengolahan materi video dan audio secara mandiri.
-              </p>
-            </div>
-
-            <div className="mt-8 grid gap-6 md:grid-cols-2">
-              <article className="flex flex-col justify-between gap-6 rounded-3xl bg-[#f8d3ff] p-6 text-[#333333] sm:p-8 lg:rounded-[36px] lg:p-9">
-                <div className="space-y-3">
-                  <h3 className="font-display text-2xl font-semibold leading-tight text-[#333333]">
-                    RuangSetara Live
-                  </h3>
-                  <p className="text-[15px] leading-6 text-[#333333]">
-                    Buat atau ikuti pertemuan dengan kode sesi untuk maksimal 10 peserta termasuk host. Gunakan avatar 3D BISINDO, subtitle, chat, angkat tangan, dan Minta Ulang dalam satu ruang.
-                  </p>
-                </div>
-                <div>
-                  <ButtonLink href="/live" variant="primary" size="sm">
-                    Buka RuangSetara Live
-                  </ButtonLink>
-                </div>
-              </article>
-
-              <article className="flex flex-col justify-between gap-6 rounded-3xl bg-[#f8d3ff] p-6 text-[#333333] sm:p-8 lg:rounded-[36px] lg:p-9">
-                <div className="space-y-3">
-                  <h3 className="font-display text-2xl font-semibold leading-tight text-[#333333]">
-                    RuangSetara Studio
-                  </h3>
-                  <p className="text-[15px] leading-6 text-[#333333]">
-                    Unggah video MP4 atau audio MP3 dan WAV berbahasa Indonesia yang kamu miliki izinnya (maks. 150 MB dan 10 menit). Putar ulang hasilnya di koleksi pribadi dengan subtitle dan visual BISINDO yang sinkron.
-                  </p>
-                </div>
-                <div>
-                  <ButtonLink href="/studio" variant="outline" size="sm">
-                    Buka RuangSetara Studio
-                  </ButtonLink>
-                </div>
-              </article>
-            </div>
+            </RevealOnScroll>
           </div>
         </section>
 
-        {/* Section 2: Cara Kerja (editorial ruled list) */}
-        <section
-          id="cara-kerja"
-          className="border-y border-[#ece6ef] bg-[#f9f7fa]"
-        >
-          <div className="mx-auto max-w-[1280px] px-4 py-12 sm:px-6 sm:py-16 lg:px-10 lg:py-20">
-            <div className="flex flex-col justify-between gap-4 md:flex-row md:items-end">
-              <h2 className="font-display text-3xl font-semibold tracking-tight text-[#333333] sm:text-4xl">
-                Cara kerja penerjemahan BISINDO
-              </h2>
-              <p className="max-w-md text-sm leading-6 text-[#595959]">
-                RuangSetara Live dan Studio memakai satu mesin pengenalan ucapan dan koleksi gerak BISINDO yang sama.
-              </p>
-            </div>
-
-            <ol className="mt-8 divide-y divide-[#e3dce7] border-y border-[#e3dce7]">
-              {workflowSteps.map((step) => (
-                <li
-                  key={step.number}
-                  className="grid gap-3 py-6 md:grid-cols-12 md:items-baseline md:gap-6"
-                >
-                  <span className="font-display text-2xl font-semibold text-[#9317a8] md:col-span-2">
-                    {step.number}
-                  </span>
-                  <h3 className="text-base font-semibold text-[#333333] md:col-span-4">
-                    {step.title}
-                  </h3>
-                  <p className="text-sm leading-6 text-[#595959] md:col-span-6">
-                    {step.description}
+        {/* Modes Section (Figma 503:1071) */}
+        <section id="fitur" className="bg-white">
+          <div className="mx-auto max-w-[1440px] px-5 pt-4 pb-16 sm:px-10 lg:px-20 lg:pt-10 lg:pb-[88px]">
+            <RevealOnScroll>
+              <div className="flex flex-col gap-7 rounded-[28px] bg-[#fcf9ff] p-6 shadow-[0_14px_34px_-4px_rgba(36,18,54,0.07),0_2px_6px_0_rgba(36,18,54,0.04)] sm:p-8 lg:rounded-[32px] lg:p-10">
+                <div className="flex flex-col justify-between gap-3 md:flex-row md:items-center">
+                  <h2 className="text-[26px] font-bold tracking-[-0.01em] text-[#1e1e24] lg:text-[30px]">
+                    Dua Mode Belajar
+                  </h2>
+                  <p className="max-w-[330px] text-[13px] leading-[1.5] text-[#6b6b76] md:text-right">
+                    Satu akun untuk pertemuan langsung maupun pengolahan materi video dan audio secara mandiri.
                   </p>
+                </div>
+
+                <div className="grid gap-6 md:grid-cols-2">
+                  {/* RuangSetara Live card */}
+                  <article className="flex flex-col justify-between gap-4 rounded-[24px] bg-[#f8dcff] px-6 py-7 shadow-[0_10px_22px_-4px_rgba(36,18,54,0.06),0_2px_6px_0_rgba(36,18,54,0.03)] transition-all duration-300 hover:-translate-y-1 hover:shadow-[0_18px_36px_-8px_rgba(147,18,170,0.18)] sm:px-8 sm:py-[30px]">
+                    <div className="space-y-4">
+                      <div className="space-y-2.5">
+                        <h3 className="text-[22px] font-bold text-[#1e1e24] sm:text-[24px]">
+                          RuangSetara Live
+                        </h3>
+                        <p className="text-[14px] leading-[1.45] text-[#1e1e24]">
+                          Gabung pakai kode kelas. Avatar, subtitle, dan chat dalam satu ruang.
+                        </p>
+                      </div>
+
+                      <ul className="space-y-[9px]">
+                        {liveBullets.map((item) => (
+                          <li key={item} className="flex items-center gap-2.5">
+                            {/* eslint-disable-next-line @next/next/no-img-element */}
+                            <img
+                              src="/images/landing/icon-chk.svg"
+                              alt=""
+                              aria-hidden="true"
+                              width={16}
+                              height={16}
+                              className="h-4 w-4 shrink-0"
+                            />
+                            <span className="text-[13px] font-medium text-[#1e1e24]">
+                              {item}
+                            </span>
+                          </li>
+                        ))}
+                      </ul>
+                    </div>
+
+                    <div className="pt-1">
+                      <Link
+                        href="/live"
+                        className="inline-flex min-h-11 items-center justify-center rounded-full bg-[#9312aa] px-[22px] text-[13px] font-semibold text-white shadow-[0_8px_20px_-4px_rgba(147,18,170,0.22)] transition-all duration-200 hover:-translate-y-0.5 hover:bg-[#7b0e8f]"
+                      >
+                        Mulai Live
+                      </Link>
+                    </div>
+                  </article>
+
+                  {/* RuangSetara Studio card */}
+                  <article className="flex flex-col justify-between gap-4 rounded-[24px] bg-[#fdfb95] px-6 py-7 shadow-[0_10px_22px_-4px_rgba(36,18,54,0.06),0_2px_6px_0_rgba(36,18,54,0.03)] transition-all duration-300 hover:-translate-y-1 hover:shadow-[0_18px_36px_-8px_rgba(74,67,0,0.16)] sm:px-8 sm:py-[30px]">
+                    <div className="space-y-4">
+                      <div className="space-y-2.5">
+                        <h3 className="text-[22px] font-bold text-[#1e1e24] sm:text-[24px]">
+                          RuangSetara Studio
+                        </h3>
+                        <p className="text-[14px] leading-[1.45] text-[#1e1e24]">
+                          Unggah video atau audio. Putar ulang dengan subtitle dan BISINDO.
+                        </p>
+                      </div>
+
+                      <ul className="space-y-[9px]">
+                        {studioBullets.map((item) => (
+                          <li key={item} className="flex items-center gap-2.5">
+                            {/* eslint-disable-next-line @next/next/no-img-element */}
+                            <img
+                              src="/images/landing/icon-chk.svg"
+                              alt=""
+                              aria-hidden="true"
+                              width={16}
+                              height={16}
+                              className="h-4 w-4 shrink-0"
+                            />
+                            <span className="text-[13px] font-medium text-[#1e1e24]">
+                              {item}
+                            </span>
+                          </li>
+                        ))}
+                      </ul>
+                    </div>
+
+                    <div className="pt-1">
+                      <Link
+                        href="/studio"
+                        className="inline-flex min-h-11 items-center justify-center rounded-full bg-white px-[22px] text-[13px] font-semibold text-[#1e1e24] shadow-[0_10px_22px_-4px_rgba(36,18,54,0.06),0_2px_6px_0_rgba(36,18,54,0.03)] transition-all duration-200 hover:-translate-y-0.5 hover:bg-[#fdf4ff]"
+                      >
+                        Buka Studio
+                      </Link>
+                    </div>
+                  </article>
+                </div>
+              </div>
+            </RevealOnScroll>
+          </div>
+        </section>
+
+        {/* Steps Section: Tiga Langkah Mudah untuk Memulai */}
+        <section id="aksesibilitas" className="bg-white">
+          <div className="mx-auto flex max-w-[1440px] flex-col items-center gap-9 px-5 pt-5 pb-16 sm:px-10 lg:px-20 lg:pb-[88px]">
+            <RevealOnScroll>
+              <h2 className="text-center text-[26px] font-bold tracking-[-0.01em] text-[#1e1e24] sm:text-[30px]">
+                Tiga Langkah Mudah untuk Memulai
+              </h2>
+            </RevealOnScroll>
+
+            <ol className="grid w-full gap-6 md:grid-cols-3">
+              {startSteps.map((step, index) => (
+                <li key={step.badge} className="h-full">
+                  <RevealOnScroll delayMs={index * 100} className="h-full">
+                    <div className="flex h-full flex-col items-start gap-3.5 rounded-[28px] border border-[#d6d0dc] bg-white p-7 shadow-[0_14px_30px_-10px_rgba(36,18,54,0.08)] transition-all duration-300 hover:-translate-y-1 hover:border-[#c89ae0] hover:shadow-[0_20px_36px_-10px_rgba(147,18,170,0.14)]">
+                      <span className="inline-flex items-center rounded-full bg-[#f8dcff] px-3.5 py-1.5 text-[10px] font-bold tracking-[0.04em] text-[#6f0d82]">
+                        {step.badge}
+                      </span>
+                      <h3 className="text-[18px] font-bold leading-snug text-[#1e1e24]">
+                        {step.title}
+                      </h3>
+                      <p className="text-[13px] leading-[1.55] text-[#6b6b76]">
+                        {step.description}
+                      </p>
+                    </div>
+                  </RevealOnScroll>
                 </li>
               ))}
             </ol>
           </div>
         </section>
 
-        {/* Section 3: Belajar Sesuai Kebutuhanmu (balanced 2x2 roles + full-width status strip) */}
-        <section
-          id="aksesibilitas"
-          className="mx-auto max-w-[1280px] px-4 py-12 sm:px-6 sm:py-16 lg:px-10 lg:py-20"
-        >
-          <div className="flex flex-col justify-between gap-4 md:flex-row md:items-end">
-            <div className="max-w-2xl space-y-2">
-              <h2 className="font-display text-3xl font-semibold tracking-tight text-[#333333] sm:text-4xl">
-                Belajar sesuai kebutuhanmu, di ruang yang sama
-              </h2>
-              <p className="text-sm leading-6 text-[#595959] sm:text-base">
-                RuangSetara tidak memisahkan akun berdasarkan status disabilitas dan tidak menggantikan sistem manajemen sekolah.
-              </p>
-            </div>
-            <ButtonLink href="/settings" variant="outline" size="sm">
-              Lihat preferensi tampilan
-            </ButtonLink>
-          </div>
-
-          {/* 2x2 balanced role grid */}
-          <div className="mt-8 grid gap-6 md:grid-cols-2">
-            {learningRoles.map((item) => (
-              <article
-                key={item.role}
-                className="flex flex-col justify-between gap-4 rounded-3xl border border-[#e3dce7] bg-[#f9f7fa] p-6 sm:p-7"
-              >
-                <div className="space-y-2.5">
-                  <div className="flex items-center justify-between gap-3">
-                    <h3 className="font-display text-xl font-semibold text-[#333333]">
-                      {item.role}
-                    </h3>
-                    <span className="font-display text-sm font-semibold text-[#9317a8]">
-                      {item.tag}
-                    </span>
-                  </div>
-                  <p className="text-sm leading-6 text-[#595959]">
-                    {item.benefit}
-                  </p>
-                </div>
-                <p className="border-t border-[#e3dce7] pt-3 text-xs font-semibold text-[#4b2854]">
-                  {item.highlight}
-                </p>
-              </article>
-            ))}
-          </div>
-
-          {/* Unified full-width transparency & status strip */}
-          <div className="mt-6 rounded-3xl border border-[#e6b9f0] bg-[#fdf4ff] p-6 sm:p-8 lg:rounded-[36px]">
-            <div className="grid gap-8 lg:grid-cols-12 lg:items-start">
-              <div className="space-y-3 lg:col-span-5">
-                <h3 className="font-display text-2xl font-semibold text-[#333333]">
-                  Status penerjemahan selalu terbuka
-                </h3>
-                <p className="text-sm leading-6 text-[#4b2854]">
-                  Setiap kondisi penerjemahan ditandai dengan teks dan ikon agar peserta selalu mengetahui keadaan sistem saat sesi berjalan.
-                </p>
-                <p className="border-t border-[#e6b9f0] pt-3 text-xs leading-5 text-[#4b2854]">
-                  RuangSetara memakai BISINDO untuk percakapan kelas dan materi terpilih, bukan SIBI dan bukan pengganti penuh juru bahasa isyarat profesional. Suara pertemuan langsung tidak direkam otomatis, dan unggahan Studio bersifat pribadi.
-                </p>
-              </div>
-
-              <div className="grid gap-4 sm:grid-cols-2 lg:col-span-7">
-                {LIVE_STATUS_LEGEND.map((item) => (
-                  <div
-                    key={item.label}
-                    className="space-y-1.5 rounded-2xl bg-white p-4"
+        {/* CTA Section (Figma 503:1141 + parallax decorative glows) */}
+        <section className="bg-white">
+          <div className="mx-auto max-w-[1440px] px-5 pb-16 sm:px-10 lg:px-20 lg:pb-[88px]">
+            <RevealOnScroll>
+              <div className="relative flex min-h-[300px] flex-col items-center justify-center overflow-hidden rounded-[32px] bg-[#9312aa] px-6 py-12 text-center shadow-[0_14px_34px_-4px_rgba(36,18,54,0.07),0_2px_6px_0_rgba(36,18,54,0.04)] sm:px-12 lg:min-h-[340px] lg:rounded-[36px]">
+                <div
+                  aria-hidden="true"
+                  className="pointer-events-none absolute inset-0 overflow-hidden select-none"
+                >
+                  <ParallaxLayer
+                    speed={-0.14}
+                    maxOffset={40}
+                    className="absolute -top-[140px] -left-[140px]"
                   >
-                    <StatusBadge tone={item.tone} label={item.label} />
-                    <p className="text-xs leading-5 text-[#595959]">
-                      {item.meaning}
-                    </p>
-                  </div>
-                ))}
-              </div>
-            </div>
-          </div>
-        </section>
+                    {/* eslint-disable-next-line @next/next/no-img-element */}
+                    <img
+                      src="/images/landing/cta-ellipse-1.svg"
+                      alt=""
+                      width={360}
+                      height={360}
+                      className="h-[420px] w-[420px] max-w-none"
+                    />
+                  </ParallaxLayer>
+                  <ParallaxLayer
+                    speed={0.14}
+                    maxOffset={40}
+                    className="absolute -right-[110px] -bottom-[140px]"
+                  >
+                    {/* eslint-disable-next-line @next/next/no-img-element */}
+                    <img
+                      src="/images/landing/cta-ellipse-2.svg"
+                      alt=""
+                      width={380}
+                      height={380}
+                      className="h-[440px] w-[440px] max-w-none"
+                    />
+                  </ParallaxLayer>
+                </div>
 
-        {/* Closing action band */}
-        <section className="mx-auto max-w-[1280px] px-4 pb-12 sm:px-6 sm:pb-16 lg:px-10 lg:pb-20">
-          <div className="flex flex-col items-start justify-between gap-6 rounded-3xl bg-[#f8d3ff] p-6 sm:p-10 md:flex-row md:items-center lg:rounded-[36px] lg:px-12 lg:py-11">
-            <div className="max-w-xl space-y-2">
-              <h2 className="font-display text-2xl font-semibold text-[#333333] sm:text-3xl">
-                Siap memulai sesi belajar yang lebih setara?
-              </h2>
-              <p className="text-sm leading-6 text-[#333333]">
-                Buat akun gratis untuk menjadwalkan pertemuan Live atau mengolah materi video dan audio pertama Anda di Studio.
-              </p>
-            </div>
-            <div className="flex flex-wrap gap-3">
-              <ButtonLink href="/register" variant="primary" size="lg">
-                Daftar Akun
-              </ButtonLink>
-              <ButtonLink href="/dashboard" variant="outline" size="lg">
-                Buka Beranda
-              </ButtonLink>
-            </div>
+                <div className="relative z-10 flex max-w-[680px] flex-col items-center gap-[18px]">
+                  <h2 className="text-[28px] font-extrabold leading-[1.18] tracking-[-0.015em] text-white sm:text-[34px] lg:text-[40px]">
+                    Wujudkan kelas yang lebih inklusif
+                  </h2>
+                  <p className="max-w-[500px] text-[14px] leading-[1.55] text-[#f8dcff] sm:text-[15px]">
+                    Mulai sesi RuangSetara Live atau olah materi di Studio dengan subtitle otomatis dan pendamping BISINDO.
+                  </p>
+                  <div className="flex flex-wrap items-center justify-center gap-3.5 pt-1">
+                    <Link
+                      href="/register"
+                      className="inline-flex min-h-12 items-center justify-center rounded-full bg-[#fdfb95] px-7 text-[14px] font-bold text-[#1e1e24] shadow-[0_10px_22px_-4px_rgba(36,18,54,0.08)] transition-all duration-200 hover:-translate-y-0.5 hover:bg-[#fbf772]"
+                    >
+                      Mulai sekarang
+                    </Link>
+                    <a
+                      href="#aksesibilitas"
+                      className="inline-flex min-h-12 items-center justify-center rounded-full bg-white px-7 text-[14px] font-semibold text-[#1e1e24] shadow-[0_10px_22px_-4px_rgba(36,18,54,0.08)] transition-all duration-200 hover:-translate-y-0.5 hover:bg-[#fdf4ff]"
+                    >
+                      Pelajari cara kerja
+                    </a>
+                  </div>
+                </div>
+              </div>
+            </RevealOnScroll>
           </div>
         </section>
       </main>
 
-      <footer className="border-t border-[#e3dce7] bg-white">
-        <div className="mx-auto flex max-w-[1280px] flex-col gap-4 px-4 py-8 sm:flex-row sm:items-center sm:justify-between sm:px-6 lg:px-10">
-          <div className="space-y-1">
-            <p className="font-display text-lg font-semibold text-[#9317a8]">
-              RuangSetara
-            </p>
-            <p className="text-xs text-[#595959]">
-              Pembelajaran daring inklusif dengan subtitle Bahasa Indonesia dan avatar 3D BISINDO.
-            </p>
+      {/* Footer (Figma 503:1153) */}
+      <footer className="bg-[#faf8fc]">
+        <div className="mx-auto flex max-w-[1440px] flex-col gap-9 px-5 pt-14 pb-10 sm:px-10 lg:px-20 lg:pt-16">
+          <div className="grid gap-10 md:grid-cols-2 lg:grid-cols-[minmax(0,360px)_1fr_1fr_1fr] lg:gap-16">
+            <div className="flex flex-col items-start gap-3.5">
+              <Link
+                href="/"
+                className="inline-flex items-center gap-2.5 rounded-xl"
+              >
+                {/* eslint-disable-next-line @next/next/no-img-element */}
+                <img
+                  src="/images/landing/icon-f-logo.svg"
+                  alt=""
+                  aria-hidden="true"
+                  width={32}
+                  height={32}
+                  className="h-8 w-8 shrink-0"
+                />
+                <span className="text-[17px] font-bold text-[#1e1e24]">
+                  RuangSetara
+                </span>
+              </Link>
+              <p className="text-[13px] leading-[1.55] text-[#6b6b76]">
+                Platform belajar inklusif dengan subtitle Bahasa Indonesia otomatis dan visual BISINDO untuk kelas langsung maupun materi rekaman.
+              </p>
+            </div>
+
+            <div className="flex flex-col gap-3">
+              <p className="text-[11px] font-bold tracking-[0.04em] text-[#9312aa]">
+                PRODUK
+              </p>
+              <ul className="space-y-2.5 text-[13px] text-[#6b6b76]">
+                <li>
+                  <Link href="/live" className="hover:text-[#9312aa]">
+                    RuangSetara Live
+                  </Link>
+                </li>
+                <li>
+                  <Link href="/studio" className="hover:text-[#9312aa]">
+                    RuangSetara Studio
+                  </Link>
+                </li>
+                <li>
+                  <a href="#aksesibilitas" className="hover:text-[#9312aa]">
+                    Cara Kerja
+                  </a>
+                </li>
+                <li>
+                  <Link href="/dashboard" className="hover:text-[#9312aa]">
+                    Beranda Aplikasi
+                  </Link>
+                </li>
+              </ul>
+            </div>
+
+            <div className="flex flex-col gap-3">
+              <p className="text-[11px] font-bold tracking-[0.04em] text-[#9312aa]">
+                BANTUAN
+              </p>
+              <ul className="space-y-2.5 text-[13px] text-[#6b6b76]">
+                <li>
+                  <a href="#tentang-kami" className="hover:text-[#9312aa]">
+                    Tentang RuangSetara
+                  </a>
+                </li>
+                <li>
+                  <a href="#fitur" className="hover:text-[#9312aa]">
+                    Mode Belajar
+                  </a>
+                </li>
+                <li>
+                  <Link href="/settings" className="hover:text-[#9312aa]">
+                    Pengaturan Aksesibilitas
+                  </Link>
+                </li>
+                <li>
+                  <Link href="/login" className="hover:text-[#9312aa]">
+                    Masuk Akun
+                  </Link>
+                </li>
+              </ul>
+            </div>
+
+            <div className="flex flex-col gap-3">
+              <p className="text-[11px] font-bold tracking-[0.04em] text-[#9312aa]">
+                KONTAK &amp; PRIVASI
+              </p>
+              <ul className="space-y-2.5 text-[13px] text-[#6b6b76]">
+                <li>
+                  <a
+                    href="mailto:halo@ruangsetara.id"
+                    className="hover:text-[#9312aa]"
+                  >
+                    halo@ruangsetara.id
+                  </a>
+                </li>
+                <li className="text-[12px] leading-[1.5] text-[#6b6b76]">
+                  Pertemuan langsung tidak direkam otomatis. Unggahan Studio disimpan pribadi untuk pemilik akun.
+                </li>
+              </ul>
+            </div>
           </div>
-          <nav
-            aria-label="Tautan bawah"
-            className="flex flex-wrap items-center gap-x-5 gap-y-2 text-xs font-semibold text-[#595959]"
-          >
-            <Link href="/dashboard" className="py-1 hover:text-[#9317a8]">
-              Beranda
-            </Link>
-            <Link href="/live" className="py-1 hover:text-[#9317a8]">
-              Live
-            </Link>
-            <Link href="/studio" className="py-1 hover:text-[#9317a8]">
-              Studio
-            </Link>
-            <Link href="/settings" className="py-1 hover:text-[#9317a8]">
-              Pengaturan
-            </Link>
-            <Link href="/login" className="py-1 hover:text-[#9317a8]">
-              Masuk
-            </Link>
-          </nav>
+
+          <div className="h-px w-full bg-[#eae4f0]" />
+
+          <div className="flex flex-col items-start justify-between gap-2 text-[12px] text-[#6b6b76] sm:flex-row sm:items-center">
+            <p>© 2026 RuangSetara. Hak cipta dilindungi.</p>
+            <p>Dibuat untuk akses belajar yang lebih setara.</p>
+          </div>
         </div>
       </footer>
     </div>

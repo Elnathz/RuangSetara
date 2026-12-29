@@ -1,22 +1,17 @@
 "use client"
 
+import Image from "next/image"
 import Link from "next/link"
 import { useRouter } from "next/navigation"
 import { useEffect, useRef, useState, useSyncExternalStore } from "react"
 import {
-  AccessibilityIcon,
   Alert,
   Button,
-  ButtonLink,
-  CalendarIcon,
   CameraOffIcon,
-  Card,
   ErrorState,
   MicIcon,
   MicOffIcon,
   RefreshIcon,
-  StatusBadge,
-  UsersIcon,
   VideoLiveIcon,
 } from "@/components/ui"
 import {
@@ -24,8 +19,10 @@ import {
   getServerPreferencesSnapshot,
   saveLocalPreferences,
   subscribePreferences,
+  type AvatarCharacterOption,
 } from "@/features/auth/accessibility-preferences"
 import {
+  getLearningContextMeta,
   resolveFixtureMeetingByCode,
   type ResolvedMeetingPreview,
 } from "@/features/live/contracts"
@@ -36,6 +33,16 @@ import {
 
 export interface PrejoinViewProps {
   code: string
+}
+
+function getInitials(name: string): string {
+  const parts = name
+    .trim()
+    .split(/\s+/)
+    .filter(Boolean)
+  if (parts.length === 0) return "RS"
+  if (parts.length === 1) return parts[0].slice(0, 2).toUpperCase()
+  return `${parts[0][0]}${parts[1][0]}`.toUpperCase()
 }
 
 export function PrejoinView({ code }: PrejoinViewProps) {
@@ -61,9 +68,15 @@ export function PrejoinView({ code }: PrejoinViewProps) {
     videoEl.srcObject = media.cameraStream
   }, [media.cameraStream])
 
-  function handlePreferenceToggle(key: "avatarEnabled" | "captionsEnabled") {
+  function updatePreferences(
+    patch: Partial<{
+      avatarEnabled: boolean
+      captionsEnabled: boolean
+      preferredAvatar: AvatarCharacterOption
+    }>
+  ) {
     setPrefError(null)
-    const next = { ...prefs, [key]: !prefs[key] }
+    const next = { ...prefs, ...patch }
     const saved = saveLocalPreferences(next)
     if (!saved) {
       setPrefError(
@@ -93,48 +106,93 @@ export function PrejoinView({ code }: PrejoinViewProps) {
   }
 
   const canEnter = meeting.availability === "active"
-  const joinLabel =
-    media.cameraEnabled || media.micEnabled
-      ? "Gabung Pertemuan"
-      : "Gabung Tanpa Kamera dan Mikrofon"
+  const contextMeta = getLearningContextMeta(meeting.contextId)
+  const displayName = prefs.displayName || "Pengguna Contoh"
+  const initials = getInitials(displayName)
+  const avatarCharacterLabel =
+    prefs.preferredAvatar === "character_2" ? "Wanita" : "Pria"
+  const captionSizeLabel = prefs.captionSize === "large" ? "Besar" : "Normal"
+
+  const statusPillMeta =
+    meeting.availability === "active"
+      ? {
+          dotClass: "bg-[#16a34a]",
+          textClass: "text-[#166534]",
+          label: `SESI AKTIF · ${meeting.participantCount}/${meeting.maxParticipants} PESERTA`,
+        }
+      : meeting.availability === "waiting_host"
+        ? {
+            dotClass: "bg-[#d97706]",
+            textClass: "text-[#92400e]",
+            label: "MENUNGGU HOST MEMULAI",
+          }
+        : meeting.availability === "full"
+          ? {
+              dotClass: "bg-[#dc2626]",
+              textClass: "text-[#b91c1c]",
+              label: `RUANG PENUH · ${meeting.maxParticipants}/${meeting.maxParticipants} PESERTA`,
+            }
+          : {
+              dotClass: "bg-[#dc2626]",
+              textClass: "text-[#b91c1c]",
+              label: "SESI TELAH BERAKHIR",
+            }
+
+  const previewStatusText = `${media.cameraEnabled ? "Kamera aktif" : "Kamera mati"} · ${media.micEnabled ? "Mikrofon aktif" : "Mikrofon mati"}`
 
   return (
-    <div className="min-h-screen bg-[#f9f7fa] text-[#333333]">
-      <header className="sticky top-0 z-30 border-b border-[#e3dce7] bg-white">
-        <div className="mx-auto flex min-h-18 max-w-6xl items-center justify-between gap-4 px-4 py-3 sm:px-6 lg:px-8">
-          <div className="flex items-center gap-4">
+    <div className="min-h-screen bg-[#f8f6fb] text-[#1e1e24]">
+      {/* Topbar matching Figma 497:959 */}
+      <header className="sticky top-0 z-30 border-b border-[#ece7f2] bg-white">
+        <div className="mx-auto flex h-[72px] max-w-[1280px] items-center justify-between gap-4 px-4 sm:px-8">
+          <div className="flex items-center gap-3">
             <Link
               href="/dashboard"
-              className="font-display text-2xl font-semibold tracking-[-0.01em] text-[#9317a8] hover:text-[#7b128e]"
+              className="inline-flex items-center gap-2.5 rounded-xl focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#9312aa]"
             >
-              RuangSetara
+              <Image
+                src="/images/live/icon-logo.svg"
+                alt=""
+                width={30}
+                height={30}
+                className="h-[30px] w-[30px] shrink-0"
+              />
+              <span className="font-display text-[18px] font-bold tracking-[-0.02em] text-[#9312aa]">
+                RuangSetara
+              </span>
             </Link>
-            <span className="hidden text-xs font-semibold text-[#595959] sm:inline">
-              Ruang Persiapan Pertemuan
+            <span className="hidden h-4 w-px bg-[#e4dceb] sm:inline-block" aria-hidden="true" />
+            <span className="hidden text-[13px] font-medium text-[#6b6b76] sm:inline">
+              Ruang Persiapan
             </span>
           </div>
 
-          <div className="flex items-center gap-2">
-            <ButtonLink href="/live" variant="ghost" size="sm">
-              Kembali ke Live
-            </ButtonLink>
-            <ButtonLink href="/settings" variant="outline" size="sm">
+          <div className="flex items-center gap-3">
+            <Link
+              href="/settings"
+              className="hidden min-h-10 items-center rounded-full border border-[#eae4f0] bg-[#faf8fc] px-3.5 text-[13px] font-semibold text-[#1e1e24] transition-colors hover:bg-[#f8dcff] hover:text-[#6f0d82] sm:inline-flex"
+            >
               Pengaturan
-            </ButtonLink>
+            </Link>
+            <div className="flex items-center gap-2.5">
+              <span className="hidden max-w-[180px] truncate text-[13px] font-semibold text-[#1e1e24] md:inline">
+                {displayName}
+              </span>
+              <span
+                aria-hidden="true"
+                className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-[#9312aa] text-[13px] font-bold text-white"
+              >
+                {initials}
+              </span>
+            </div>
           </div>
         </div>
       </header>
 
       <main
         id="konten-utama"
-        className="mx-auto max-w-6xl space-y-6 px-4 py-6 sm:px-6 sm:py-8 lg:px-8"
+        className="mx-auto max-w-[1160px] px-4 py-7 sm:px-6 sm:py-10 lg:py-12"
       >
-        <Alert
-          tone="info"
-          title="Ruang persiapan perangkat (WBS S1-19)"
-          description="Uji kamera dan mikrofon memakai perangkat asli browser Anda. Verifikasi kode sesi server dan koneksi LiveKit dihubungkan pada S1-14 dan S2-06."
-        />
-
         {meeting.availability === "invalid" ? (
           <ErrorState
             title="Kode pertemuan tidak valid"
@@ -143,323 +201,398 @@ export function PrejoinView({ code }: PrejoinViewProps) {
             retryLabel="Masukkan Kode Lain"
           />
         ) : (
-          <div className="grid gap-6 lg:grid-cols-12">
-            {/* Left: Real browser camera preview & device selectors */}
+          <div className="grid items-start gap-7 lg:grid-cols-[minmax(0,1fr)_408px] lg:gap-10">
+            {/* Left: Dark camera preview stage & device controls */}
             <section
               aria-label="Pratinjau kamera dan mikrofon"
-              className="space-y-4 lg:col-span-7"
+              className="space-y-4"
             >
-              <Card padding="md" radius="large" className="space-y-4">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <h1 className="font-display text-2xl font-semibold text-[#333333]">
-                    {meeting.title}
-                  </h1>
-                  <StatusBadge
-                    tone={
-                      meeting.availability === "active"
-                        ? "active"
-                        : meeting.availability === "waiting_host"
-                          ? "waiting"
-                          : "error"
-                    }
-                    label={
-                      meeting.availability === "active"
-                        ? "Sesi aktif"
-                        : meeting.availability === "waiting_host"
-                          ? "Menunggu host"
-                          : meeting.availability === "full"
-                            ? "Ruang penuh"
-                            : "Sesi berakhir"
-                    }
+              <div className="relative flex min-h-[340px] w-full flex-col justify-between overflow-hidden rounded-[24px] bg-[#1b1822] p-4 text-white shadow-[0_18px_40px_rgba(27,24,34,0.14)] sm:min-h-[420px] sm:p-5 lg:min-h-[460px]">
+                {media.cameraEnabled && media.cameraStream ? (
+                  <video
+                    ref={videoRef}
+                    autoPlay
+                    playsInline
+                    muted
+                    className="absolute inset-0 h-full w-full scale-x-[-1] object-cover"
                   />
-                </div>
+                ) : null}
 
-                {/* Camera viewport */}
-                <div className="relative aspect-video w-full overflow-hidden rounded-2xl bg-[#26202b] text-white">
-                  {media.cameraEnabled && media.cameraStream ? (
-                    <video
-                      ref={videoRef}
-                      autoPlay
-                      playsInline
-                      muted
-                      className="h-full w-full scale-x-[-1] object-cover"
+                {/* Top status overlay pills in normal flow so they never collide with avatar on 390px */}
+                <div className="relative z-10 flex flex-wrap items-center justify-between gap-2">
+                  <span className="inline-flex max-w-full items-center gap-2 rounded-full bg-[#262130]/92 px-3 py-1.5 text-[11px] font-semibold text-white backdrop-blur-sm sm:text-[12px]">
+                    <span
+                      aria-hidden="true"
+                      className={[
+                        "h-2 w-2 shrink-0 rounded-full",
+                        media.cameraEnabled || media.micEnabled
+                          ? "bg-[#22c55e]"
+                          : "bg-[#d4ccd9]",
+                      ].join(" ")}
                     />
-                  ) : (
-                    <div className="flex h-full w-full flex-col items-center justify-center gap-3 p-6 text-center">
-                      <span
-                        aria-hidden="true"
-                        className="flex h-16 w-16 items-center justify-center rounded-full bg-[#3f314a] font-display text-xl font-semibold text-white"
-                      >
-                        RS
-                      </span>
-                      <div className="space-y-1">
-                        <p className="text-sm font-semibold text-white">
-                          Kamera belum aktif
-                        </p>
-                        <p className="max-w-sm text-xs leading-relaxed text-[#e3dce7]">
-                          Anda dapat menyalakan kamera sekarang untuk uji tampilan, atau tetap masuk ke sesi tanpa kamera.
-                        </p>
-                      </div>
-                    </div>
-                  )}
+                    <span className="truncate">{previewStatusText}</span>
+                  </span>
 
-                  <div className="absolute bottom-3 left-3 flex flex-wrap gap-2">
-                    <span className="rounded-full bg-[#1a141f]/85 px-3 py-1 text-xs font-semibold text-white">
-                      {media.micEnabled ? "Mikrofon aktif" : "Mikrofon mati"}
-                    </span>
-                    <span className="rounded-full bg-[#1a141f]/85 px-3 py-1 text-xs font-semibold text-white">
-                      {media.cameraEnabled ? "Kamera aktif" : "Kamera mati"}
-                    </span>
-                  </div>
+                  <span className="max-w-[160px] truncate rounded-full bg-[#262130]/92 px-3 py-1.5 text-[11px] font-medium text-[#e9e3ef] backdrop-blur-sm sm:text-[12px]">
+                    {displayName}
+                  </span>
                 </div>
 
-                {/* Primary device toggle buttons */}
-                <div className="flex flex-wrap items-center gap-3">
-                  <Button
-                    variant={media.micEnabled ? "primary" : "outline"}
-                    onClick={() => void media.toggleMic()}
+                {/* Center fallback avatar (hidden when camera stream active) */}
+                {!(media.cameraEnabled && media.cameraStream) ? (
+                  <div className="relative z-10 my-5 flex flex-col items-center justify-center gap-3.5 px-2 text-center">
+                    <span
+                      aria-hidden="true"
+                      className="flex h-20 w-20 items-center justify-center rounded-full bg-[#9312aa] font-display text-[28px] font-bold text-white shadow-[0_12px_32px_rgba(147,18,170,0.35)] sm:h-28 sm:w-28 sm:text-[36px]"
+                    >
+                      {initials}
+                    </span>
+                    <div className="space-y-1">
+                      <p className="text-[14px] font-semibold text-white sm:text-[15px]">
+                        Kamera sedang dimatikan
+                      </p>
+                      <p className="max-w-xs text-[12px] leading-relaxed text-[#d4ccd9]">
+                        Nyalakan kamera untuk memeriksa tampilan, atau langsung bergabung tanpa kamera dan mikrofon.
+                      </p>
+                    </div>
+                  </div>
+                ) : (
+                  <div className="flex-1" />
+                )}
+
+                {/* Bottom centered round mic & camera toggles */}
+                <div className="relative z-10 flex items-center justify-center gap-4 pt-1">
+                  <button
+                    type="button"
                     aria-pressed={media.micEnabled}
-                    loading={media.permissionState === "requesting"}
-                    loadingLabel="Meminta izin..."
+                    aria-label={
+                      media.micEnabled ? "Matikan mikrofon" : "Nyalakan mikrofon"
+                    }
+                    disabled={media.permissionState === "requesting"}
+                    onClick={() => void media.toggleMic()}
+                    className={[
+                      "flex h-[52px] w-[52px] items-center justify-center rounded-full transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#f8dcff] focus-visible:ring-offset-2 focus-visible:ring-offset-[#1b1822]",
+                      media.micEnabled
+                        ? "bg-[#9312aa] text-white hover:bg-[#7b0f8f]"
+                        : "bg-white text-[#1e1e24] hover:bg-[#f4eff6]",
+                    ].join(" ")}
                   >
                     {media.micEnabled ? (
-                      <MicIcon className="h-4 w-4" />
+                      <MicIcon className="h-5 w-5" />
                     ) : (
-                      <MicOffIcon className="h-4 w-4" />
+                      <MicOffIcon className="h-5 w-5" />
                     )}
-                    <span>{media.micEnabled ? "Matikan Mikrofon" : "Uji Mikrofon"}</span>
-                  </Button>
+                  </button>
 
-                  <Button
-                    variant={media.cameraEnabled ? "primary" : "outline"}
-                    onClick={() => void media.toggleCamera()}
+                  <button
+                    type="button"
                     aria-pressed={media.cameraEnabled}
-                    loading={media.permissionState === "requesting"}
-                    loadingLabel="Meminta izin..."
+                    aria-label={
+                      media.cameraEnabled ? "Matikan kamera" : "Nyalakan kamera"
+                    }
+                    disabled={media.permissionState === "requesting"}
+                    onClick={() => void media.toggleCamera()}
+                    className={[
+                      "flex h-[52px] w-[52px] items-center justify-center rounded-full transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#f8dcff] focus-visible:ring-offset-2 focus-visible:ring-offset-[#1b1822]",
+                      media.cameraEnabled
+                        ? "bg-[#9312aa] text-white hover:bg-[#7b0f8f]"
+                        : "bg-white text-[#1e1e24] hover:bg-[#f4eff6]",
+                    ].join(" ")}
                   >
                     {media.cameraEnabled ? (
-                      <VideoLiveIcon className="h-4 w-4" />
+                      <VideoLiveIcon className="h-5 w-5" />
                     ) : (
-                      <CameraOffIcon className="h-4 w-4" />
+                      <CameraOffIcon className="h-5 w-5" />
                     )}
-                    <span>{media.cameraEnabled ? "Matikan Kamera" : "Uji Kamera"}</span>
-                  </Button>
+                  </button>
+                </div>
+              </div>
+
+              {media.permissionMessage ? (
+                <Alert
+                  tone="warning"
+                  title={
+                    media.permissionState === "denied"
+                      ? "Izin perangkat ditolak"
+                      : "Perangkat media tidak tersedia"
+                  }
+                  description={media.permissionMessage}
+                />
+              ) : null}
+
+              {/* Device selectors card */}
+              <div className="grid gap-3 rounded-[18px] border border-[#eae4f0] bg-white p-4 sm:grid-cols-2">
+                <div className="space-y-1.5">
+                  <label
+                    htmlFor="prejoin-camera-select"
+                    className="block text-[12px] font-semibold text-[#1e1e24]"
+                  >
+                    Kamera
+                  </label>
+                  <select
+                    id="prejoin-camera-select"
+                    value={media.selectedCameraId}
+                    onChange={(event) => void media.changeCamera(event.target.value)}
+                    disabled={media.cameras.length === 0}
+                    className="min-h-11 w-full rounded-[12px] border border-[#e3dce7] bg-[#faf8fc] px-3 text-[13px] text-[#1e1e24] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#9312aa] disabled:text-[#6b6b76]"
+                  >
+                    {media.cameras.length === 0 ? (
+                      <option value="">Belum ada kamera terdeteksi</option>
+                    ) : (
+                      media.cameras.map((cam) => (
+                        <option key={cam.deviceId} value={cam.deviceId}>
+                          {cam.label}
+                        </option>
+                      ))
+                    )}
+                  </select>
                 </div>
 
-                {media.permissionMessage ? (
-                  <Alert
-                    tone="warning"
-                    title={
-                      media.permissionState === "denied"
-                        ? "Izin perangkat ditolak"
-                        : "Perangkat media tidak tersedia"
-                    }
-                    description={media.permissionMessage}
-                  />
-                ) : null}
-
-                {/* Device pickers */}
-                <div className="grid gap-4 border-t border-[#ece6ef] pt-4 sm:grid-cols-2">
-                  <div className="space-y-1.5">
-                    <label
-                      htmlFor="prejoin-camera-select"
-                      className="block text-xs font-semibold text-[#333333]"
-                    >
-                      Pilih kamera
-                    </label>
-                    <select
-                      id="prejoin-camera-select"
-                      value={media.selectedCameraId}
-                      onChange={(event) => void media.changeCamera(event.target.value)}
-                      disabled={media.cameras.length === 0}
-                      className="min-h-11 w-full rounded-xl border border-[#d8d0dc] bg-white px-3 text-sm text-[#333333] disabled:bg-[#f4eff6] disabled:text-[#595959]"
-                    >
-                      {media.cameras.length === 0 ? (
-                        <option value="">Belum ada kamera terdeteksi</option>
-                      ) : (
-                        media.cameras.map((cam) => (
-                          <option key={cam.deviceId} value={cam.deviceId}>
-                            {cam.label}
-                          </option>
-                        ))
-                      )}
-                    </select>
-                  </div>
-
-                  <div className="space-y-1.5">
-                    <label
-                      htmlFor="prejoin-mic-select"
-                      className="block text-xs font-semibold text-[#333333]"
-                    >
-                      Pilih mikrofon
-                    </label>
-                    <select
-                      id="prejoin-mic-select"
-                      value={media.selectedMicId}
-                      onChange={(event) => void media.changeMic(event.target.value)}
-                      disabled={media.mics.length === 0}
-                      className="min-h-11 w-full rounded-xl border border-[#d8d0dc] bg-white px-3 text-sm text-[#333333] disabled:bg-[#f4eff6] disabled:text-[#595959]"
-                    >
-                      {media.mics.length === 0 ? (
-                        <option value="">Belum ada mikrofon terdeteksi</option>
-                      ) : (
-                        media.mics.map((mic) => (
-                          <option key={mic.deviceId} value={mic.deviceId}>
-                            {mic.label}
-                          </option>
-                        ))
-                      )}
-                    </select>
-                  </div>
+                <div className="space-y-1.5">
+                  <label
+                    htmlFor="prejoin-mic-select"
+                    className="block text-[12px] font-semibold text-[#1e1e24]"
+                  >
+                    Mikrofon
+                  </label>
+                  <select
+                    id="prejoin-mic-select"
+                    value={media.selectedMicId}
+                    onChange={(event) => void media.changeMic(event.target.value)}
+                    disabled={media.mics.length === 0}
+                    className="min-h-11 w-full rounded-[12px] border border-[#e3dce7] bg-[#faf8fc] px-3 text-[13px] text-[#1e1e24] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#9312aa] disabled:text-[#6b6b76]"
+                  >
+                    {media.mics.length === 0 ? (
+                      <option value="">Belum ada mikrofon terdeteksi</option>
+                    ) : (
+                      media.mics.map((mic) => (
+                        <option key={mic.deviceId} value={mic.deviceId}>
+                          {mic.label}
+                        </option>
+                      ))
+                    )}
+                  </select>
                 </div>
-              </Card>
+              </div>
             </section>
 
-            {/* Right: Session info, accessibility defaults & join CTA */}
-            <aside aria-label="Ringkasan pertemuan dan aksesibilitas" className="space-y-4 lg:col-span-5">
-              <Card padding="md" radius="large" className="space-y-4">
-                <div className="space-y-2">
-                  <h2 className="font-display text-xl font-semibold text-[#333333]">
-                    Ringkasan sesi
-                  </h2>
-                  <dl className="space-y-2 text-sm text-[#595959]">
-                    <div className="flex items-center justify-between gap-2">
-                      <dt className="font-medium">Kode sesi</dt>
-                      <dd>
-                        <code className="rounded bg-[#f4eff6] px-2 py-0.5 text-xs font-semibold text-[#333333]">
-                          {meeting.code}
-                        </code>
-                      </dd>
-                    </div>
-                    <div className="flex items-center justify-between gap-2">
-                      <dt className="flex items-center gap-1.5 font-medium">
-                        <CalendarIcon className="h-4 w-4" />
-                        <span>Jadwal</span>
-                      </dt>
-                      <dd className="text-right text-xs font-semibold text-[#333333]">
-                        {meeting.scheduleLabel}
-                      </dd>
-                    </div>
-                    <div className="flex items-center justify-between gap-2">
-                      <dt className="flex items-center gap-1.5 font-medium">
-                        <UsersIcon className="h-4 w-4" />
-                        <span>Kapasitas</span>
-                      </dt>
-                      <dd className="text-xs font-semibold text-[#333333]">
-                        {meeting.participantCount}/{meeting.maxParticipants} peserta
-                      </dd>
-                    </div>
-                  </dl>
+            {/* Right: Join summary & personal accessibility settings */}
+            <aside
+              aria-label="Ringkasan pertemuan dan aksesibilitas"
+              className="space-y-5"
+            >
+              <div className="space-y-3">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span
+                    className={[
+                      "inline-flex items-center gap-2 rounded-full border border-[#eae4f0] bg-white px-3 py-1.5 text-[11px] font-bold tracking-[0.04em]",
+                      statusPillMeta.textClass,
+                    ].join(" ")}
+                  >
+                    <span
+                      aria-hidden="true"
+                      className={`h-2 w-2 rounded-full ${statusPillMeta.dotClass}`}
+                    />
+                    <span>{statusPillMeta.label}</span>
+                  </span>
+
+                  <span
+                    title={contextMeta.label}
+                    className="inline-flex items-center rounded-full bg-[#f8dcff] px-3 py-1.5 text-[11px] font-bold text-[#6f0d82]"
+                  >
+                    Topik: {contextMeta.shortLabel}
+                  </span>
                 </div>
 
-                {meeting.availability === "waiting_host" ? (
-                  <Alert
-                    tone="warning"
-                    title="Pertemuan belum dimulai"
-                    description="Host belum membuka ruang sesi ini. Anda dapat menunggu dan memeriksa ulang status, atau kembali ke beranda."
-                  />
-                ) : null}
+                <h1 className="font-display text-[26px] font-bold leading-[1.2] tracking-[-0.02em] text-[#1e1e24] sm:text-[30px]">
+                  {meeting.title}
+                </h1>
 
-                {meeting.availability === "full" ? (
-                  <Alert
-                    tone="error"
-                    title="Ruang pertemuan penuh (10/10)"
-                    description="Batas maksimal 10 peserta bersamaan termasuk host telah tercapai. Hubungi host atau coba lagi jika ada peserta yang keluar."
-                  />
-                ) : null}
-
-                {meeting.availability === "ended" ||
-                meeting.availability === "cancelled" ? (
-                  <Alert
-                    tone="error"
-                    title="Pertemuan telah berakhir"
-                    description="Tautan pertemuan yang sudah selesai atau dibatalkan tidak dapat dimasuki kembali."
-                  />
-                ) : null}
-
-                {recheckNotice ? (
-                  <Alert
-                    tone="info"
-                    title="Pemeriksaan status"
-                    description={recheckNotice}
-                  />
-                ) : null}
-
-                <div className="space-y-2.5 pt-1">
-                  {canEnter ? (
-                    <Button
-                      variant="primary"
-                      size="lg"
-                      fullWidth
-                      onClick={handleJoinMeeting}
-                    >
-                      {joinLabel}
-                    </Button>
-                  ) : (
-                    <Button
-                      variant="outline"
-                      size="lg"
-                      fullWidth
-                      onClick={handleRecheckAvailability}
-                    >
-                      <RefreshIcon className="h-4 w-4" />
-                      <span>Periksa Ulang Status</span>
-                    </Button>
-                  )}
-
-                  <ButtonLink href="/dashboard" variant="ghost" size="sm" fullWidth>
-                    Kembali ke Beranda
-                  </ButtonLink>
-                </div>
-              </Card>
-
-              <Card tone="tinted" padding="md" className="space-y-3">
-                <div className="flex items-center gap-2 text-sm font-semibold text-[#7b128e]">
-                  <AccessibilityIcon className="h-4 w-4" />
-                  <span>Preferensi pribadi saat masuk</span>
-                </div>
-                <p className="text-xs leading-relaxed text-[#4b2854]">
-                  Pengaturan ini hanya memengaruhi layar Anda dan dapat diubah kapan saja selama sesi berlangsung.
+                <p className="text-[13px] leading-relaxed text-[#6b6b76]">
+                  {meeting.hostName} · Kode{" "}
+                  <code className="rounded bg-[#efe9f5] px-1.5 py-0.5 font-semibold text-[#1e1e24]">
+                    {meeting.code}
+                  </code>{" "}
+                  · {meeting.scheduleLabel}
                 </p>
+              </div>
 
-                <div className="space-y-2">
-                  <label
-                    htmlFor="prejoin-toggle-avatar"
-                    className="flex min-h-11 items-center gap-3 rounded-xl border border-[#e6b9f0] bg-white px-3 py-2"
-                  >
-                    <input
-                      id="prejoin-toggle-avatar"
-                      type="checkbox"
-                      checked={prefs.avatarEnabled}
-                      onChange={() => handlePreferenceToggle("avatarEnabled")}
-                      className="h-5 w-5 shrink-0 accent-[#9317a8]"
-                    />
-                    <span className="text-xs font-semibold text-[#333333]">
-                      Tampilkan avatar 3D BISINDO
-                    </span>
-                  </label>
+              {meeting.availability === "waiting_host" ? (
+                <Alert
+                  tone="warning"
+                  title="Pertemuan belum dimulai"
+                  description="Host belum membuka ruang sesi ini. Anda dapat menunggu dan memeriksa ulang status, atau kembali ke daftar jadwal."
+                />
+              ) : null}
 
-                  <label
-                    htmlFor="prejoin-toggle-captions"
-                    className="flex min-h-11 items-center gap-3 rounded-xl border border-[#e6b9f0] bg-white px-3 py-2"
+              {meeting.availability === "full" ? (
+                <Alert
+                  tone="error"
+                  title="Ruang pertemuan penuh (10/10)"
+                  description="Batas maksimal 10 peserta bersamaan termasuk host telah tercapai. Hubungi host atau coba lagi jika ada peserta yang keluar."
+                />
+              ) : null}
+
+              {meeting.availability === "ended" ||
+              meeting.availability === "cancelled" ? (
+                <Alert
+                  tone="error"
+                  title="Pertemuan telah berakhir"
+                  description="Tautan pertemuan yang sudah selesai atau dibatalkan tidak dapat dimasuki kembali."
+                />
+              ) : null}
+
+              {recheckNotice ? (
+                <Alert
+                  tone="info"
+                  title="Pemeriksaan status"
+                  description={recheckNotice}
+                />
+              ) : null}
+
+              {/* Personal accessibility card matching Figma 497:959 */}
+              <div className="space-y-3 rounded-[20px] border border-[#eae4f0] bg-white p-5">
+                <div className="space-y-1">
+                  <p className="text-[11px] font-bold uppercase tracking-[0.06em] text-[#6b6b76]">
+                    Tampilan Aksesibilitas Pribadi
+                  </p>
+                  <p className="text-[12px] leading-relaxed text-[#6b6b76]">
+                    Hanya berlaku di layar Anda dan bisa diubah kapan saja selama kelas berlangsung.
+                  </p>
+                </div>
+
+                <div className="space-y-2.5">
+                  <button
+                    type="button"
+                    aria-pressed={prefs.avatarEnabled}
+                    onClick={() =>
+                      updatePreferences({ avatarEnabled: !prefs.avatarEnabled })
+                    }
+                    className="flex min-h-12 w-full items-center justify-between gap-3 rounded-[14px] border border-[#ece7f2] bg-[#faf8fc] px-3.5 py-2.5 text-left transition-colors hover:border-[#d8b4e2] hover:bg-[#fdf4ff]"
                   >
-                    <input
-                      id="prejoin-toggle-captions"
-                      type="checkbox"
-                      checked={prefs.captionsEnabled}
-                      onChange={() => handlePreferenceToggle("captionsEnabled")}
-                      className="h-5 w-5 shrink-0 accent-[#9317a8]"
-                    />
-                    <span className="text-xs font-semibold text-[#333333]">
-                      Tampilkan subtitle bahasa Indonesia
+                    <span className="text-[13px] font-semibold text-[#1e1e24]">
+                      Avatar BISINDO
                     </span>
-                  </label>
+                    <span
+                      className={[
+                        "rounded-full px-3 py-1 text-[12px] font-bold",
+                        prefs.avatarEnabled
+                          ? "bg-[#f8dcff] text-[#6f0d82]"
+                          : "bg-[#eae4f0] text-[#52525b]",
+                      ].join(" ")}
+                    >
+                      {prefs.avatarEnabled
+                        ? `Aktif · ${avatarCharacterLabel}`
+                        : "Mati"}
+                    </span>
+                  </button>
+
+                  {prefs.avatarEnabled ? (
+                    <div
+                      role="group"
+                      aria-label="Pilih karakter avatar 3D BISINDO"
+                      className="flex items-center justify-between gap-2 rounded-[12px] bg-[#f8f6fb] px-3.5 py-2"
+                    >
+                      <span className="text-[12px] font-medium text-[#6b6b76]">
+                        Model avatar 3D VRM
+                      </span>
+                      <div className="inline-flex rounded-full border border-[#e4dceb] bg-white p-0.5">
+                        {(
+                          [
+                            { id: "character_2" as const, label: "Wanita" },
+                            { id: "character_1" as const, label: "Pria" },
+                          ] as const
+                        ).map((opt) => {
+                          const selected = prefs.preferredAvatar === opt.id
+                          return (
+                            <button
+                              key={opt.id}
+                              type="button"
+                              aria-pressed={selected}
+                              onClick={() =>
+                                updatePreferences({ preferredAvatar: opt.id })
+                              }
+                              className={[
+                                "min-h-8 rounded-full px-3 text-[12px] font-semibold transition-colors",
+                                selected
+                                  ? "bg-[#9312aa] text-white"
+                                  : "text-[#52525b] hover:text-[#1e1e24]",
+                              ].join(" ")}
+                            >
+                              {opt.label}
+                            </button>
+                          )
+                        })}
+                      </div>
+                    </div>
+                  ) : null}
+
+                  <button
+                    type="button"
+                    aria-pressed={prefs.captionsEnabled}
+                    onClick={() =>
+                      updatePreferences({
+                        captionsEnabled: !prefs.captionsEnabled,
+                      })
+                    }
+                    className="flex min-h-12 w-full items-center justify-between gap-3 rounded-[14px] border border-[#ece7f2] bg-[#faf8fc] px-3.5 py-2.5 text-left transition-colors hover:border-[#d8b4e2] hover:bg-[#fdf4ff]"
+                  >
+                    <span className="text-[13px] font-semibold text-[#1e1e24]">
+                      Subtitle otomatis
+                    </span>
+                    <span
+                      className={[
+                        "rounded-full px-3 py-1 text-[12px] font-bold",
+                        prefs.captionsEnabled
+                          ? "bg-[#f8dcff] text-[#6f0d82]"
+                          : "bg-[#eae4f0] text-[#52525b]",
+                      ].join(" ")}
+                    >
+                      {prefs.captionsEnabled
+                        ? `Aktif · ${captionSizeLabel}`
+                        : "Mati"}
+                    </span>
+                  </button>
                 </div>
 
                 {prefError ? (
-                  <Alert tone="error" title="Penyimpanan lokal terbatas" description={prefError} />
+                  <Alert
+                    tone="error"
+                    title="Penyimpanan lokal terbatas"
+                    description={prefError}
+                  />
                 ) : null}
-              </Card>
+              </div>
+
+              {/* Action buttons */}
+              <div className="flex flex-col gap-2.5 sm:flex-row">
+                {canEnter ? (
+                  <button
+                    type="button"
+                    onClick={handleJoinMeeting}
+                    className="min-h-12 flex-1 rounded-full bg-[#9312aa] px-6 text-[14px] font-semibold text-white transition-colors hover:bg-[#7b0f8f] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#9312aa] focus-visible:ring-offset-2"
+                  >
+                    Gabung sekarang
+                  </button>
+                ) : (
+                  <Button
+                    variant="outline"
+                    size="lg"
+                    fullWidth
+                    onClick={handleRecheckAvailability}
+                  >
+                    <RefreshIcon className="h-4 w-4" />
+                    <span>Periksa ulang status</span>
+                  </Button>
+                )}
+
+                <Link
+                  href="/live"
+                  className="inline-flex min-h-12 items-center justify-center rounded-full border border-[#e3dce7] bg-white px-6 text-[14px] font-semibold text-[#1e1e24] transition-colors hover:bg-[#f4eff6]"
+                >
+                  Kembali
+                </Link>
+              </div>
             </aside>
           </div>
         )}

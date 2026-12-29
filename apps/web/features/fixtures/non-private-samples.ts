@@ -1,5 +1,5 @@
 /**
- * NON-PRIVATE UI FIXTURES (WBS S1-15)
+ * NON-PRIVATE UI FIXTURES (WBS S1-15 / S2-06)
  *
  * Data contoh ini hanya dipakai sementara untuk memverifikasi layout,
  * komponen status, loading, empty, dan error state sebelum integrasi API
@@ -10,11 +10,13 @@
  */
 
 import type { StatusTone } from "@/components/ui"
+import type { LearningContextId } from "@/features/live/contracts"
 
 export interface FixtureMeeting {
   id: string
   code: string
   title: string
+  contextId: LearningContextId
   scheduleLabel: string
   role: "Host" | "Peserta"
   status: "Dijadwalkan" | "Berlangsung" | "Selesai"
@@ -38,17 +40,30 @@ export const FIXTURE_MEETINGS: FixtureMeeting[] = [
   {
     id: "fixture-live-01",
     code: "RS7K4M2P",
-    title: "Pembahasan IPA SMP: Perubahan Wujud Benda",
+    title: "Pembahasan IPA: Perubahan Wujud Benda",
+    contextId: "ipa_wujud",
     scheduleLabel: "Hari ini, 09.00 WIB",
     role: "Host",
-    status: "Dijadwalkan",
-    statusTone: "waiting",
-    participantNote: "Batas sesi: maks. 10 peserta termasuk host",
+    status: "Berlangsung",
+    statusTone: "active",
+    participantNote: "6/10 peserta · Maks. 10 peserta termasuk host",
   },
   {
     id: "fixture-live-02",
+    code: "RSWAIT01",
+    title: "Tutorial Matematika: Bangun Datar",
+    contextId: "math_bangun_datar",
+    scheduleLabel: "Besok, 10.00 WIB",
+    role: "Host",
+    status: "Dijadwalkan",
+    statusTone: "waiting",
+    participantNote: "Menunggu host memulai sesi",
+  },
+  {
+    id: "fixture-live-03",
     code: "RS9N3T8Q",
     title: "Sesi Diskusi Percakapan Kelas Umum",
+    contextId: "general",
     scheduleLabel: "Kemarin, 14.00 WIB",
     role: "Peserta",
     status: "Selesai",
@@ -60,36 +75,36 @@ export const FIXTURE_MEETINGS: FixtureMeeting[] = [
 export const FIXTURE_STUDIO_ASSETS: FixtureStudioAsset[] = [
   {
     id: "fixture-studio-01",
-    title: "Pengantar Perubahan Wujud Benda (Contoh)",
-    topic: "IPA SMP",
+    title: "Perubahan wujud benda.mp4 (Contoh)",
+    topic: "IPA: Perubahan Wujud Benda",
     format: "MP4",
-    durationLabel: "04:15",
-    updatedLabel: "Contoh ilustrasi",
+    durationLabel: "8 menit 42 detik",
+    updatedLabel: "Pribadi",
     status: "Siap diputar",
     statusTone: "ready",
-    note: "Pemutar sinkron disiapkan pada WBS S2-13",
+    note: "8 menit 42 detik · Pribadi",
   },
   {
     id: "fixture-studio-02",
-    title: "Penjelasan Percakapan Kelas Dasar (Contoh)",
-    topic: "Umum",
-    format: "WAV",
-    durationLabel: "02:40",
-    updatedLabel: "Contoh ilustrasi",
+    title: "Pengantar bangun datar.mp4 (Contoh)",
+    topic: "Matematika: Bangun Datar",
+    format: "MP4",
+    durationLabel: "5 menit 18 detik",
+    updatedLabel: "Pribadi",
     status: "Sedang diproses",
     statusTone: "processing",
-    note: "Satu pekerjaan aktif per akun",
+    note: "5 menit 18 detik · Pribadi",
   },
   {
     id: "fixture-studio-03",
-    title: "Rekaman Audio Tanpa Ucapan Jelas (Contoh)",
+    title: "Rekaman diskusi tanpa suara.wav (Contoh)",
     topic: "Uji kondisi gagal",
-    format: "MP3",
-    durationLabel: "01:10",
-    updatedLabel: "Contoh ilustrasi",
+    format: "WAV",
+    durationLabel: "1 menit 10 detik",
+    updatedLabel: "Pribadi",
     status: "Gagal",
     statusTone: "error",
-    note: "Audio tidak memuat ucapan yang dapat dikenali",
+    note: "Gagal: ucapan tidak terdeteksi",
   },
 ]
 

@@ -1,5 +1,6 @@
 "use client"
 
+import Image from "next/image"
 import Link from "next/link"
 import { useRouter } from "next/navigation"
 import {
@@ -13,7 +14,6 @@ import {
 } from "react"
 import {
   AccessibilityIcon,
-  Alert,
   Button,
   CameraOffIcon,
   CaptionIcon,
@@ -38,10 +38,12 @@ import {
   getServerPreferencesSnapshot,
   saveLocalPreferences,
   subscribePreferences,
+  type AvatarCharacterOption,
 } from "@/features/auth/accessibility-preferences"
 import {
   CHAT_RATE_LIMIT_COUNT,
   CHAT_RATE_LIMIT_WINDOW_MS,
+  getLearningContextMeta,
   INITIAL_REPEAT_REQUESTS,
   INITIAL_ROOM_CHAT,
   INITIAL_ROOM_PARTICIPANTS,
@@ -62,7 +64,7 @@ import {
   useMediaDevices,
 } from "@/features/live/use-media-devices"
 
-type SideTab = "participants" | "chat" | "repeat"
+type SideTab = "chat" | "participants" | "repeat"
 
 export interface LiveRoomViewProps {
   meetingId: string
@@ -77,6 +79,16 @@ function formatNowTime(): string {
   return `${hh}.${mm}`
 }
 
+function getInitials(name: string): string {
+  const parts = name
+    .trim()
+    .split(/\s+/)
+    .filter(Boolean)
+  if (parts.length === 0) return "RS"
+  if (parts.length === 1) return parts[0].slice(0, 2).toUpperCase()
+  return `${parts[0][0]}${parts[1][0]}`.toUpperCase()
+}
+
 export function LiveRoomView({
   meetingId,
   code,
@@ -89,6 +101,10 @@ export function LiveRoomView({
   const meetingMeta = useMemo(
     () => resolveFixtureMeetingByCode(code ?? meetingId),
     [code, meetingId]
+  )
+  const contextMeta = useMemo(
+    () => getLearningContextMeta(meetingMeta.contextId),
+    [meetingMeta.contextId]
   )
 
   const prefs = useSyncExternalStore(
@@ -120,11 +136,10 @@ export function LiveRoomView({
   const [liveAnnouncement, setLiveAnnouncement] = useState<string | null>(null)
 
   const [sidePanelOpen, setSidePanelOpen] = useState(true)
-  const [activeTab, setActiveTab] = useState<SideTab>("participants")
+  const [activeTab, setActiveTab] = useState<SideTab>("chat")
   const tabButtonRefs = useRef<Partial<Record<SideTab, HTMLButtonElement | null>>>(
     {}
   )
-  const [visualControlsOpen, setVisualControlsOpen] = useState(false)
   const [mobileMoreOpen, setMobileMoreOpen] = useState(false)
   const [qaSimulatorOpen, setQaSimulatorOpen] = useState(false)
   const [copiedCode, setCopiedCode] = useState(false)
@@ -145,11 +160,14 @@ export function LiveRoomView({
   const [localCaptionSize, setLocalCaptionSize] = useState<
     "normal" | "large" | null
   >(null)
+  const [localPreferredAvatar, setLocalPreferredAvatar] =
+    useState<AvatarCharacterOption | null>(null)
 
   const avatarEnabled = localAvatarEnabled ?? prefs.avatarEnabled
   const captionsEnabled = localCaptionsEnabled ?? prefs.captionsEnabled
   const avatarSize = localAvatarSize ?? prefs.avatarSize
   const captionSize = localCaptionSize ?? prefs.captionSize
+  const preferredAvatar = localPreferredAvatar ?? prefs.preferredAvatar
 
   const media = useMediaDevices()
   const applyMediaRef = useRef(media.applyMediaRequest)
@@ -188,11 +206,25 @@ export function LiveRoomView({
     [participants]
   )
   const selfHandRaised = Boolean(selfParticipant?.handRaised)
-  const pendingRepeatCount = repeatRequests.filter(
-    (r) => r.status === "sent"
-  ).length
+  const raisedHandCount = useMemo(
+    () => participants.filter((p) => p.handRaised).length,
+    [participants]
+  )
+  const pendingRepeatRequests = useMemo(
+    () => repeatRequests.filter((r) => r.status === "pending"),
+    [repeatRequests]
+  )
+  const pendingRepeatCount = pendingRepeatRequests.length
+  const latestPendingRepeat = pendingRepeatRequests[0] ?? null
 
   const statusMeta = LIVE_STATUS_META[translationStatus]
+  const displayName = prefs.displayName || "Pengguna Contoh"
+  const activeVrmFile =
+    preferredAvatar === "character_2"
+      ? "bisindo-female.vrm"
+      : "bisindo-male.vrm"
+  const activeVrmLabel =
+    preferredAvatar === "character_2" ? "Wanita" : "Pria"
 
   function updateVisualPreference(
     patch: Partial<{
@@ -200,6 +232,7 @@ export function LiveRoomView({
       captionsEnabled: boolean
       avatarSize: "normal" | "large"
       captionSize: "normal" | "large"
+      preferredAvatar: AvatarCharacterOption
     }>
   ) {
     if (patch.avatarEnabled !== undefined) {
@@ -214,6 +247,9 @@ export function LiveRoomView({
     if (patch.captionSize !== undefined) {
       setLocalCaptionSize(patch.captionSize)
     }
+    if (patch.preferredAvatar !== undefined) {
+      setLocalPreferredAvatar(patch.preferredAvatar)
+    }
     const saved = saveLocalPreferences({ ...prefs, ...patch })
     if (!saved) {
       setLiveAnnouncement(
@@ -226,7 +262,7 @@ export function LiveRoomView({
     event: ReactKeyboardEvent<HTMLButtonElement>,
     currentIndex: number
   ) {
-    const order: SideTab[] = ["participants", "chat", "repeat"]
+    const order: SideTab[] = ["chat", "participants", "repeat"]
     let nextIndex: number | null = null
     if (event.key === "ArrowRight") {
       nextIndex = (currentIndex + 1) % order.length
@@ -260,7 +296,9 @@ export function LiveRoomView({
       prev.map((p) => (p.isSelf ? { ...p, handRaised: next } : p))
     )
     setLiveAnnouncement(
-      next ? "Tangan diangkat. Host dapat melihat permintaan giliran Anda." : "Angkat tangan diturunkan."
+      next
+        ? "Tangan diangkat. Host dapat melihat permintaan giliran Anda."
+        : "Angkat tangan diturunkan."
     )
   }
 
@@ -271,7 +309,7 @@ export function LiveRoomView({
       (req) =>
         req.requesterId === "self-user" &&
         req.segmentId === currentSegId &&
-        req.status === "sent"
+        req.status === "pending"
     )
     if (duplicate) {
       setLiveAnnouncement(
@@ -285,12 +323,12 @@ export function LiveRoomView({
     const created: LiveRepeatRequest = {
       requestId: `rep-${Date.now()}`,
       requesterId: "self-user",
-      requesterName: prefs.displayName || "Anda",
+      requesterName: displayName,
       segmentId: currentSegId,
       contextText: currentSegId ? activeSegment.text_id : null,
       speakerName: currentSegId ? activeSegment.speaker_name : null,
       createdAtLabel: formatNowTime(),
-      status: "sent",
+      status: "pending",
     }
     setRepeatRequests((prev) => [created, ...prev])
     setSidePanelOpen(true)
@@ -342,7 +380,7 @@ export function LiveRoomView({
     const message: LiveChatMessage = {
       id: `chat-${now}`,
       senderId: "self-user",
-      senderName: prefs.displayName || "Anda",
+      senderName: displayName,
       senderRole: role,
       text: trimmed,
       sentAtLabel: formatNowTime(),
@@ -354,7 +392,9 @@ export function LiveRoomView({
   function handleConfirmEject() {
     if (!ejectTarget) return
     setParticipants((prev) => prev.filter((p) => p.id !== ejectTarget.id))
-    setLiveAnnouncement(`${ejectTarget.displayName} dikeluarkan dari ruang pertemuan.`)
+    setLiveAnnouncement(
+      `${ejectTarget.displayName} dikeluarkan dari ruang pertemuan.`
+    )
     setEjectTarget(null)
   }
 
@@ -388,13 +428,17 @@ export function LiveRoomView({
 
   if (sessionEnded) {
     return (
-      <div className="flex min-h-screen items-center justify-center bg-[#f9f7fa] p-4 text-[#333333]">
-        <Card padding="lg" radius="large" className="w-full max-w-md space-y-5 text-center">
+      <div className="flex min-h-screen items-center justify-center bg-[#1b1822] p-4 text-[#1e1e24]">
+        <Card
+          padding="lg"
+          radius="large"
+          className="w-full max-w-md space-y-5 text-center"
+        >
           <div className="space-y-2">
-            <h1 className="font-display text-2xl font-semibold text-[#333333]">
+            <h1 className="font-display text-2xl font-bold text-[#1e1e24]">
               Pertemuan telah diakhiri
             </h1>
-            <p className="text-sm leading-relaxed text-[#595959]">
+            <p className="text-sm leading-relaxed text-[#6b6b76]">
               Sesi {meetingMeta.title} ditutup untuk seluruh peserta. Tautan pertemuan lama tidak dapat dimasuki ulang.
             </p>
           </div>
@@ -411,93 +455,145 @@ export function LiveRoomView({
     )
   }
 
-  const avatarColClass =
-    avatarSize === "large" ? "lg:col-span-6" : "lg:col-span-5"
-  const stageColClass = !avatarEnabled
-    ? "lg:col-span-12"
-    : avatarSize === "large"
-      ? "lg:col-span-6"
-      : "lg:col-span-7"
+  const desktopGridClass =
+    avatarEnabled && sidePanelOpen
+      ? avatarSize === "large"
+        ? "lg:grid-cols-[minmax(0,1fr)_380px_288px]"
+        : "lg:grid-cols-[minmax(0,1fr)_312px_288px]"
+      : avatarEnabled
+        ? avatarSize === "large"
+          ? "lg:grid-cols-[minmax(0,1fr)_420px]"
+          : "lg:grid-cols-[minmax(0,1fr)_340px]"
+        : sidePanelOpen
+          ? "lg:grid-cols-[minmax(0,1fr)_304px]"
+          : "lg:grid-cols-1"
+
+  const hasActiveVideo = Boolean(
+    media.screenStream || (media.cameraEnabled && media.cameraStream)
+  )
 
   return (
-    <div className="flex min-h-screen flex-col bg-[#f9f7fa] text-[#333333]">
-      {/* Top session header */}
-      <header className="sticky top-0 z-30 border-b border-[#e3dce7] bg-white">
-        <div className="mx-auto flex max-w-[1440px] flex-wrap items-center justify-between gap-3 px-4 py-3 sm:px-6">
-          <div className="flex min-w-0 items-center gap-3">
+    <div className="flex min-h-dvh flex-col bg-[#1b1822] text-white lg:h-dvh lg:overflow-hidden">
+      {/* Compact Google Meet + Figma 497:1012 / 547:969 topbar */}
+      <header className="sticky top-0 z-30 shrink-0 border-b border-[#2a2436] bg-[#1b1822]">
+        <div className="mx-auto flex min-h-[58px] w-full max-w-[1600px] flex-wrap items-center justify-between gap-2.5 px-3 py-2 sm:px-5">
+          <div className="flex min-w-0 items-center gap-2.5">
             <Link
               href="/dashboard"
-              className="font-display shrink-0 text-xl font-semibold text-[#9317a8] hover:text-[#7b128e]"
+              className="inline-flex shrink-0 items-center gap-2 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#f8dcff]"
             >
-              RuangSetara
+              <Image
+                src="/images/live/icon-logo.svg"
+                alt=""
+                width={26}
+                height={26}
+                className="h-[26px] w-[26px] shrink-0"
+              />
+              <span className="font-display hidden text-[15px] font-bold tracking-[-0.02em] text-white sm:inline">
+                RuangSetara
+              </span>
             </Link>
-            <span aria-hidden="true" className="text-[#d8d0dc]">
-              /
+
+            <span
+              aria-hidden="true"
+              className="hidden h-4 w-px bg-[#383148] sm:inline-block"
+            />
+
+            <h1 className="truncate text-[14px] font-semibold text-white sm:text-[15px]">
+              {meetingMeta.title}
+            </h1>
+
+            <button
+              type="button"
+              onClick={() => void handleCopyCode()}
+              className="inline-flex min-h-7 shrink-0 items-center gap-1.5 rounded-full bg-[#262130] px-2.5 py-0.5 text-[11px] font-semibold text-[#e6deed] transition-colors hover:bg-[#352e42]"
+            >
+              <span>{meetingMeta.code}</span>
+              <CopyIcon className="h-3 w-3 text-[#f8dcff]" />
+              <span className="sr-only">
+                {copiedCode ? "Kode berhasil disalin" : "Salin kode pertemuan"}
+              </span>
+              {copiedCode ? (
+                <span className="text-[#fdfb95]">Disalin</span>
+              ) : null}
+            </button>
+
+            <span
+              title={contextMeta.label}
+              className="hidden shrink-0 items-center rounded-full border border-[#5a3276] bg-[#301e40] px-2.5 py-0.5 text-[11px] font-semibold text-[#f8dcff] xl:inline-flex"
+            >
+              {contextMeta.shortLabel}
             </span>
-            <div className="min-w-0">
-              <h1 className="truncate text-sm font-semibold text-[#333333] sm:text-base">
-                {meetingMeta.title}
-              </h1>
-              <div className="flex flex-wrap items-center gap-2 text-xs text-[#595959]">
-                <span>Kode: {meetingMeta.code}</span>
-                <button
-                  type="button"
-                  onClick={() => void handleCopyCode()}
-                  className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 font-semibold text-[#9317a8] hover:bg-[#fdf4ff]"
-                >
-                  <CopyIcon className="h-3.5 w-3.5" />
-                  <span>{copiedCode ? "Disalin" : "Salin"}</span>
-                </button>
-              </div>
-            </div>
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
-            <span className="inline-flex items-center gap-1.5 rounded-full border border-[#e3dce7] bg-[#f9f7fa] px-3 py-1.5 text-xs font-semibold text-[#333333]">
-              <UsersIcon className="h-3.5 w-3.5 text-[#595959]" />
+            <span
+              className={[
+                "inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-[11px] font-bold",
+                connectionState === "connected"
+                  ? "bg-[#fee2e2] text-[#b91c1c]"
+                  : connectionState === "reconnecting"
+                    ? "bg-[#fef3c7] text-[#92400e]"
+                    : "bg-[#fee2e2] text-[#991b1b]",
+              ].join(" ")}
+            >
+              <span
+                aria-hidden="true"
+                className={[
+                  "h-2 w-2 rounded-full",
+                  connectionState === "connected"
+                    ? "bg-[#dc2626]"
+                    : connectionState === "reconnecting"
+                      ? "bg-[#d97706]"
+                      : "bg-[#991b1b]",
+                ].join(" ")}
+              />
               <span>
-                {participants.length}/{MAX_LIVE_PARTICIPANTS} peserta
+                {connectionState === "connected"
+                  ? "Langsung"
+                  : connectionState === "reconnecting"
+                    ? "Menyambung..."
+                    : "Terputus"}
               </span>
             </span>
 
-            <span className="inline-flex items-center rounded-full border border-[#e6b9f0] bg-[#fdf4ff] px-3 py-1.5 text-xs font-semibold text-[#7b128e]">
-              Peran: {role === "host" ? "Host" : "Peserta"}
-            </span>
-
-            <StatusBadge
-              tone={
-                connectionState === "connected"
-                  ? "active"
-                  : connectionState === "reconnecting"
-                    ? "processing"
-                    : "error"
-              }
-              label={
-                connectionState === "connected"
-                  ? "Terhubung"
-                  : connectionState === "reconnecting"
-                    ? "Menyambung ulang..."
-                    : "Koneksi terputus"
-              }
-            />
+            <button
+              type="button"
+              onClick={() => {
+                setSidePanelOpen(true)
+                setActiveTab("participants")
+              }}
+              className="inline-flex min-h-8 items-center gap-1.5 rounded-full bg-[#262130] px-3 py-1 text-[12px] font-semibold text-[#e6deed] transition-colors hover:bg-[#352e42]"
+            >
+              <UsersIcon className="h-3.5 w-3.5 text-[#c7bdd2]" />
+              <span>
+                {participants.length}/{MAX_LIVE_PARTICIPANTS} peserta
+              </span>
+              {raisedHandCount > 0 ? (
+                <span className="inline-flex items-center gap-0.5 rounded-full bg-[#fdfb95] px-1.5 py-0.5 text-[10px] font-bold text-[#1e1e24]">
+                  <HandRaiseIcon className="h-2.5 w-2.5" />
+                  <span>{raisedHandCount}</span>
+                </span>
+              ) : null}
+            </button>
 
             <button
               type="button"
               onClick={() => setQaSimulatorOpen((prev) => !prev)}
               aria-expanded={qaSimulatorOpen}
-              className="min-h-11 rounded-full border border-[#d8d0dc] bg-white px-3 text-xs font-semibold text-[#595959] hover:bg-[#f4eff6] hover:text-[#333333]"
+              className="min-h-8 rounded-full border border-[#3c344c] bg-[#262130] px-3 text-[11px] font-semibold text-[#e6deed] transition-colors hover:bg-[#352e42]"
             >
-              Uji kondisi (S1-19)
+              Uji kondisi
             </button>
           </div>
         </div>
 
-        {/* Collapsible S1-19 local QA bar (honest non-production simulator) */}
+        {/* Collapsible local QA simulator bar */}
         {qaSimulatorOpen ? (
-          <div className="border-t border-[#ece6ef] bg-[#fdf4ff] px-4 py-3 sm:px-6">
-            <div className="mx-auto flex max-w-[1440px] flex-wrap items-center justify-between gap-3 text-xs">
-              <p className="font-medium text-[#4b2854]">
-                Mode pratinjau lokal S1-19 (sebelum koneksi LiveKit S1-14): uji peran, koneksi, dan 6 status kontrak live-v1.
+          <div className="border-t border-[#322b40] bg-[#241e2e] px-3 py-2 sm:px-5">
+            <div className="mx-auto flex max-w-[1600px] flex-wrap items-center justify-between gap-2.5 text-[12px]">
+              <p className="font-medium text-[#e6deed]">
+                Simulasi lokal (peran {role === "host" ? "Host" : "Peserta"}): uji koneksi putus dan 6 status penerjemahan.
               </p>
               <div className="flex flex-wrap items-center gap-2">
                 <button
@@ -505,7 +601,7 @@ export function LiveRoomView({
                   onClick={() =>
                     handleSwitchRole(role === "host" ? "participant" : "host")
                   }
-                  className="min-h-9 rounded-full border border-[#9317a8] bg-white px-3 font-semibold text-[#9317a8] hover:bg-[#f8d3ff]"
+                  className="min-h-8 rounded-full bg-[#f8dcff] px-3 text-[11px] font-semibold text-[#6f0d82] hover:bg-[#f2c6ff]"
                 >
                   Ganti ke {role === "host" ? "Peserta" : "Host"}
                 </button>
@@ -516,13 +612,13 @@ export function LiveRoomView({
                       prev === "connected" ? "disconnected" : "connected"
                     )
                   }
-                  className="min-h-9 rounded-full border border-[#c7c7c7] bg-white px-3 font-semibold text-[#333333] hover:bg-[#f4eff6]"
+                  className="min-h-8 rounded-full border border-[#4a415d] bg-[#1b1822] px-3 text-[11px] font-semibold text-white hover:bg-[#31293f]"
                 >
                   {connectionState === "connected"
                     ? "Simulasi Putus Koneksi"
                     : "Pulihkan Koneksi"}
                 </button>
-                <label className="inline-flex items-center gap-1.5 font-semibold text-[#333333]">
+                <label className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-[#e6deed]">
                   <span>Status:</span>
                   <select
                     aria-label="Pilih status penerjemahan pratinjau"
@@ -532,7 +628,7 @@ export function LiveRoomView({
                         event.target.value as LiveTranslationStatus
                       )
                     }
-                    className="min-h-9 rounded-lg border border-[#d8d0dc] bg-white px-2 text-xs text-[#333333]"
+                    className="min-h-8 rounded-lg border border-[#4a415d] bg-[#1b1822] px-2 text-[11px] text-white"
                   >
                     {(
                       Object.keys(LIVE_STATUS_META) as LiveTranslationStatus[]
@@ -549,348 +645,368 @@ export function LiveRoomView({
         ) : null}
       </header>
 
-      {/* Main Live workspace */}
+      {/* Main Viewport-Locked Workspace (zero page scroll on desktop lg+) */}
       <main
         id="konten-utama"
-        className="mx-auto flex w-full max-w-[1440px] flex-1 flex-col gap-4 px-4 py-4 sm:px-6"
+        className="mx-auto flex w-full max-w-[1600px] flex-1 flex-col gap-2.5 px-3 py-2.5 sm:px-4 sm:py-3 lg:min-h-0 lg:overflow-hidden"
       >
-        {/* Polite status & repeat announcement region (per TDD §16.2) */}
+        {/* Polite status announcement region */}
         <div aria-live="polite" aria-atomic="true" className="sr-only">
           {liveAnnouncement ?? ""}
         </div>
 
+        {/* Compact connection & media alerts */}
         {connectionState === "disconnected" ? (
-          <Alert
-            tone="error"
-            title="Koneksi ke ruang pertemuan terputus"
-            description="Jaringan terputus. Periksa sambungan internet Anda lalu tekan tombol di samping untuk masuk kembali ke sesi."
-            action={
-              <Button variant="primary" size="sm" onClick={handleReconnect}>
-                <RefreshIcon className="h-4 w-4" />
-                <span>Coba Sambung Ulang</span>
-              </Button>
-            }
-          />
+          <div
+            role="alert"
+            className="flex shrink-0 flex-wrap items-center justify-between gap-2.5 rounded-[14px] border border-[#f87171]/40 bg-[#3a1820] px-4 py-2.5 text-white"
+          >
+            <p className="text-[12px] text-[#fee2e2]">
+              <strong className="font-bold text-[#fecaca]">
+                Koneksi ke ruang pertemuan terputus.
+              </strong>{" "}
+              Periksa sambungan internet lalu sambung ulang.
+            </p>
+            <button
+              type="button"
+              onClick={handleReconnect}
+              className="inline-flex min-h-8 items-center gap-1.5 rounded-full bg-white px-3.5 text-[11px] font-bold text-[#991b1b] hover:bg-[#fee2e2]"
+            >
+              <RefreshIcon className="h-3.5 w-3.5" />
+              <span>Coba Sambung Ulang</span>
+            </button>
+          </div>
         ) : connectionState === "reconnecting" ? (
-          <Alert
-            tone="warning"
-            title="Menyambung ulang ke ruang pertemuan..."
-            description="Sistem sedang memulihkan koneksi dan menyinkronkan status penerjemahan terbaru."
-          />
+          <div
+            role="status"
+            className="shrink-0 rounded-[14px] border border-[#fbbf24]/40 bg-[#342a16] px-4 py-2 text-[12px] text-[#fef3c7]"
+          >
+            <strong className="font-bold">Menyambung ulang ke ruang pertemuan...</strong>{" "}
+            Memulihkan koneksi dan status penerjemahan terbaru.
+          </div>
         ) : null}
 
         {media.permissionMessage ? (
-          <Alert
-            tone="warning"
-            title="Izin kamera atau mikrofon dibatasi"
-            description={media.permissionMessage}
-          />
+          <div
+            role="status"
+            className="shrink-0 rounded-[14px] border border-[#fbbf24]/35 bg-[#322918] px-4 py-2 text-[12px] text-[#fef3c7]"
+          >
+            <strong className="font-bold">Izin kamera atau mikrofon dibatasi:</strong>{" "}
+            {media.permissionMessage}
+          </div>
         ) : null}
 
         {media.screenError ? (
-          <Alert
-            tone="warning"
-            title="Berbagi layar tidak aktif"
-            description={media.screenError}
-          />
+          <div
+            role="status"
+            className="shrink-0 rounded-[14px] border border-[#fbbf24]/35 bg-[#322918] px-4 py-2 text-[12px] text-[#fef3c7]"
+          >
+            <strong className="font-bold">Berbagi layar tidak aktif:</strong>{" "}
+            {media.screenError}
+          </div>
         ) : null}
 
-        <div className="grid flex-1 gap-4 lg:grid-cols-12">
-          {/* Primary Stage + Avatar + Subtitle column */}
-          <div
-            className={[
-              "flex min-w-0 flex-col gap-4",
-              sidePanelOpen ? "lg:col-span-8" : "lg:col-span-12",
-            ].join(" ")}
-          >
-            {/* Video/Screen Stage + Avatar BISINDO side-by-side on desktop, stacked on mobile */}
-            <div className="grid gap-4 lg:grid-cols-12">
-              {/* Speaker / Screen Share Stage */}
-              <section
-                aria-label="Area materi dan pembicara"
-                className={`flex min-w-0 flex-col gap-3 ${stageColClass}`}
-              >
-                <div className="relative aspect-video w-full overflow-hidden rounded-2xl border border-[#d8d0dc] bg-[#1f1924] text-white">
-                  {media.screenStream ? (
-                    <>
-                      <video
-                        ref={screenVideoRef}
-                        autoPlay
-                        playsInline
-                        muted
-                        className="h-full w-full object-contain bg-black"
-                      />
-                      <div className="absolute left-3 top-3 flex items-center gap-2 rounded-full bg-[#1a141f]/90 px-3 py-1 text-xs font-semibold text-white">
-                        <ScreenShareIcon className="h-3.5 w-3.5 text-[#f8d3ff]" />
-                        <span>Anda sedang berbagi layar</span>
+        {/* 3-Column Google Meet Grid: Stage + Subtitle | Visual BISINDO | White Side Drawer */}
+        <div
+          className={`grid flex-1 gap-3 lg:min-h-0 lg:overflow-hidden ${desktopGridClass}`}
+        >
+          {/* Column 1: Stage (fills remaining height) + Compact Subtitle Strip */}
+          <div className="flex min-w-0 flex-col gap-2.5 lg:min-h-0 lg:overflow-hidden">
+            {/* Main Stage: aspect-video on mobile, viewport-locked flex-1 on desktop */}
+            <section
+              aria-label="Area materi dan pembicara"
+              className="relative flex aspect-video w-full flex-col overflow-hidden rounded-[20px] border border-[#2e283b] bg-[#14111a] lg:aspect-auto lg:min-h-0 lg:flex-1"
+            >
+              {media.screenStream ? (
+                <>
+                  <video
+                    ref={screenVideoRef}
+                    autoPlay
+                    playsInline
+                    muted
+                    className="absolute inset-0 h-full w-full bg-black object-contain"
+                  />
+                  <div className="absolute left-3.5 top-3.5 z-10 inline-flex items-center gap-2 rounded-full bg-[#1b1822]/90 px-3 py-1.5 text-[12px] font-semibold text-white backdrop-blur-sm">
+                    <ScreenShareIcon className="h-3.5 w-3.5 text-[#f8dcff]" />
+                    <span>Anda sedang berbagi layar</span>
+                  </div>
+                </>
+              ) : media.cameraEnabled && media.cameraStream ? (
+                <video
+                  ref={localVideoRef}
+                  autoPlay
+                  playsInline
+                  muted
+                  className="absolute inset-0 h-full w-full scale-x-[-1] object-cover"
+                />
+              ) : (
+                /* Clean white presentation slide stage matching Figma 497:1012 */
+                <div className="flex h-full w-full flex-col justify-between bg-white p-5 text-[#1e1e24] sm:p-7">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="rounded-full bg-[#f4f1f8] px-3 py-1 text-[11px] font-semibold text-[#52525b]">
+                      Layar dibagikan: {meetingMeta.hostName}
+                    </span>
+                    <span className="rounded-full bg-[#f8dcff] px-3 py-1 text-[11px] font-bold text-[#6f0d82]">
+                      {contextMeta.label}
+                    </span>
+                  </div>
+
+                  <div className="my-auto space-y-4 py-3">
+                    <div className="space-y-1.5">
+                      <h2 className="font-display text-[22px] font-bold leading-[1.2] tracking-[-0.02em] text-[#1e1e24] sm:text-[30px]">
+                        {meetingMeta.title}
+                      </h2>
+                      <p className="max-w-xl text-[13px] leading-relaxed text-[#6b6b76] sm:text-[14px]">
+                        {contextMeta.hint}
+                      </p>
+                    </div>
+
+                    {meetingMeta.contextId === "ipa_wujud" ? (
+                      <div className="flex flex-wrap items-center gap-2.5 pt-1 text-[13px] font-bold">
+                        <span className="rounded-[12px] bg-[#f8dcff] px-5 py-2.5 text-[#6f0d82]">
+                          Padat
+                        </span>
+                        <span aria-hidden="true" className="text-[#6b6b76]">
+                          →
+                        </span>
+                        <span className="rounded-[12px] bg-[#fdfb95] px-5 py-2.5 text-[#4a4300]">
+                          Cair
+                        </span>
+                        <span aria-hidden="true" className="text-[#6b6b76]">
+                          →
+                        </span>
+                        <span className="rounded-[12px] bg-[#dbeafe] px-5 py-2.5 text-[#1d4ed8]">
+                          Gas
+                        </span>
                       </div>
-                    </>
-                  ) : media.cameraEnabled && media.cameraStream ? (
-                    <video
-                      ref={localVideoRef}
-                      autoPlay
-                      playsInline
-                      muted
-                      className="h-full w-full scale-x-[-1] object-cover"
-                    />
-                  ) : (
-                    <div className="flex h-full w-full flex-col items-center justify-center gap-3 p-6 text-center">
+                    ) : null}
+
+                    <p className="text-[13px] font-semibold text-[#9312aa]">
+                      {activeSegment.text_id}
+                    </p>
+                  </div>
+
+                  <div className="flex flex-col gap-2.5 sm:flex-row sm:items-center sm:justify-between">
+                    <div className="inline-flex w-fit items-center gap-2.5 rounded-full bg-[#1b1822] py-1.5 pl-2 pr-4 text-white">
                       <span
                         aria-hidden="true"
-                        className="flex h-16 w-16 items-center justify-center rounded-full bg-[#9317a8] font-display text-xl font-semibold text-white"
+                        className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-[#9312aa] text-[11px] font-bold text-white"
                       >
-                        {role === "host" ? "HS" : "PS"}
+                        {getInitials(displayName)}
                       </span>
-                      <div className="space-y-1">
-                        <p className="text-sm font-semibold text-white">
-                          {prefs.displayName || "Pengguna Contoh"}
-                        </p>
-                        <p className="text-xs text-[#e3dce7]">
-                          Pembicara aktif · Kamera dimatikan
-                        </p>
-                      </div>
-                    </div>
-                  )}
-
-                  <div className="absolute bottom-3 left-3 flex flex-wrap items-center gap-2">
-                    <span className="rounded-full bg-[#1a141f]/85 px-3 py-1 text-xs font-semibold text-white">
-                      {media.screenStream
-                        ? "Layar dibagikan"
-                        : "Pembicara aktif: Anda"}
-                    </span>
-                    {selfHandRaised ? (
-                      <span className="rounded-full bg-[#f8d3ff] px-3 py-1 text-xs font-semibold text-[#333333]">
-                        Tangan diangkat
+                      <span className="truncate text-[12px] font-semibold">
+                        {displayName} · {role === "host" ? "Host / Pembicara aktif" : "Peserta"}
                       </span>
-                    ) : null}
-                  </div>
-                </div>
-
-                {/* Compact participant tile strip */}
-                <div
-                  aria-label="Peserta di ruang"
-                  className="grid grid-cols-2 gap-2.5 sm:grid-cols-3"
-                >
-                  {participants.slice(0, 6).map((person) => (
-                    <div
-                      key={person.id}
-                      className={[
-                        "flex items-center justify-between gap-2 rounded-xl border bg-white px-3 py-2.5",
-                        person.isSpeaking
-                          ? "border-[#9317a8] bg-[#fdf4ff]"
-                          : "border-[#e3dce7]",
-                      ].join(" ")}
-                    >
-                      <div className="min-w-0">
-                        <p className="truncate text-xs font-semibold text-[#333333]">
-                          {person.displayName}
-                        </p>
-                        <p className="text-[11px] text-[#595959]">
-                          {person.role === "host" ? "Host" : "Peserta"}
-                          {person.isSpeaking ? " · Berbicara" : ""}
-                        </p>
-                      </div>
-                      {person.handRaised ? (
-                        <span
-                          title="Angkat tangan"
-                          aria-label={`${person.displayName} mengangkat tangan`}
-                          className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-[#f8d3ff] text-[#333333]"
-                        >
-                          <HandRaiseIcon className="h-3.5 w-3.5" />
-                        </span>
-                      ) : null}
                     </div>
-                  ))}
-                </div>
-              </section>
-
-              {/* Dedicated 3D BISINDO Avatar Panel (Plug-in slot for S1-16) */}
-              {avatarEnabled ? (
-                <section
-                  aria-label="Panel avatar 3D BISINDO"
-                  className={`flex min-w-0 flex-col rounded-2xl border border-[#e6b9f0] bg-white p-4 ${avatarColClass}`}
-                >
-                  <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#ece6ef] pb-3">
-                    <div className="space-y-1">
-                      <p className="text-xs font-semibold text-[#7b128e]">
-                        Avatar 3D BISINDO
-                      </p>
-                      <StatusBadge
-                        tone={statusMeta.tone}
-                        label={statusMeta.label}
-                      />
-                    </div>
-                    <div className="flex items-center gap-1.5">
-                      <button
-                        type="button"
-                        onClick={() =>
-                          updateVisualPreference({
-                            avatarSize:
-                              avatarSize === "normal" ? "large" : "normal",
-                          })
-                        }
-                        aria-pressed={avatarSize === "large"}
-                        className="inline-flex min-h-9 items-center gap-1 rounded-full border border-[#d8d0dc] bg-white px-3 text-xs font-semibold text-[#333333] hover:bg-[#fdf4ff]"
-                      >
-                        <MaximizeIcon className="h-3.5 w-3.5" />
-                        <span>
-                          {avatarSize === "large" ? "Normal" : "Perbesar"}
-                        </span>
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() =>
-                          updateVisualPreference({ avatarEnabled: false })
-                        }
-                        className="min-h-9 rounded-full px-2.5 text-xs font-semibold text-[#595959] hover:bg-[#f4eff6] hover:text-[#333333]"
-                      >
-                        Sembunyikan
-                      </button>
-                    </div>
-                  </div>
-
-                  {/* Framing area preserving face, torso, and hands across desktop & mobile */}
-                  <div className="mt-3 flex min-h-[240px] flex-1 flex-col items-center justify-center rounded-2xl border border-dashed border-[#d69be2] bg-[#fdf4ff] p-5 text-center sm:min-h-[280px]">
-                    <span
-                      aria-hidden="true"
-                      className="flex h-14 w-14 items-center justify-center rounded-2xl bg-[#f8d3ff] text-[#7b128e]"
-                    >
-                      <AccessibilityIcon className="h-7 w-7" />
+                    <span className="text-[11px] text-[#6b6b76]">
+                      Aktifkan kamera atau Bagikan layar di bilah bawah
                     </span>
-                    <p className="mt-3 text-sm font-semibold text-[#333333]">
-                      {translationStatus === "disrupted"
-                        ? "Visual isyarat sedang terganggu"
-                        : translationStatus === "text_only" ||
-                            translationStatus === "idle"
-                          ? "Avatar pada posisi netral"
-                          : "Slot pemutar avatar 3D VRM (S1-16)"}
-                    </p>
-                    <p className="mt-1 max-w-xs text-xs leading-relaxed text-[#4b2854]">
-                      {statusMeta.helper}
-                    </p>
-                    <p className="mt-3 rounded-lg bg-white px-2.5 py-1 text-[11px] font-medium text-[#595959]">
-                      Bingkai menjaga area wajah dan kedua tangan tetap utuh.
-                    </p>
                   </div>
-                </section>
-              ) : (
-                <div className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-[#e3dce7] bg-white px-4 py-3 lg:col-span-12">
-                  <p className="text-xs font-medium text-[#595959]">
-                    Avatar 3D BISINDO disembunyikan secara pribadi. Status saat ini:{" "}
-                    <strong className="text-[#333333]">{statusMeta.label}</strong>
-                  </p>
-                  <Button
-                    variant="soft"
-                    size="sm"
-                    onClick={() =>
-                      updateVisualPreference({ avatarEnabled: true })
-                    }
-                  >
-                    Tampilkan Avatar
-                  </Button>
                 </div>
               )}
-            </div>
 
-            {/* High-Contrast Synchronized Subtitle Bar */}
+              {/* Floating Google Meet speaker pill on bottom-left when live video/screen is active */}
+              {hasActiveVideo ? (
+                <div className="absolute bottom-3.5 left-3.5 z-10 inline-flex max-w-[calc(100%-28px)] items-center gap-2.5 rounded-full border border-[#3d354d] bg-[#1b1822]/90 py-1.5 pl-2 pr-4 text-white shadow-lg backdrop-blur-sm">
+                  <span
+                    aria-hidden="true"
+                    className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-[#9312aa] text-[11px] font-bold text-white"
+                  >
+                    {getInitials(displayName)}
+                  </span>
+                  <span className="truncate text-[12px] font-semibold text-white">
+                    {displayName}
+                  </span>
+                  <span className="shrink-0 text-[11px] text-[#d8d0dc]">
+                    · {media.micEnabled ? "Mikrofon aktif" : "Mikrofon mati"}
+                    {selfHandRaised ? " · Angkat tangan" : ""}
+                  </span>
+                </div>
+              ) : null}
+            </section>
+
+            {/* Compact single-strip Subtitle bar matching Figma 497:1012 */}
             {captionsEnabled ? (
               <section
                 aria-label="Subtitle bahasa Indonesia"
-                className="rounded-2xl bg-[#26202b] px-5 py-4 text-white"
+                className="flex shrink-0 flex-wrap items-center justify-between gap-2.5 rounded-[16px] border border-[#322b40] bg-[#262130] px-4 py-2.5"
               >
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <p className="text-xs font-semibold text-[#f8d3ff]">
-                    Pembicara: {activeSegment.speaker_name}
+                <div className="flex min-w-0 flex-1 items-center gap-2.5">
+                  <span className="shrink-0 rounded-full bg-[#fdfb95] px-2.5 py-0.5 text-[11px] font-extrabold text-[#1e1e24]">
+                    CC
+                  </span>
+                  <p
+                    className={[
+                      "min-w-0 flex-1 leading-snug text-white",
+                      captionSize === "large"
+                        ? "text-[16px] font-medium sm:text-[18px]"
+                        : "text-[13px] font-medium sm:text-[14px]",
+                    ].join(" ")}
+                  >
+                    <span className="font-semibold text-[#f8dcff]">
+                      {activeSegment.speaker_name}:
+                    </span>{" "}
+                    {translationStatus === "idle"
+                      ? "Menunggu ucapan pembicara aktif..."
+                      : translationStatus === "disrupted"
+                        ? "Layanan terjemahan sedang terganggu. Audio, video, dan chat tetap berjalan."
+                        : `"${activeSegment.text_id}"`}
                   </p>
-                  <div className="flex items-center gap-2">
-                    <button
-                      type="button"
-                      onClick={() =>
-                        updateVisualPreference({
-                          captionSize:
-                            captionSize === "normal" ? "large" : "normal",
-                        })
-                      }
-                      className="min-h-8 rounded-full border border-[#5b4d66] px-3 text-xs font-semibold text-white hover:bg-[#3a3042]"
-                    >
-                      Teks: {captionSize === "large" ? "Besar" : "Normal"}
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() =>
-                        updateVisualPreference({ captionsEnabled: false })
-                      }
-                      className="min-h-8 rounded-full px-2.5 text-xs font-semibold text-[#e3dce7] hover:bg-[#3a3042]"
-                    >
-                      Sembunyikan
-                    </button>
-                  </div>
                 </div>
 
-                <p
-                  className={[
-                    "mt-2 font-medium leading-relaxed text-white",
-                    captionSize === "large"
-                      ? "text-base sm:text-xl"
-                      : "text-sm sm:text-base",
-                  ].join(" ")}
-                >
-                  {translationStatus === "idle"
-                    ? "Menunggu ucapan pembicara aktif..."
-                    : translationStatus === "disrupted"
-                      ? "Ucapan belum dapat dikenali saat layanan penerjemahan terganggu. Anda tetap dapat menggunakan audio, video, atau chat."
-                      : activeSegment.text_id}
-                </p>
+                <div className="flex shrink-0 items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      updateVisualPreference({
+                        captionSize:
+                          captionSize === "normal" ? "large" : "normal",
+                      })
+                    }
+                    className="min-h-8 rounded-full border border-[#4a415d] bg-[#1b1822] px-2.5 text-[11px] font-semibold text-[#e6deed] hover:bg-[#352e42]"
+                  >
+                    {captionSize === "large" ? "Teks Besar" : "Teks Normal"}
+                  </button>
+                </div>
               </section>
-            ) : (
-              <div className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-[#e3dce7] bg-white px-4 py-3">
-                <p className="text-xs font-medium text-[#595959]">
-                  Subtitle bahasa Indonesia disembunyikan secara pribadi.
-                </p>
-                <Button
-                  variant="outline"
-                  size="sm"
-                  onClick={() =>
-                    updateVisualPreference({ captionsEnabled: true })
-                  }
-                >
-                  Tampilkan Subtitle
-                </Button>
-              </div>
-            )}
+            ) : null}
           </div>
 
-          {/* Side Panel: Participants, Chat, Smart Repeat Request */}
+          {/* Column 2: Sleek Visual BISINDO 3D Panel matching Figma 497:1012 */}
+          {avatarEnabled ? (
+            <section
+              aria-label="Panel avatar 3D BISINDO"
+              className="flex min-w-0 flex-col gap-2.5 rounded-[20px] border border-[#322b40] bg-[#262130] p-3 lg:min-h-0 lg:overflow-hidden"
+            >
+              {/* Top status badge row */}
+              <div className="flex shrink-0 items-center justify-between gap-2">
+                <StatusBadge
+                  tone={statusMeta.tone}
+                  label={statusMeta.label}
+                />
+                <span className="text-[11px] font-semibold text-[#cfc6d8]">
+                  VRM 3D
+                </span>
+              </div>
+
+              {/* Main 3D Avatar Viewport (stretches cleanly to full column height, zero overflow) */}
+              <div
+                data-vrm-model={activeVrmFile}
+                className="flex min-h-[240px] flex-1 flex-col items-center justify-center gap-3 rounded-[16px] bg-[#1b1822] p-5 text-center lg:min-h-0"
+              >
+                <span
+                  aria-hidden="true"
+                  className="flex h-[74px] w-[74px] items-center justify-center rounded-full bg-[#f8dcff] text-[#9312aa] shadow-[0_8px_24px_rgba(147,18,170,0.28)]"
+                >
+                  <AccessibilityIcon className="h-9 w-9" />
+                </span>
+
+                <div className="space-y-1">
+                  <p className="text-[14px] font-bold text-white">
+                    {translationStatus === "disrupted"
+                      ? "Visual isyarat terganggu"
+                      : translationStatus === "text_only" ||
+                          translationStatus === "idle"
+                        ? `Avatar 3D Netral (${activeVrmLabel})`
+                        : `Avatar 3D Aktif (${activeVrmLabel})`}
+                  </p>
+                  <p className="max-w-[230px] text-[12px] leading-relaxed text-[#cfc6d8]">
+                    {statusMeta.helper}
+                  </p>
+                </div>
+              </div>
+
+              {/* Single compact footer row matching Figma 497:1012: Wanita | Pria + Perbesar */}
+              <div className="flex shrink-0 items-center justify-between gap-2">
+                <div
+                  role="group"
+                  aria-label="Pilih karakter avatar BISINDO"
+                  className="inline-flex rounded-full bg-[#1b1822] p-0.5"
+                >
+                  {(
+                    [
+                      { id: "character_2" as const, label: "Wanita" },
+                      { id: "character_1" as const, label: "Pria" },
+                    ] as const
+                  ).map((opt) => {
+                    const selected = preferredAvatar === opt.id
+                    return (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        aria-pressed={selected}
+                        onClick={() =>
+                          updateVisualPreference({ preferredAvatar: opt.id })
+                        }
+                        className={[
+                          "min-h-9 rounded-full px-3.5 text-[12px] font-bold transition-colors",
+                          selected
+                            ? "bg-[#9312aa] text-white"
+                            : "text-[#d8d0dc] hover:text-white",
+                        ].join(" ")}
+                      >
+                        {opt.label}
+                      </button>
+                    )
+                  })}
+                </div>
+
+                <button
+                  type="button"
+                  aria-pressed={avatarSize === "large"}
+                  onClick={() =>
+                    updateVisualPreference({
+                      avatarSize: avatarSize === "large" ? "normal" : "large",
+                    })
+                  }
+                  className={[
+                    "inline-flex min-h-9 items-center gap-1.5 rounded-full px-3 text-[12px] font-semibold transition-colors",
+                    avatarSize === "large"
+                      ? "bg-[#f8dcff] text-[#6f0d82]"
+                      : "bg-[#1b1822] text-[#e6deed] hover:bg-[#332c40]",
+                  ].join(" ")}
+                >
+                  <MaximizeIcon className="h-3.5 w-3.5" />
+                  <span>{avatarSize === "large" ? "Normal" : "Perbesar"}</span>
+                </button>
+              </div>
+            </section>
+          ) : null}
+
+          {/* Column 3: Crisp White Side Drawer (internally scrollable, pinned tabs & input) */}
           {sidePanelOpen ? (
             <aside
               aria-label="Panel komunikasi ruang pertemuan"
-              className="flex min-w-0 flex-col rounded-2xl border border-[#e3dce7] bg-white lg:col-span-4"
+              className="flex min-w-0 flex-col overflow-hidden rounded-[20px] bg-white text-[#1e1e24] lg:min-h-0"
             >
+              {/* WAI-ARIA pill tablist */}
               <div
                 role="tablist"
                 aria-label="Tab panel pertemuan"
-                className="grid grid-cols-3 border-b border-[#ece6ef] p-1.5"
+                className="grid shrink-0 grid-cols-3 gap-1 border-b border-[#ece7f2] p-2"
               >
                 {(
                   [
                     {
-                      id: "participants" as const,
-                      label: `Peserta (${participants.length})`,
+                      id: "chat" as const,
+                      label: "Diskusi",
                     },
                     {
-                      id: "chat" as const,
-                      label: `Chat (${chatMessages.length})`,
+                      id: "participants" as const,
+                      label: `Peserta (${participants.length})`,
                     },
                     {
                       id: "repeat" as const,
                       label:
                         pendingRepeatCount > 0
                           ? `Ulang (${pendingRepeatCount})`
-                          : "Minta Ulang",
+                          : "Ulang",
                     },
                   ] as const
                 ).map((tab, index) => {
                   const selected = activeTab === tab.id
+                  const isRepeatHighlight =
+                    tab.id === "repeat" && (selected || pendingRepeatCount > 0)
                   return (
                     <button
                       key={tab.id}
@@ -906,10 +1022,14 @@ export function LiveRoomView({
                       onClick={() => setActiveTab(tab.id)}
                       onKeyDown={(event) => handleTabKeyDown(event, index)}
                       className={[
-                        "min-h-11 rounded-xl px-2 text-xs font-semibold transition-colors",
-                        selected
-                          ? "bg-[#f8d3ff] text-[#333333]"
-                          : "text-[#595959] hover:bg-[#f4eff6] hover:text-[#333333]",
+                        "min-h-10 rounded-full px-2 text-[12px] font-bold transition-colors",
+                        selected && tab.id === "repeat"
+                          ? "bg-[#fdfb95] text-[#4a4300]"
+                          : selected
+                            ? "bg-[#f8dcff] text-[#6f0d82]"
+                            : isRepeatHighlight
+                              ? "bg-[#fefce8] text-[#4a4300] hover:bg-[#fdfb95]"
+                              : "bg-[#f7f7fa] text-[#52525b] hover:bg-[#efeaf5] hover:text-[#1e1e24]",
                       ].join(" ")}
                     >
                       {tab.label}
@@ -918,29 +1038,139 @@ export function LiveRoomView({
                 })}
               </div>
 
-              {/* Tab 1: Participants */}
+              {/* Tab 1: Diskusi (internally scrollable messages + pinned bottom input) */}
+              {activeTab === "chat" ? (
+                <div
+                  role="tabpanel"
+                  id="panel-chat"
+                  aria-labelledby="tab-chat"
+                  className="flex min-h-0 flex-1 flex-col overflow-hidden"
+                >
+                  <div className="flex-1 space-y-2.5 overflow-y-auto p-3.5">
+                    <ul className="space-y-2">
+                      {chatMessages.map((msg) => (
+                        <li
+                          key={msg.id}
+                          className="rounded-[14px] bg-[#f7f7fa] p-3"
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <span
+                              className={[
+                                "text-[12px] font-bold",
+                                msg.senderRole === "host"
+                                  ? "text-[#9312aa]"
+                                  : "text-[#1e1e24]",
+                              ].join(" ")}
+                            >
+                              {msg.senderName}
+                            </span>
+                            <span className="text-[11px] text-[#6b6b76]">
+                              {msg.sentAtLabel}
+                            </span>
+                          </div>
+                          <p className="mt-1 break-words text-[13px] leading-relaxed text-[#33333d]">
+                            {msg.text}
+                          </p>
+                        </li>
+                      ))}
+                    </ul>
+
+                    {latestPendingRepeat ? (
+                      <div className="space-y-2 rounded-[16px] border border-[#ebe36c] bg-[#fdfb95] p-3.5 text-[#1e1e24]">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-[12px] font-bold text-[#4a4300]">
+                            Minta Ulang · {latestPendingRepeat.requesterName}
+                          </span>
+                          <span className="rounded-full bg-white px-2 py-0.5 text-[10px] font-bold text-[#4a4300]">
+                            Baru
+                          </span>
+                        </div>
+                        <p className="text-[12px] leading-relaxed text-[#1e1e24]">
+                          {latestPendingRepeat.contextText
+                            ? `"${latestPendingRepeat.contextText}"`
+                            : "Meminta pengulangan penjelasan terbaru."}
+                        </p>
+                        {role === "host" ? (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              handleUpdateRepeatStatus(
+                                latestPendingRepeat.requestId,
+                                "closed"
+                              )
+                            }
+                            className="min-h-9 w-full rounded-full bg-[#9312aa] px-3.5 text-[12px] font-semibold text-white transition-colors hover:bg-[#7b0f8f]"
+                          >
+                            Tanggapi &amp; tandai selesai
+                          </button>
+                        ) : null}
+                      </div>
+                    ) : null}
+                  </div>
+
+                  <form
+                    onSubmit={handleSendChat}
+                    noValidate
+                    className="shrink-0 space-y-1.5 border-t border-[#ece7f2] bg-white p-3"
+                  >
+                    <label htmlFor="live-chat-input" className="sr-only">
+                      Kirim pesan diskusi
+                    </label>
+                    <div className="flex items-center gap-2">
+                      <input
+                        id="live-chat-input"
+                        type="text"
+                        value={chatDraft}
+                        onChange={(event) => {
+                          setChatDraft(event.target.value)
+                          if (chatError) setChatError(null)
+                        }}
+                        placeholder="Tulis pesan..."
+                        className="min-h-10 min-w-0 flex-1 rounded-full border border-[#e3dce7] bg-[#f7f7fa] px-3.5 text-[13px] text-[#1e1e24] placeholder:text-[#6b6b76] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#9312aa]"
+                      />
+                      <button
+                        type="submit"
+                        className="min-h-10 shrink-0 rounded-full bg-[#9312aa] px-4 text-[12px] font-semibold text-white transition-colors hover:bg-[#7b0f8f]"
+                      >
+                        Kirim
+                      </button>
+                    </div>
+                    {chatError ? (
+                      <p
+                        role="alert"
+                        className="px-1 text-[11px] font-medium text-[#b91c1c]"
+                      >
+                        {chatError}
+                      </p>
+                    ) : null}
+                  </form>
+                </div>
+              ) : null}
+
+              {/* Tab 2: Peserta (internally scrollable) */}
               {activeTab === "participants" ? (
                 <div
                   role="tabpanel"
                   id="panel-participants"
                   aria-labelledby="tab-participants"
-                  className="flex-1 space-y-2.5 p-4"
+                  className="flex min-h-0 flex-1 flex-col gap-2.5 overflow-y-auto p-3.5"
                 >
-                  <p className="text-xs text-[#595959]">
+                  <p className="text-[12px] text-[#6b6b76]">
                     Maksimal {MAX_LIVE_PARTICIPANTS} peserta bersamaan termasuk host.
                   </p>
                   <ul className="space-y-2">
                     {participants.map((person) => (
                       <li
                         key={person.id}
-                        className="flex items-center justify-between gap-2 rounded-xl border border-[#ece6ef] bg-[#f9f7fa] p-3"
+                        className="flex items-center justify-between gap-2 rounded-[14px] border border-[#ece7f2] bg-[#faf8fc] p-3"
                       >
                         <div className="min-w-0 space-y-0.5">
-                          <p className="truncate text-sm font-semibold text-[#333333]">
+                          <p className="truncate text-[13px] font-semibold text-[#1e1e24]">
                             {person.displayName}
                           </p>
-                          <p className="text-xs text-[#595959]">
+                          <p className="text-[11px] text-[#6b6b76]">
                             {person.role === "host" ? "Host" : "Peserta"}
+                            {person.isSpeaking ? " · Berbicara" : ""}
                             {person.handRaised ? " · Angkat tangan" : ""}
                           </p>
                         </div>
@@ -960,282 +1190,203 @@ export function LiveRoomView({
                 </div>
               ) : null}
 
-              {/* Tab 2: Transient Chat */}
-              {activeTab === "chat" ? (
-                <div
-                  role="tabpanel"
-                  id="panel-chat"
-                  aria-labelledby="tab-chat"
-                  className="flex flex-1 flex-col justify-between gap-3 p-4"
-                >
-                  <div className="space-y-2.5">
-                    <p className="text-xs text-[#595959]">
-                      Chat hanya berlangsung selama sesi aktif dan tidak otomatis menjadi rekaman.
-                    </p>
-                    <ul className="max-h-72 space-y-2 overflow-y-auto pr-1">
-                      {chatMessages.map((msg) => (
-                        <li
-                          key={msg.id}
-                          className="rounded-xl border border-[#ece6ef] bg-[#f9f7fa] p-3"
-                        >
-                          <div className="flex items-center justify-between gap-2">
-                            <span className="text-xs font-semibold text-[#333333]">
-                              {msg.senderName}
-                            </span>
-                            <span className="text-[11px] text-[#595959]">
-                              {msg.sentAtLabel}
-                            </span>
-                          </div>
-                          <p className="mt-1 break-words text-sm leading-relaxed text-[#333333]">
-                            {msg.text}
-                          </p>
-                        </li>
-                      ))}
-                    </ul>
-                  </div>
-
-                  <form onSubmit={handleSendChat} noValidate className="space-y-2 border-t border-[#ece6ef] pt-3">
-                    <label
-                      htmlFor="live-chat-input"
-                      className="flex items-center justify-between text-xs font-semibold text-[#333333]"
-                    >
-                      <span>Kirim pesan chat</span>
-                      <span className="font-normal text-[#595959]">
-                        {chatDraft.length}/{MAX_CHAT_LENGTH}
-                      </span>
-                    </label>
-                    <textarea
-                      id="live-chat-input"
-                      rows={2}
-                      value={chatDraft}
-                      onChange={(event) => {
-                        setChatDraft(event.target.value)
-                        if (chatError) setChatError(null)
-                      }}
-                      placeholder="Tulis pertanyaan atau tanggapan..."
-                      className="w-full rounded-xl border border-[#d8d0dc] bg-white px-3 py-2 text-sm text-[#333333] placeholder:text-[#656565]"
-                    />
-                    {chatError ? (
-                      <p role="alert" className="text-xs font-medium text-[#b91c1c]">
-                        {chatError}
-                      </p>
-                    ) : null}
-                    <Button type="submit" variant="primary" size="sm" fullWidth>
-                      Kirim Pesan
-                    </Button>
-                  </form>
-                </div>
-              ) : null}
-
-              {/* Tab 3: Smart Repeat Request (Minta Ulang) */}
+              {/* Tab 3: Smart Repeat Request (internally scrollable) */}
               {activeTab === "repeat" ? (
                 <div
                   role="tabpanel"
                   id="panel-repeat"
                   aria-labelledby="tab-repeat"
-                  className="flex flex-1 flex-col gap-3 p-4"
+                  className="flex min-h-0 flex-1 flex-col overflow-hidden"
                 >
-                  <div className="space-y-2 rounded-xl border border-[#e6b9f0] bg-[#fdf4ff] p-3.5">
-                    <p className="text-xs font-semibold text-[#7b128e]">
-                      Minta Ulang tanpa menyalakan mikrofon
-                    </p>
-                    <p className="text-xs leading-relaxed text-[#4b2854]">
-                      Mengirim konteks subtitle terakhir kepada host agar penjelasan dapat diulang atau disederhanakan.
-                    </p>
-                    <Button
-                      variant="primary"
-                      size="sm"
-                      fullWidth
-                      onClick={handleSendRepeatRequest}
-                    >
-                      <RepeatHandIcon className="h-4 w-4" />
-                      <span>Kirim Minta Ulang</span>
-                    </Button>
+                  <div className="shrink-0 border-b border-[#ece7f2] p-3">
+                    <div className="space-y-2 rounded-[14px] border border-[#e7df6d] bg-[#fefce8] p-3">
+                      <p className="text-[12px] font-bold text-[#4a4300]">
+                        Minta Ulang tanpa mikrofon
+                      </p>
+                      <button
+                        type="button"
+                        onClick={handleSendRepeatRequest}
+                        className="inline-flex min-h-9 w-full items-center justify-center gap-2 rounded-full bg-[#fdfb95] px-4 text-[12px] font-bold text-[#1e1e24] ring-1 ring-[#d8cf4f] transition-colors hover:bg-[#fcf874]"
+                      >
+                        <RepeatHandIcon className="h-4 w-4" />
+                        <span>Kirim Minta Ulang</span>
+                      </button>
+                    </div>
                   </div>
 
-                  {repeatRequests.length === 0 ? (
-                    <p className="text-xs text-[#595959]">
-                      Belum ada permintaan Minta Ulang pada sesi ini.
-                    </p>
-                  ) : (
-                    <ul className="space-y-2.5">
-                      {repeatRequests.map((req) => (
-                        <li
-                          key={req.requestId}
-                          className="space-y-2 rounded-xl border border-[#ece6ef] bg-[#f9f7fa] p-3"
-                        >
-                          <div className="flex flex-wrap items-center justify-between gap-2">
-                            <span className="text-xs font-semibold text-[#333333]">
-                              {req.requesterName} · {req.createdAtLabel}
-                            </span>
-                            <StatusBadge
-                              tone={
-                                req.status === "sent"
-                                  ? "warning"
-                                  : req.status === "acknowledged"
-                                    ? "processing"
-                                    : "ready"
-                              }
-                              label={
-                                req.status === "sent"
-                                  ? "Permintaan dikirim"
-                                  : req.status === "acknowledged"
-                                    ? "Ditanggapi"
-                                    : "Selesai"
-                              }
-                            />
-                          </div>
-                          <p className="text-xs leading-relaxed text-[#595959]">
-                            {req.contextText
-                              ? `Konteks: "${req.contextText}"`
-                              : "Permintaan umum tanpa potongan subtitle sebelumnya."}
-                          </p>
-                          {role === "host" && req.status !== "closed" ? (
-                            <div className="flex flex-wrap gap-2 pt-1">
-                              {req.status === "sent" ? (
+                  <div className="flex-1 overflow-y-auto p-3">
+                    {repeatRequests.length === 0 ? (
+                      <p className="text-[12px] text-[#6b6b76]">
+                        Belum ada permintaan Minta Ulang pada sesi ini.
+                      </p>
+                    ) : (
+                      <ul className="space-y-2">
+                        {repeatRequests.map((req) => (
+                          <li
+                            key={req.requestId}
+                            className={[
+                              "space-y-1.5 rounded-[14px] border p-3",
+                              req.status === "pending"
+                                ? "border-[#e7df6d] bg-[#fefce8]"
+                                : "border-[#ece7f2] bg-[#faf8fc]",
+                            ].join(" ")}
+                          >
+                            <div className="flex flex-wrap items-center justify-between gap-1.5">
+                              <span className="text-[12px] font-bold text-[#1e1e24]">
+                                {req.requesterName} · {req.createdAtLabel}
+                              </span>
+                              <StatusBadge
+                                tone={
+                                  req.status === "pending"
+                                    ? "warning"
+                                    : req.status === "acknowledged"
+                                      ? "processing"
+                                      : "ready"
+                                }
+                                label={
+                                  req.status === "pending"
+                                    ? "Menunggu host"
+                                    : req.status === "acknowledged"
+                                      ? "Ditanggapi"
+                                      : "Selesai"
+                                }
+                              />
+                            </div>
+                            <p className="text-[12px] leading-relaxed text-[#52525b]">
+                              {req.contextText
+                                ? `"${req.contextText}"`
+                                : "Permintaan umum tanpa potongan subtitle."}
+                            </p>
+                            {role === "host" && req.status !== "closed" ? (
+                              <div className="flex flex-wrap gap-2 pt-0.5">
+                                {req.status === "pending" ? (
+                                  <Button
+                                    variant="soft"
+                                    size="sm"
+                                    onClick={() =>
+                                      handleUpdateRepeatStatus(
+                                        req.requestId,
+                                        "acknowledged"
+                                      )
+                                    }
+                                  >
+                                    Tanggapi
+                                  </Button>
+                                ) : null}
                                 <Button
-                                  variant="soft"
+                                  variant="outline"
                                   size="sm"
                                   onClick={() =>
                                     handleUpdateRepeatStatus(
                                       req.requestId,
-                                      "acknowledged"
+                                      "closed"
                                     )
                                   }
                                 >
-                                  Tanggapi
+                                  Tandai Selesai
                                 </Button>
-                              ) : null}
-                              <Button
-                                variant="outline"
-                                size="sm"
-                                onClick={() =>
-                                  handleUpdateRepeatStatus(
-                                    req.requestId,
-                                    "closed"
-                                  )
-                                }
-                              >
-                                Tandai Selesai
-                              </Button>
-                            </div>
-                          ) : null}
-                        </li>
-                      ))}
-                    </ul>
-                  )}
+                              </div>
+                            ) : null}
+                          </li>
+                        ))}
+                      </ul>
+                    )}
+                  </div>
                 </div>
               ) : null}
             </aside>
           ) : null}
         </div>
+      </main>
 
-        {/* Personal visual preference bar when toggled */}
-        {visualControlsOpen ? (
-          <Card padding="sm" className="flex flex-wrap items-center justify-between gap-3">
-            <div className="flex items-center gap-2 text-xs font-semibold text-[#7b128e]">
-              <AccessibilityIcon className="h-4 w-4" />
-              <span>Pengaturan tampilan pribadi (tidak memengaruhi peserta lain)</span>
-            </div>
+      {/* Centered Google Meet Control Dock matching Figma 497:1012 & 547:969 */}
+      <footer className="sticky bottom-0 z-20 shrink-0 border-t border-[#2a2436] bg-[#1b1822] pb-[env(safe-area-inset-bottom)]">
+        {/* Mobile expandable tray */}
+        {mobileMoreOpen ? (
+          <div className="border-b border-[#2e283b] bg-[#241f2d] px-3 py-2.5 md:hidden">
             <div className="flex flex-wrap items-center gap-2">
-              <Button
-                variant={avatarEnabled ? "soft" : "outline"}
-                size="sm"
-                aria-pressed={avatarEnabled}
-                onClick={() =>
-                  updateVisualPreference({ avatarEnabled: !avatarEnabled })
-                }
+              <button
+                type="button"
+                aria-pressed={Boolean(media.screenStream)}
+                onClick={() => void media.toggleScreenShare()}
+                className={[
+                  "inline-flex min-h-10 items-center gap-1.5 rounded-full px-3.5 text-[12px] font-semibold",
+                  media.screenStream
+                    ? "bg-[#9312aa] text-white"
+                    : "border border-[#453c57] bg-[#1b1822] text-white",
+                ].join(" ")}
               >
-                Avatar: {avatarEnabled ? "Aktif" : "Mati"}
-              </Button>
-              <Button
-                variant={captionsEnabled ? "soft" : "outline"}
-                size="sm"
+                <ScreenShareIcon className="h-4 w-4" />
+                <span>
+                  {media.screenStream ? "Hentikan Layar" : "Bagikan layar"}
+                </span>
+              </button>
+
+              <button
+                type="button"
+                aria-pressed={selfHandRaised}
+                onClick={handleToggleHand}
+                className={[
+                  "inline-flex min-h-10 items-center gap-1.5 rounded-full px-3.5 text-[12px] font-semibold",
+                  selfHandRaised
+                    ? "bg-[#fdfb95] text-[#1e1e24]"
+                    : "border border-[#453c57] bg-[#1b1822] text-white",
+                ].join(" ")}
+              >
+                <HandRaiseIcon className="h-4 w-4" />
+                <span>
+                  {selfHandRaised ? "Turunkan tangan" : "Angkat tangan"}
+                </span>
+              </button>
+
+              <button
+                type="button"
                 aria-pressed={captionsEnabled}
                 onClick={() =>
                   updateVisualPreference({ captionsEnabled: !captionsEnabled })
                 }
-              >
-                Subtitle: {captionsEnabled ? "Aktif" : "Mati"}
-              </Button>
-              <Button
-                variant={avatarSize === "large" ? "soft" : "outline"}
-                size="sm"
-                aria-pressed={avatarSize === "large"}
-                onClick={() =>
-                  updateVisualPreference({
-                    avatarSize: avatarSize === "large" ? "normal" : "large",
-                  })
-                }
-              >
-                Ukuran Avatar: {avatarSize === "large" ? "Diperbesar" : "Normal"}
-              </Button>
-              <Button
-                variant={captionSize === "large" ? "soft" : "outline"}
-                size="sm"
-                aria-pressed={captionSize === "large"}
-                onClick={() =>
-                  updateVisualPreference({
-                    captionSize: captionSize === "large" ? "normal" : "large",
-                  })
-                }
-              >
-                Teks Subtitle: {captionSize === "large" ? "Besar" : "Normal"}
-              </Button>
-            </div>
-          </Card>
-        ) : null}
-      </main>
-
-      {/* Bottom meeting control bar: single compact row on mobile, full bar on md+ */}
-      <footer className="sticky bottom-0 z-20 border-t border-[#e3dce7] bg-white pb-[env(safe-area-inset-bottom)]">
-        {mobileMoreOpen ? (
-          <div className="border-b border-[#ece6ef] bg-[#f9f7fa] px-3 py-2.5 md:hidden">
-            <div className="flex flex-wrap items-center gap-2">
-              <Button
-                variant={media.screenStream ? "primary" : "outline"}
-                size="sm"
-                aria-pressed={Boolean(media.screenStream)}
-                onClick={() => void media.toggleScreenShare()}
-              >
-                <ScreenShareIcon className="h-4 w-4" />
-                <span>
-                  {media.screenStream ? "Hentikan Layar" : "Berbagi Layar"}
-                </span>
-              </Button>
-              <Button
-                variant={selfHandRaised ? "soft" : "outline"}
-                size="sm"
-                aria-pressed={selfHandRaised}
-                onClick={handleToggleHand}
-              >
-                <HandRaiseIcon className="h-4 w-4" />
-                <span>{selfHandRaised ? "Turunkan Tangan" : "Angkat Tangan"}</span>
-              </Button>
-              <Button
-                variant={visualControlsOpen ? "soft" : "outline"}
-                size="sm"
-                aria-expanded={visualControlsOpen}
-                onClick={() => setVisualControlsOpen((prev) => !prev)}
+                className={[
+                  "inline-flex min-h-10 items-center gap-1.5 rounded-full px-3.5 text-[12px] font-bold",
+                  captionsEnabled
+                    ? "bg-[#f8dcff] text-[#6f0d82]"
+                    : "border border-[#453c57] bg-[#1b1822] text-white",
+                ].join(" ")}
               >
                 <CaptionIcon className="h-4 w-4" />
-                <span>Tampilan</span>
-              </Button>
+                <span>CC</span>
+              </button>
+
+              <button
+                type="button"
+                aria-pressed={avatarEnabled}
+                onClick={() =>
+                  updateVisualPreference({ avatarEnabled: !avatarEnabled })
+                }
+                className={[
+                  "inline-flex min-h-10 items-center gap-1.5 rounded-full px-3.5 text-[12px] font-bold",
+                  avatarEnabled
+                    ? "bg-[#f8dcff] text-[#6f0d82]"
+                    : "border border-[#453c57] bg-[#1b1822] text-white",
+                ].join(" ")}
+              >
+                <AccessibilityIcon className="h-4 w-4" />
+                <span>Avatar</span>
+              </button>
             </div>
           </div>
         ) : null}
 
-        {/* Mobile compact 1-row bar */}
-        <div className="grid grid-cols-6 gap-1 px-2 py-2 md:hidden">
+        {/* Mobile compact 1-row 6-button bar */}
+        <div className="grid grid-cols-6 gap-1.5 px-2 py-2 md:hidden">
           <button
             type="button"
             aria-pressed={media.micEnabled}
             onClick={() => void media.toggleMic()}
             className={[
-              "flex min-h-11 flex-col items-center justify-center gap-0.5 rounded-xl px-1 text-[11px] font-semibold",
+              "flex min-h-11 flex-col items-center justify-center gap-0.5 rounded-[12px] px-1 text-[11px] font-semibold",
               media.micEnabled
-                ? "bg-[#9317a8] text-white"
-                : "border border-[#d8d0dc] bg-white text-[#333333]",
+                ? "bg-[#9312aa] text-white"
+                : "bg-white text-[#1e1e24]",
             ].join(" ")}
           >
             {media.micEnabled ? (
@@ -1251,10 +1402,10 @@ export function LiveRoomView({
             aria-pressed={media.cameraEnabled}
             onClick={() => void media.toggleCamera()}
             className={[
-              "flex min-h-11 flex-col items-center justify-center gap-0.5 rounded-xl px-1 text-[11px] font-semibold",
+              "flex min-h-11 flex-col items-center justify-center gap-0.5 rounded-[12px] px-1 text-[11px] font-semibold",
               media.cameraEnabled
-                ? "bg-[#9317a8] text-white"
-                : "border border-[#d8d0dc] bg-white text-[#333333]",
+                ? "bg-[#9312aa] text-white"
+                : "bg-[#262130] text-white",
             ].join(" ")}
           >
             {media.cameraEnabled ? (
@@ -1268,7 +1419,7 @@ export function LiveRoomView({
           <button
             type="button"
             onClick={handleSendRepeatRequest}
-            className="flex min-h-11 flex-col items-center justify-center gap-0.5 rounded-xl bg-[#f8d3ff] px-1 text-[11px] font-semibold text-[#333333]"
+            className="flex min-h-11 flex-col items-center justify-center gap-0.5 rounded-[12px] bg-[#fdfb95] px-1 text-[11px] font-bold text-[#1e1e24]"
           >
             <RepeatHandIcon className="h-4 w-4" />
             <span>Ulang</span>
@@ -1279,10 +1430,10 @@ export function LiveRoomView({
             aria-expanded={sidePanelOpen}
             onClick={() => setSidePanelOpen((prev) => !prev)}
             className={[
-              "flex min-h-11 flex-col items-center justify-center gap-0.5 rounded-xl px-1 text-[11px] font-semibold",
+              "flex min-h-11 flex-col items-center justify-center gap-0.5 rounded-[12px] px-1 text-[11px] font-semibold",
               sidePanelOpen
-                ? "bg-[#fdf4ff] text-[#7b128e] border border-[#e6b9f0]"
-                : "border border-[#d8d0dc] bg-white text-[#333333]",
+                ? "bg-[#f8dcff] text-[#6f0d82]"
+                : "bg-[#262130] text-white",
             ].join(" ")}
           >
             <ChatBubbleIcon className="h-4 w-4" />
@@ -1294,10 +1445,10 @@ export function LiveRoomView({
             aria-expanded={mobileMoreOpen}
             onClick={() => setMobileMoreOpen((prev) => !prev)}
             className={[
-              "flex min-h-11 flex-col items-center justify-center gap-0.5 rounded-xl px-1 text-[11px] font-semibold",
+              "flex min-h-11 flex-col items-center justify-center gap-0.5 rounded-[12px] px-1 text-[11px] font-semibold",
               mobileMoreOpen
-                ? "bg-[#fdf4ff] text-[#7b128e] border border-[#e6b9f0]"
-                : "border border-[#d8d0dc] bg-white text-[#333333]",
+                ? "bg-[#f8dcff] text-[#6f0d82]"
+                : "bg-[#262130] text-white",
             ].join(" ")}
           >
             <CaptionIcon className="h-4 w-4" />
@@ -1313,112 +1464,163 @@ export function LiveRoomView({
                 handleLeaveOnly()
               }
             }}
-            className="flex min-h-11 flex-col items-center justify-center gap-0.5 rounded-xl bg-[#b91c1c] px-1 text-[11px] font-semibold text-white"
+            className="flex min-h-11 flex-col items-center justify-center gap-0.5 rounded-[12px] bg-[#dc2626] px-1 text-[11px] font-bold text-white"
           >
             <PhoneOffIcon className="h-4 w-4" />
             <span>Keluar</span>
           </button>
         </div>
 
-        {/* Desktop & tablet full control bar */}
-        <div className="mx-auto hidden max-w-[1440px] flex-wrap items-center justify-between gap-2 px-4 py-3 sm:px-6 md:flex">
-          <div className="flex flex-wrap items-center gap-2">
-            <Button
-              variant={media.micEnabled ? "primary" : "outline"}
-              size="sm"
-              aria-pressed={media.micEnabled}
-              onClick={() => void media.toggleMic()}
-            >
-              {media.micEnabled ? (
-                <MicIcon className="h-4 w-4" />
-              ) : (
-                <MicOffIcon className="h-4 w-4" />
-              )}
-              <span>{media.micEnabled ? "Mikrofon" : "Mic Mati"}</span>
-            </Button>
+        {/* Desktop Centered Google Meet Dock matching Figma 497:1012 */}
+        <div className="mx-auto hidden h-[70px] max-w-[1600px] items-center justify-center gap-2.5 px-5 md:flex">
+          <button
+            type="button"
+            aria-pressed={media.micEnabled}
+            aria-label={
+              media.micEnabled ? "Matikan mikrofon" : "Nyalakan mikrofon"
+            }
+            onClick={() => void media.toggleMic()}
+            className={[
+              "flex h-[44px] w-[44px] items-center justify-center rounded-full transition-colors",
+              media.micEnabled
+                ? "bg-[#9312aa] text-white hover:bg-[#7b0f8f]"
+                : "bg-white text-[#1e1e24] hover:bg-[#f4eff6]",
+            ].join(" ")}
+          >
+            {media.micEnabled ? (
+              <MicIcon className="h-5 w-5" />
+            ) : (
+              <MicOffIcon className="h-5 w-5" />
+            )}
+          </button>
 
-            <Button
-              variant={media.cameraEnabled ? "primary" : "outline"}
-              size="sm"
-              aria-pressed={media.cameraEnabled}
-              onClick={() => void media.toggleCamera()}
-            >
-              {media.cameraEnabled ? (
-                <VideoLiveIcon className="h-4 w-4" />
-              ) : (
-                <CameraOffIcon className="h-4 w-4" />
-              )}
-              <span>{media.cameraEnabled ? "Kamera" : "Kamera Mati"}</span>
-            </Button>
+          <button
+            type="button"
+            aria-pressed={media.cameraEnabled}
+            aria-label={
+              media.cameraEnabled ? "Matikan kamera" : "Nyalakan kamera"
+            }
+            onClick={() => void media.toggleCamera()}
+            className={[
+              "flex h-[44px] w-[44px] items-center justify-center rounded-full transition-colors",
+              media.cameraEnabled
+                ? "bg-[#9312aa] text-white hover:bg-[#7b0f8f]"
+                : "bg-[#262130] text-white hover:bg-[#352e42]",
+            ].join(" ")}
+          >
+            {media.cameraEnabled ? (
+              <VideoLiveIcon className="h-5 w-5" />
+            ) : (
+              <CameraOffIcon className="h-5 w-5" />
+            )}
+          </button>
 
-            <Button
-              variant={media.screenStream ? "primary" : "outline"}
-              size="sm"
-              aria-pressed={Boolean(media.screenStream)}
-              onClick={() => void media.toggleScreenShare()}
-            >
-              <ScreenShareIcon className="h-4 w-4" />
-              <span>
-                {media.screenStream ? "Hentikan Layar" : "Berbagi Layar"}
-              </span>
-            </Button>
-          </div>
+          <button
+            type="button"
+            aria-pressed={Boolean(media.screenStream)}
+            onClick={() => void media.toggleScreenShare()}
+            className={[
+              "inline-flex min-h-[42px] items-center gap-2 rounded-full px-4 text-[13px] font-semibold transition-colors",
+              media.screenStream
+                ? "bg-[#9312aa] text-white hover:bg-[#7b0f8f]"
+                : "bg-[#262130] text-white hover:bg-[#352e42]",
+            ].join(" ")}
+          >
+            <ScreenShareIcon className="h-4 w-4" />
+            <span>
+              {media.screenStream ? "Hentikan layar" : "Bagikan layar"}
+            </span>
+          </button>
 
-          <div className="flex flex-wrap items-center gap-2">
-            <Button
-              variant={selfHandRaised ? "soft" : "outline"}
-              size="sm"
-              aria-pressed={selfHandRaised}
-              onClick={handleToggleHand}
-            >
-              <HandRaiseIcon className="h-4 w-4" />
-              <span>{selfHandRaised ? "Turunkan Tangan" : "Angkat Tangan"}</span>
-            </Button>
+          <button
+            type="button"
+            aria-pressed={selfHandRaised}
+            onClick={handleToggleHand}
+            className={[
+              "inline-flex min-h-[42px] items-center gap-2 rounded-full px-4 text-[13px] font-semibold transition-colors",
+              selfHandRaised
+                ? "bg-[#fdfb95] text-[#1e1e24]"
+                : "bg-[#262130] text-white hover:bg-[#352e42]",
+            ].join(" ")}
+          >
+            <HandRaiseIcon className="h-4 w-4" />
+            <span>
+              {selfHandRaised ? "Turunkan tangan" : "Angkat tangan"}
+            </span>
+          </button>
 
-            <Button
-              variant="soft"
-              size="sm"
-              onClick={handleSendRepeatRequest}
-            >
-              <RepeatHandIcon className="h-4 w-4" />
-              <span>Minta Ulang</span>
-            </Button>
+          <button
+            type="button"
+            onClick={handleSendRepeatRequest}
+            className="inline-flex min-h-[42px] items-center gap-2 rounded-full bg-[#fdfb95] px-4 text-[13px] font-bold text-[#1e1e24] transition-colors hover:bg-[#fcf874]"
+          >
+            <RepeatHandIcon className="h-4 w-4" />
+            <span>Minta Ulang</span>
+          </button>
 
-            <Button
-              variant={visualControlsOpen ? "soft" : "outline"}
-              size="sm"
-              aria-expanded={visualControlsOpen}
-              onClick={() => setVisualControlsOpen((prev) => !prev)}
-            >
-              <CaptionIcon className="h-4 w-4" />
-              <span>Tampilan</span>
-            </Button>
+          <button
+            type="button"
+            aria-pressed={captionsEnabled}
+            onClick={() =>
+              updateVisualPreference({ captionsEnabled: !captionsEnabled })
+            }
+            className={[
+              "inline-flex min-h-[42px] items-center gap-1.5 rounded-full px-4 text-[13px] font-bold transition-colors",
+              captionsEnabled
+                ? "bg-[#f8dcff] text-[#6f0d82] hover:bg-[#f2c6ff]"
+                : "bg-[#262130] text-[#e6deed] hover:bg-[#352e42]",
+            ].join(" ")}
+          >
+            <CaptionIcon className="h-4 w-4" />
+            <span>CC</span>
+          </button>
 
-            <Button
-              variant={sidePanelOpen ? "soft" : "outline"}
-              size="sm"
-              aria-expanded={sidePanelOpen}
-              onClick={() => setSidePanelOpen((prev) => !prev)}
-            >
-              <ChatBubbleIcon className="h-4 w-4" />
-              <span>Panel</span>
-            </Button>
+          <button
+            type="button"
+            aria-pressed={avatarEnabled}
+            onClick={() =>
+              updateVisualPreference({ avatarEnabled: !avatarEnabled })
+            }
+            className={[
+              "inline-flex min-h-[42px] items-center gap-1.5 rounded-full px-4 text-[13px] font-bold transition-colors",
+              avatarEnabled
+                ? "bg-[#f8dcff] text-[#6f0d82] hover:bg-[#f2c6ff]"
+                : "bg-[#262130] text-[#e6deed] hover:bg-[#352e42]",
+            ].join(" ")}
+          >
+            <AccessibilityIcon className="h-4 w-4" />
+            <span>Avatar</span>
+          </button>
 
-            <Button
-              variant="danger"
-              size="sm"
-              onClick={() => {
-                if (role === "host") {
-                  setEndDialogOpen(true)
-                } else {
-                  handleLeaveOnly()
-                }
-              }}
-            >
-              <PhoneOffIcon className="h-4 w-4" />
-              <span>{role === "host" ? "Akhiri / Keluar" : "Keluar"}</span>
-            </Button>
-          </div>
+          <button
+            type="button"
+            aria-expanded={sidePanelOpen}
+            onClick={() => setSidePanelOpen((prev) => !prev)}
+            className={[
+              "inline-flex min-h-[42px] items-center gap-1.5 rounded-full px-4 text-[13px] font-semibold transition-colors",
+              sidePanelOpen
+                ? "bg-[#342c44] text-white ring-1 ring-[#7c5699]"
+                : "bg-[#262130] text-[#e6deed] hover:bg-[#352e42]",
+            ].join(" ")}
+          >
+            <ChatBubbleIcon className="h-4 w-4" />
+            <span>Panel</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
+              if (role === "host") {
+                setEndDialogOpen(true)
+              } else {
+                handleLeaveOnly()
+              }
+            }}
+            className="inline-flex min-h-[42px] items-center gap-2 rounded-full bg-[#dc2626] px-5 text-[13px] font-bold text-white transition-colors hover:bg-[#b91c1c]"
+          >
+            <PhoneOffIcon className="h-4 w-4" />
+            <span>{role === "host" ? "Keluar Panggilan" : "Keluar"}</span>
+          </button>
         </div>
       </footer>
 
@@ -1446,7 +1648,7 @@ export function LiveRoomView({
           </>
         }
       >
-        <p className="text-sm leading-relaxed text-[#595959]">
+        <p className="text-sm leading-relaxed text-[#6b6b76]">
           Jika pertemuan diakhiri untuk semua peserta, tautan sesi ini tidak dapat dimasuki kembali.
         </p>
       </Dialog>
@@ -1476,7 +1678,7 @@ export function LiveRoomView({
           </>
         }
       >
-        <p className="text-sm leading-relaxed text-[#595959]">
+        <p className="text-sm leading-relaxed text-[#6b6b76]">
           Pada versi terintegrasi (S2-03), peserta yang dikeluarkan juga akan dicegah masuk kembali ke sesi yang sama.
         </p>
       </Dialog>
