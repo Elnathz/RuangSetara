@@ -1,4 +1,9 @@
-import { AccessToken, RoomServiceClient } from "livekit-server-sdk"
+import {
+  AccessToken,
+  RoomServiceClient,
+  WebhookReceiver,
+  type WebhookEvent,
+} from "livekit-server-sdk"
 
 export class LiveKitConfigError extends Error {
   constructor(message: string) {
@@ -58,6 +63,39 @@ export async function deleteLiveKitRoom(roomName: string): Promise<void> {
   } catch {
     // Idempotent: room may already be closed or expired on the SFU.
   }
+}
+
+export function isLiveKitNotFoundError(err: unknown): boolean {
+  if (!err || typeof err !== "object") return false
+  const candidate = err as { status?: unknown; code?: unknown }
+  return candidate.status === 404 || candidate.code === "not_found"
+}
+
+export async function removeLiveKitParticipant(
+  roomName: string,
+  identity: string
+): Promise<void> {
+  const { httpUrl, apiKey, apiSecret } = getLiveKitConfig()
+  const client = new RoomServiceClient(httpUrl, apiKey, apiSecret)
+  try {
+    await client.removeParticipant(roomName, identity)
+  } catch (err) {
+    // Only treat missing participant/room as idempotent success; surface transient/auth errors.
+    if (isLiveKitNotFoundError(err)) {
+      return
+    }
+    throw err
+  }
+}
+
+export async function verifyAndParseLiveKitWebhook(
+  rawBody: string,
+  authHeader: string,
+  credentials?: { apiKey: string; apiSecret: string }
+): Promise<WebhookEvent> {
+  const { apiKey, apiSecret } = credentials ?? getLiveKitConfig()
+  const receiver = new WebhookReceiver(apiKey, apiSecret)
+  return receiver.receive(rawBody, authHeader)
 }
 
 export async function createLiveKitJoinToken(params: {
