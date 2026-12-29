@@ -100,8 +100,8 @@ export async function POST(request: Request): Promise<Response> {
 
   const eventId = event.id?.trim() ?? ""
   const eventType = event.event?.trim() ?? ""
-  if (!eventId || !eventType) {
-    return apiError("INVALID_INPUT", "Payload event webhook tidak lengkap.", {
+  if (!eventId || eventId.length > 128 || !eventType) {
+    return apiError("INVALID_INPUT", "Payload event webhook tidak lengkap atau tidak valid.", {
       status: 400,
       requestId,
     })

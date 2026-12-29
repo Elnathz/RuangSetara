@@ -140,7 +140,7 @@ export async function POST(
       })
     }
 
-    handRaiseStore.clearUser(id, row.target_user_id)
+    handRaiseStore.clearUser(id.toLowerCase(), row.target_user_id.toLowerCase())
 
     if (row.provider_room) {
       try {

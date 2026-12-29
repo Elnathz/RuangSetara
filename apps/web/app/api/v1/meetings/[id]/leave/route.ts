@@ -72,7 +72,7 @@ export async function POST(
       })
     }
 
-    handRaiseStore.clearUser(id, user.id)
+    handRaiseStore.clearUser(id.toLowerCase(), user.id.toLowerCase())
 
     return new Response(null, {
       status: 204,

@@ -309,12 +309,52 @@ test("HandRaiseStore tracks FIFO hands, clears on lower/eject/end, and enforces 
   assert.equal(twelfth.ok, false)
   assert.equal(twelfth.entry.raised, false)
 
-  // listRaisedHands prunes expired rooms even without a subsequent setHand
+  // listRaisedHands keeps room alive within 5h TTL and prunes expired rooms after 5h
   assert.equal(
-    store.listRaisedHands("room-200", t0 + 3 * 60 * 60 * 1_000).length,
+    store.listRaisedHands("room-200", t0 + 4 * 60 * 60 * 1_000).length,
+    1
+  )
+  assert.equal(
+    store.listRaisedHands("room-200", t0 + 6 * 60 * 60 * 1_000).length,
     0
   )
 
   store.clearRoom("room-cap")
   assert.deepEqual(store.listRaisedHands("room-cap", t0 + 3_200), [])
+})
+
+test("HandRaiseStore normalizes UUID casing, prevents casing-variant eviction DoS, and preserves FIFO on re-raise", () => {
+  const store = new HandRaiseStore()
+  const roomLower = "00000000-0000-4000-8000-abcdef000101"
+  const roomUpper = roomLower.toUpperCase()
+  const userA = "00000000-0000-4000-8000-abcdef000301"
+  const userB = "00000000-0000-4000-8000-abcdef000302"
+  const t0 = 1_700_000_000_000
+
+  store.setHand({ roomId: roomLower, userId: userA, displayName: "A", raised: true }, t0)
+  store.setHand({ roomId: roomUpper, userId: userB.toUpperCase(), displayName: "B", raised: true }, t0 + 1_000)
+
+  // Re-raising by A must NOT push A behind B in FIFO order
+  const reRaised = store.setHand(
+    { roomId: roomUpper, userId: userA.toUpperCase(), displayName: "A", raised: true },
+    t0 + 2_000
+  )
+  assert.deepEqual(
+    reRaised.raisedHands.map((h) => h.user_id),
+    [userA, userB]
+  )
+
+  // 200 casing variants of the same room UUID map to 1 bucket and cannot evict active hands
+  for (let i = 0; i < 205; i++) {
+    const hex = (i % 2 === 0 ? roomUpper : roomLower)
+    store.setHand(
+      { roomId: hex, userId: userA, displayName: "A", raised: true },
+      t0 + 3_000 + i
+    )
+  }
+  assert.equal(store.listRaisedHands(roomLower, t0 + 4_000).length, 2)
+
+  // clearRoom with lowercase clears bucket created/updated with uppercase
+  store.clearRoom(roomLower)
+  assert.deepEqual(store.listRaisedHands(roomUpper, t0 + 4_500), [])
 })

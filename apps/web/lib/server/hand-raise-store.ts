@@ -14,9 +14,13 @@ export interface HandRaisePublicEntry {
 }
 
 // Ephemeral per-room hand-raise state (TDD §7.3); never persisted as academic logs.
-const ROOM_IDLE_TTL_MS = 2 * 60 * 60 * 1_000
+const ROOM_IDLE_TTL_MS = 5 * 60 * 60 * 1_000
 const MAX_ACTIVE_ROOMS = 200
 const MAX_HANDS_PER_ROOM = 11
+
+function normalizeId(value: string): string {
+  return value.trim().toLowerCase()
+}
 
 interface RoomHandBucket {
   hands: Map<string, HandRaiseEntry>
@@ -49,58 +53,69 @@ export class HandRaiseStore {
     raisedHands: HandRaisePublicEntry[]
   } {
     this.pruneExpiredRooms(nowMs)
+    const roomId = normalizeId(params.roomId)
+    const userId = normalizeId(params.userId)
 
     const updatedAt = new Date(nowMs).toISOString()
     const publicEntry: HandRaisePublicEntry = {
-      user_id: params.userId,
+      user_id: userId,
       display_name: params.displayName,
       raised: params.raised,
       updated_at: updatedAt,
     }
 
     if (!params.raised) {
-      this.clearUser(params.roomId, params.userId)
+      this.clearUser(roomId, userId)
       return {
         ok: true,
         entry: publicEntry,
-        raisedHands: this.listRaisedHands(params.roomId, nowMs),
+        raisedHands: this.listRaisedHands(roomId, nowMs),
       }
     }
 
-    let bucket = this.rooms.get(params.roomId)
+    let bucket = this.rooms.get(roomId)
     if (!bucket) {
       if (this.rooms.size >= MAX_ACTIVE_ROOMS) {
         this.evictOldestIdleRoom()
       }
       bucket = { hands: new Map(), touchedAtMs: nowMs }
-      this.rooms.set(params.roomId, bucket)
+      this.rooms.set(roomId, bucket)
     } else {
       bucket.touchedAtMs = nowMs
     }
 
-    if (!bucket.hands.has(params.userId) && bucket.hands.size >= MAX_HANDS_PER_ROOM) {
+    const existing = bucket.hands.get(userId)
+    if (!existing && bucket.hands.size >= MAX_HANDS_PER_ROOM) {
       return {
         ok: false,
         entry: { ...publicEntry, raised: false },
-        raisedHands: this.listRaisedHands(params.roomId, nowMs),
+        raisedHands: this.listRaisedHands(roomId, nowMs),
       }
     }
 
-    bucket.hands.set(params.userId, {
-      ...publicEntry,
-      updated_at_ms: nowMs,
-    })
+    // Preserve original FIFO position when an already-raised user sends { raised: true } again.
+    const nextEntry: HandRaiseEntry = existing
+      ? {
+          ...existing,
+          display_name: params.displayName,
+        }
+      : {
+          ...publicEntry,
+          updated_at_ms: nowMs,
+        }
+
+    bucket.hands.set(userId, nextEntry)
 
     return {
       ok: true,
-      entry: publicEntry,
-      raisedHands: this.listRaisedHands(params.roomId, nowMs),
+      entry: toPublicEntry(nextEntry),
+      raisedHands: this.listRaisedHands(roomId, nowMs),
     }
   }
 
   listRaisedHands(roomId: string, nowMs = Date.now()): HandRaisePublicEntry[] {
     this.pruneExpiredRooms(nowMs)
-    const bucket = this.rooms.get(roomId)
+    const bucket = this.rooms.get(normalizeId(roomId))
     if (!bucket) return []
 
     return [...bucket.hands.values()]
@@ -109,16 +124,17 @@ export class HandRaiseStore {
   }
 
   clearUser(roomId: string, userId: string): void {
-    const bucket = this.rooms.get(roomId)
+    const normalizedRoomId = normalizeId(roomId)
+    const bucket = this.rooms.get(normalizedRoomId)
     if (!bucket) return
-    bucket.hands.delete(userId)
+    bucket.hands.delete(normalizeId(userId))
     if (bucket.hands.size === 0) {
-      this.rooms.delete(roomId)
+      this.rooms.delete(normalizedRoomId)
     }
   }
 
   clearRoom(roomId: string): void {
-    this.rooms.delete(roomId)
+    this.rooms.delete(normalizeId(roomId))
   }
 
   resetAll(): void {

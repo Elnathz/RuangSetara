@@ -171,6 +171,7 @@ DECLARE
   v_member public.meeting_members%ROWTYPE;
   v_target_uid uuid;
   v_active_count integer;
+  v_other_active_sid text;
   v_retry_kick boolean := false;
   v_outcome text := 'ignored_event_type';
   v_meeting_id uuid := NULL;
@@ -349,7 +350,12 @@ BEGIN
           v_outcome := 'ignored_stale';
         ELSIF p_event_created_at IS NOT NULL
           AND v_member.last_provider_event_at IS NOT NULL
-          AND p_event_created_at < v_member.last_provider_event_at THEN
+          AND p_event_created_at < v_member.last_provider_event_at
+          AND (
+            v_sid IS NULL
+            OR v_member.last_participant_sid IS NULL
+            OR v_sid = v_member.last_participant_sid
+          ) THEN
           v_outcome := 'ignored_stale';
         ELSIF v_member.state = 'joined'
           AND p_event_created_at IS NOT NULL
@@ -382,13 +388,17 @@ BEGIN
               first_joined_at = coalesce(mm.first_joined_at, now()),
               last_seen_at = now(),
               left_at = NULL,
-              last_provider_event_at = coalesce(p_event_created_at, mm.last_provider_event_at),
+              last_provider_event_at = CASE
+                WHEN p_event_created_at IS NULL THEN mm.last_provider_event_at
+                WHEN mm.last_provider_event_at IS NULL THEN p_event_created_at
+                ELSE greatest(mm.last_provider_event_at, p_event_created_at)
+              END,
               last_provider_event_type = CASE
                 WHEN p_event_created_at IS NOT NULL THEN 'participant_joined'
                 ELSE mm.last_provider_event_type
               END,
               last_participant_sid = CASE
-                WHEN p_event_created_at IS NOT NULL AND v_sid IS NOT NULL THEN v_sid
+                WHEN v_sid IS NOT NULL THEN v_sid
                 ELSE mm.last_participant_sid
               END
             WHERE mm.meeting_id = v_meeting.id
@@ -404,13 +414,17 @@ BEGIN
             first_joined_at = coalesce(mm.first_joined_at, now()),
             last_seen_at = now(),
             left_at = NULL,
-            last_provider_event_at = coalesce(p_event_created_at, mm.last_provider_event_at),
+            last_provider_event_at = CASE
+              WHEN p_event_created_at IS NULL THEN mm.last_provider_event_at
+              WHEN mm.last_provider_event_at IS NULL THEN p_event_created_at
+              ELSE greatest(mm.last_provider_event_at, p_event_created_at)
+            END,
             last_provider_event_type = CASE
               WHEN p_event_created_at IS NOT NULL THEN 'participant_joined'
               ELSE mm.last_provider_event_type
             END,
             last_participant_sid = CASE
-              WHEN p_event_created_at IS NOT NULL AND v_sid IS NOT NULL THEN v_sid
+              WHEN v_sid IS NOT NULL THEN v_sid
               ELSE mm.last_participant_sid
             END
           WHERE mm.meeting_id = v_meeting.id
@@ -477,7 +491,11 @@ BEGIN
           v_outcome := 'ignored_not_joined';
         ELSIF p_event_created_at IS NOT NULL
           AND v_member.last_provider_event_at IS NOT NULL
-          AND p_event_created_at < v_member.last_provider_event_at THEN
+          AND p_event_created_at < v_member.last_provider_event_at
+          AND (
+            v_sid IS NULL
+            OR v_member.last_participant_sid IS NULL
+          ) THEN
           v_outcome := 'ignored_stale';
         ELSIF v_sid IS NOT NULL
           AND v_member.last_participant_sid IS NOT NULL
@@ -493,25 +511,62 @@ BEGIN
           -- Ignore leave event from a different connection while the tracked SID has not left.
           v_outcome := 'ignored_stale';
         ELSE
-          UPDATE public.meeting_members mm
-          SET
-            state = 'left',
-            reserved_until = NULL,
-            left_at = now(),
-            last_seen_at = now(),
-            last_provider_event_at = coalesce(p_event_created_at, mm.last_provider_event_at),
-            last_provider_event_type = CASE
-              WHEN p_event_created_at IS NOT NULL THEN 'participant_left'
-              ELSE mm.last_provider_event_type
-            END,
-            last_participant_sid = CASE
-              WHEN p_event_created_at IS NOT NULL AND v_sid IS NOT NULL THEN v_sid
-              ELSE mm.last_participant_sid
-            END
-          WHERE mm.meeting_id = v_meeting.id
-            AND mm.user_id = v_target_uid;
+          -- Before transitioning to left, verify no other concurrent SID for this user
+          -- is still active (joined without a matching participant_left).
+          SELECT j.participant_sid
+          INTO v_other_active_sid
+          FROM public.livekit_webhook_events j
+          WHERE j.meeting_id = v_meeting.id
+            AND j.participant_identity = v_identity
+            AND j.event_type = 'participant_joined'
+            AND j.outcome IN ('joined', 'joined_concurrent_sid')
+            AND j.participant_sid IS NOT NULL
+            AND (v_sid IS NULL OR j.participant_sid <> v_sid)
+            AND NOT EXISTS (
+              SELECT 1
+              FROM public.livekit_webhook_events l
+              WHERE l.meeting_id = v_meeting.id
+                AND l.participant_identity = v_identity
+                AND l.participant_sid = j.participant_sid
+                AND l.event_type = 'participant_left'
+            )
+          ORDER BY j.processed_at DESC
+          LIMIT 1;
 
-          v_outcome := 'left';
+          IF v_other_active_sid IS NOT NULL THEN
+            UPDATE public.meeting_members mm
+            SET
+              last_seen_at = now(),
+              last_participant_sid = v_other_active_sid
+            WHERE mm.meeting_id = v_meeting.id
+              AND mm.user_id = v_target_uid;
+
+            v_outcome := 'ignored_stale';
+          ELSE
+            UPDATE public.meeting_members mm
+            SET
+              state = 'left',
+              reserved_until = NULL,
+              left_at = now(),
+              last_seen_at = now(),
+              last_provider_event_at = CASE
+                WHEN p_event_created_at IS NULL THEN mm.last_provider_event_at
+                WHEN mm.last_provider_event_at IS NULL THEN p_event_created_at
+                ELSE greatest(mm.last_provider_event_at, p_event_created_at)
+              END,
+              last_provider_event_type = CASE
+                WHEN p_event_created_at IS NOT NULL THEN 'participant_left'
+                ELSE mm.last_provider_event_type
+              END,
+              last_participant_sid = CASE
+                WHEN v_sid IS NOT NULL THEN v_sid
+                ELSE mm.last_participant_sid
+              END
+            WHERE mm.meeting_id = v_meeting.id
+              AND mm.user_id = v_target_uid;
+
+            v_outcome := 'left';
+          END IF;
         END IF;
       END IF;
     END IF;

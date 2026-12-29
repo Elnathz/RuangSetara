@@ -178,8 +178,8 @@ export async function POST(
       "Peserta RuangSetara"
 
     const state = handRaiseStore.setHand({
-      roomId: id,
-      userId: user.id,
+      roomId: meeting.id,
+      userId: user.id.toLowerCase(),
       displayName,
       raised: validated.data.raised,
     })
@@ -194,7 +194,7 @@ export async function POST(
 
     return apiSuccess(
       {
-        meeting_id: id,
+        meeting_id: meeting.id,
         user_id: state.entry.user_id,
         display_name: state.entry.display_name,
         raised: state.entry.raised,
