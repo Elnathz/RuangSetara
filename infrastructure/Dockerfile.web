@@ -6,6 +6,7 @@ COPY package.json pnpm-lock.yaml pnpm-workspace.yaml ./
 COPY apps/web/package.json apps/web/package.json
 RUN pnpm install --frozen-lockfile
 COPY apps/web apps/web
+COPY assets/avatars assets/avatars
 RUN pnpm build && chown -R node:node /app
 USER node
 ENV NODE_ENV=production
