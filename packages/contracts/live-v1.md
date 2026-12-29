@@ -1,41 +1,69 @@
 # Kontrak event Live v1
 
-Draft S1-09 untuk FR-06. Event Live menghubungkan bot penerjemahan, layanan pertemuan, dan browser. Farros memeriksa keluaran bot, Ilham memeriksa integrasi LiveKit dan identitas pengirim, dan Iqbal memeriksa tampilan subtitle, status, serta pemutaran animasi.
+Kontrak final v1 (WBS S1-09 · FR-06, FR-07, FR-13) berdasarkan kesepakatan lintas-role pada Issue #3. Event Live menghubungkan bot penerjemahan (Farros), layanan pertemuan & server LiveKit (Ilham), serta browser (Iqbal).
+
+## Identitas LiveKit dan otoritas epoch
+
+- **Identitas peserta:** Server aplikasi menerbitkan token LiveKit peserta dengan `identity = <user_uuid>` (UUID akun pada Supabase).
+- **Identitas bot:** Bot penerjemahan bergabung dengan `identity = rs-bot-<room_id>`. Browser hanya memproses event sistem yang publisher-nya cocok dengan `bot_identity` pada snapshot server.
+- **Roster & prioritas host:** Server mengirim daftar peserta aktif beserta `host_id` ke bot untuk memungkinkan prioritas pembicara host (TDD §7.2).
+- **Pembagian epoch & urutan:**
+  - **Server aplikasi** menetapkan `room_epoch` secara monoton setiap kali worker dimulai atau di-restart, dan menyimpannya sebagai acuan snapshot.
+  - **Bot penerjemahan** menaikkan `speaker_epoch` saat pergantian pembicara aktif terkonfirmasi dan menaikkan `seq` secara monoton dalam satu `room_epoch`.
 
 ## Format umum
 
-Setiap objek dikirim sebagai satu paket data LiveKit. Caption final, rencana animasi, dan perubahan status penting memakai paket andal. Batas payload internal adalah 12 KiB.
+Setiap objek dikirim sebagai satu paket data LiveKit. Caption final, rencana animasi, dan perubahan status penting memakai paket andal (`reliable: true`). Batas payload internal adalah **12 KiB**.
 
 | Field | Aturan |
 | --- | --- |
 | `schema_version` | Angka `1`. |
 | `event_id`, `room_id` | UUID event dan UUID room. Browser menggunakan `event_id` untuk membuang duplikat. |
-| `room_epoch`, `speaker_epoch` | Bilangan bulat. `room_epoch` berubah saat worker restart. `speaker_epoch` berubah saat pembicara aktif berganti. |
-| `seq` | Nomor urut yang meningkat dalam satu `room_epoch`. |
+| `room_epoch`, `speaker_epoch` | Bilangan bulat. `room_epoch` ditetapkan server dan berubah saat worker restart. `speaker_epoch` ditetapkan bot dan berubah saat pembicara aktif berganti. |
+| `seq` | Nomor urut yang meningkat monoton dalam satu `room_epoch`. |
 | `topic`, `data` | Nama event dan payload sesuai tabel di bawah. |
-| `sent_at` | Waktu pengiriman dari server dalam ISO 8601 UTC. |
+| `sent_at` | Waktu pengiriman dari server/bot dalam ISO 8601 UTC. |
+
+Seluruh acuan waktu pada v1 memakai **ISO 8601 UTC** (`server_now`, `sent_at`, `spoken_end_at`, `starts_at`, `expires_at`) bersama `seq` untuk urutan. Field `t_rel_ms` **tidak digunakan pada v1**.
 
 Browser memeriksa identitas pengirim dari LiveKit terhadap snapshot server. Abaikan event dari pengirim, versi, atau room yang tidak cocok, serta event dengan `room_epoch` atau `speaker_epoch` yang lebih lama dari nilai aktif. Gunakan `event_id` untuk deduplikasi dan `seq` untuk urutan dalam `room_epoch` yang sama.
 
-Saat koneksi pulih atau bot terverifikasi mengirim `room_epoch` yang lebih baru, ambil `GET /api/v1/meetings/{id}/snapshot` sebelum melanjutkan animasi. Snapshot menjadi acuan untuk identitas pengirim, epoch aktif, status, dan 1–2 segmen terakhir yang masih relevan. Saat `room_epoch` berubah, kosongkan antrean dan reset urutan. Pada room epoch yang sama, event terurut dari bot terverifikasi boleh menaikkan `speaker_epoch`. Batalkan cue dari pembicara sebelumnya. Subtitle dari snapshot boleh tampil sebagai konteks. Putar hanya rencana yang cocok dengan epoch aktif dan masih dalam tenggat awalnya.
+Saat koneksi pulih atau bot terverifikasi mengirim `room_epoch` yang lebih baru, ambil `GET /api/v1/meetings/{id}/snapshot` sebelum melanjutkan animasi. Snapshot menjadi acuan untuk identitas pengirim, `context_id`, epoch aktif, status, roster, state Minta Ulang, dan 1–2 segmen terakhir yang masih relevan. Saat `room_epoch` berubah, kosongkan antrean dan reset urutan. Pada `room_epoch` yang sama, event terurut dari bot terverifikasi boleh menaikkan `speaker_epoch`. Batalkan cue dari pembicara sebelumnya. Subtitle dari snapshot boleh tampil sebagai konteks. Putar hanya rencana yang cocok dengan epoch aktif dan masih dalam tenggat awalnya.
 
-Jika heartbeat bot berhenti melewati ambang awal 5–8 detik dari TDD §7.3, tampilkan status gangguan penerjemahan. Video, audio pertemuan, dan chat tetap berfungsi selama koneksinya tersedia.
+**Heartbeat (`rs.heartbeat`):** Bot mengirim paket `rs.heartbeat` setiap **2 detik** (disarankan `reliable: false`) memakai envelope umum v1 yang sama. Payload minimum `data`:
+
+```json
+{
+  "epoch": 2,
+  "status": "listening",
+  "active_speaker_id": "00000000-0000-4000-8000-000000000301",
+  "last_seq": 44
+}
+```
+
+**Aturan reset watchdog 6 detik:** Browser mereset penghitung gangguan **6 detik** hanya ketika menerima paket terverifikasi dari `bot_identity` pada `room_epoch` aktif untuk salah satu topik bot: `rs.heartbeat`, `rs.caption.final`, `rs.animation.plan`, atau `rs.status`. Paket dari peserta lain (mis. `chat.message`) atau dari `room_epoch` lama **tidak** mereset penghitung. Jika penghitung melewati **6 detik** tanpa paket bot yang valid, browser menampilkan status gangguan penerjemahan (`disrupted`). Video, audio pertemuan, dan chat tetap berfungsi selama koneksinya tersedia.
 
 ## Snapshot Live
 
-`GET /api/v1/meetings/{id}/snapshot` mengembalikan respons `{ data, request_id }` untuk anggota room yang berwenang. Bentuk di bawah adalah usulan bagian penerjemahan untuk review. Kontrol room dan state Minta Ulang mengikuti akses host dan peserta pada TDD §15.2.
+`GET /api/v1/meetings/{id}/snapshot` mengembalikan respons `{ data, request_id }` untuk anggota room aktif yang berwenang.
 
-- `room_id`, `room_epoch`, dan `speaker_epoch` mengikat event ke room, worker, dan pembicara aktif. `bot_identity` adalah identitas publisher LiveKit dari server. Jika nilainya `null` atau heartbeat putus, browser mengambil ulang snapshot dengan jeda bertahap selama room aktif. Pakai event hanya dari identitas yang diverifikasi melalui snapshot.
-- `last_seq` adalah nomor urut event terakhir dalam `room_epoch` yang sudah tercakup pada snapshot. Nilainya `null` jika belum ada event. Setelah memasang snapshot, abaikan event dengan `seq` hingga `last_seq` dalam epoch yang sama. Abaikan snapshot yang lebih lama jika browser sudah menerapkan urutan yang lebih baru pada epoch yang sama.
+- `room_id`, `context_id` (`general | ipa_wujud | math_bangun_datar | db_basic`), `room_epoch`, dan `speaker_epoch` mengikat sesi ke room, konteks materi, worker, dan pembicara aktif.
+- `bot_identity` adalah identitas publisher LiveKit dari server (`rs-bot-<room_id>` atau `null`). Jika AI worker sedang down/belum terhubung, server **tetap mengembalikan HTTP 200** dari basis data dan state transien Minta Ulang dengan `bot_identity: null`, `status: "disrupted"`, `reason: "bot_error"`, `last_seq: null`, dan `recent_segments: []`. Browser mengambil ulang snapshot dengan jeda bertahap selama room aktif.
+- `last_seq` adalah nomor urut event terakhir dalam `room_epoch` yang sudah tercakup pada snapshot (`null` jika belum ada event). Setelah memasang snapshot, abaikan event dengan `seq <= last_seq` pada epoch yang sama. Abaikan snapshot yang lebih lama jika browser sudah menerapkan urutan yang lebih baru pada epoch yang sama.
 - `server_now` adalah waktu server dalam ISO 8601 UTC saat respons dibentuk. Browser menggunakannya untuk memperkirakan selisih jam dan menilai tenggat cue. `status` dan `reason` memakai nilai yang sama dengan `rs.status`.
-- `active_speaker_id` adalah UUID pembicara aktif atau `null`. `participants` menyediakan pasangan `id` dan `display_name` untuk label pembicara. `speaker_id` pada caption mengacu pada `id` tersebut bila anggota masih ada di roster.
-- `recent_segments` berisi paling banyak dua caption relevan, terurut menurut `seq` dalam `room_epoch` yang sama. Tiap entri memakai field `rs.caption.final` dengan nilai `mode` terakhir yang diketahui. `animation_plan` berisi payload `rs.animation.plan` atau `null`. Pakai `spoken_end_at` dan `expires_at` semula saat menyambung kembali. Segmen dari pembicara sebelumnya dapat memberi konteks subtitle selama masih relevan.
+- `active_speaker_id` adalah UUID pembicara aktif atau `null`. `participants` menyediakan `{ id, display_name, role }` (`host | participant`) untuk label pembicara. `speaker_id` pada caption mengacu pada `id` tersebut bila anggota masih ada di roster.
+- `recent_segments` berisi paling banyak dua caption relevan, terurut menurut `seq` dalam `room_epoch` yang sama. Tiap entri memakai field `rs.caption.final` dengan nilai `mode` terakhir yang diketahui. `animation_plan` berisi payload `rs.animation.plan` atau `null`. Pakai `spoken_end_at` dan `expires_at` semula saat menyambung kembali.
+- `repeat` menyediakan state transien Smart Repeat Request (`pending | acknowledged | closed`):
+  - `my_pending`: permintaan aktif terbaru milik pemanggil memakai bentuk objek yang sama dengan item pada `host_queue` (atau `null`).
+  - `host_queue`: antrean FIFO permintaan aktif (`pending` / `acknowledged`) khusus untuk host; selalu array kosong `[]` bagi non-host.
+  - `context_text` dan `speaker_name` bertipe `string | null`: bernilai `null` pada permintaan umum tanpa `segment_id` maupun ketika server belum menyimpan ringkasan teks segmen tersebut (klien tidak mengirim teks subtitle tepercaya ke server).
 
 ```json
 {
   "data": {
     "room_id": "00000000-0000-4000-8000-000000000101",
-    "bot_identity": "rs-bot-room-101",
+    "context_id": "ipa_wujud",
+    "bot_identity": "rs-bot-00000000-0000-4000-8000-000000000101",
     "server_now": "2027-01-03T02:00:13Z",
     "room_epoch": 2,
     "speaker_epoch": 7,
@@ -44,7 +72,16 @@ Jika heartbeat bot berhenti melewati ambang awal 5–8 detik dari TDD §7.3, tam
     "status": "text_only",
     "reason": "no_supported_sign",
     "participants": [
-      { "id": "00000000-0000-4000-8000-000000000301", "display_name": "Pengajar Contoh" }
+      {
+        "id": "00000000-0000-4000-8000-000000000301",
+        "display_name": "Pengajar Contoh",
+        "role": "host"
+      },
+      {
+        "id": "00000000-0000-4000-8000-000000000302",
+        "display_name": "Peserta Contoh",
+        "role": "participant"
+      }
     ],
     "recent_segments": [
       {
@@ -57,7 +94,24 @@ Jika heartbeat bot berhenti melewati ambang awal 5–8 detik dari TDD §7.3, tam
         "mode": "text_only",
         "animation_plan": null
       }
-    ]
+    ],
+    "repeat": {
+      "my_pending": null,
+      "host_queue": [
+        {
+          "request_id": "00000000-0000-4000-8000-000000000801",
+          "requester_id": "00000000-0000-4000-8000-000000000302",
+          "requester_name": "Peserta Contoh",
+          "segment_id": "00000000-0000-4000-8000-000000000202",
+          "context_text": null,
+          "speaker_name": null,
+          "status": "pending",
+          "created_at": "2027-01-03T02:00:12Z",
+          "acknowledged_at": null,
+          "closed_at": null
+        }
+      ]
+    }
   },
   "request_id": "00000000-0000-4000-8000-000000000603"
 }
@@ -69,7 +123,7 @@ Jika heartbeat bot berhenti melewati ambang awal 5–8 detik dari TDD §7.3, tam
 | --- | --- | --- |
 | `rs.caption.final` | `segment_id`, `seq`, `text_id`, `spoken_end_at`, `speaker_id`, `speaker_epoch`, `mode`. `seq` dan `speaker_epoch` mengikuti metadata event. | Tampilkan teks Indonesia dari `text_id` begitu caption diterima. `mode: null` berarti hasil pencarian isyarat masih menunggu. |
 | `rs.animation.plan` | `segment_id`, `library_version`, `rig_version`, `starts_at`, `expires_at`, `cues`. Tiap cue memuat `clip_id`, `at_ms`, `duration_ms`, dan `transition_ms`. | Cocokkan dengan caption lewat `segment_id`. Putar hanya `clip_id` yang disetujui di manifest library dan kompatibel dengan rig. Jika klip hilang atau versi tidak kompatibel, gunakan fallback teks dan posisi netral. |
-| `rs.status` | `status`, `speaker_id`, `epoch`, `reason`, dan `segment_id` jika status berlaku untuk segmen tertentu. `epoch` mengikuti `room_epoch`. | Untuk status `text_only` pada segmen, pertahankan subtitle, kembalikan avatar ke posisi netral, dan tampilkan **Teks ditampilkan**. Jika ucapan gagal dikenali, sampaikan gangguan tanpa membuat subtitle. |
+| `rs.status` | `status`, `speaker_id`, `epoch`, `reason`, dan `segment_id` (`string \| null`). `epoch` selalu sama dengan `room_epoch`. `segment_id` diisi untuk status per segmen dan `null` untuk status tingkat room. | Untuk status `text_only` pada segmen, pertahankan subtitle, kembalikan avatar ke posisi netral, dan tampilkan **Teks ditampilkan**. Jika ucapan gagal dikenali, sampaikan gangguan tanpa membuat subtitle. |
 
 ### Nilai status dan alasan
 
@@ -226,7 +280,34 @@ Untuk uji ini, kirim caption pada contoh 2 tanpa paket status. Rencana berikut t
 }
 ```
 
-## Untuk review
+## Contoh 4. Pergantian pembicara (A ke B)
 
-- Tabel TDD §15.4 sudah mewajibkan `rig_version` meski contoh JSON belum memuatnya. Farros dan Ilham masih perlu menyepakati usulan `starts_at`, `segment_id` pada status, `mode: null` untuk caption yang menunggu, dan penyamaan `data.epoch` dengan `room_epoch`.
-- Field snapshot dan enum status di atas adalah usulan untuk review Farros, Ilham, dan Iqbal. Browser dapat memakai `seq`, `starts_at`, dan `server_now` sesuai masukan Iqbal. TDD §15.4 juga menyebut `t_rel_ms`. Farros dan Ilham perlu menyelaraskan bagian itu dan memilih ambang heartbeat sebelum membakukan skema.
+Ketika pembicara aktif berganti dari peserta A (`speaker_epoch: 7`) ke peserta B (`speaker_epoch: 8`) pada `room_epoch` yang sama, browser membatalkan cue dari epoch lama dan memproses event baru.
+
+```json
+{
+  "schema_version": 1,
+  "event_id": "00000000-0000-4000-8000-000000000006",
+  "room_id": "00000000-0000-4000-8000-000000000101",
+  "room_epoch": 2,
+  "speaker_epoch": 8,
+  "seq": 46,
+  "topic": "rs.caption.final",
+  "sent_at": "2027-01-03T02:01:02Z",
+  "data": {
+    "segment_id": "00000000-0000-4000-8000-000000000205",
+    "seq": 46,
+    "text_id": "Apakah es mencair termasuk perubahan wujud",
+    "spoken_end_at": "2027-01-03T02:01:01Z",
+    "speaker_id": "00000000-0000-4000-8000-000000000302",
+    "speaker_epoch": 8,
+    "mode": null
+  }
+}
+```
+
+## Keputusan final (Issue #3)
+
+- Disepakati oleh Farros (PM/AI), Ilham (Full-Stack), dan Iqbal (Frontend): `identity = <user_uuid>` untuk peserta, `rs-bot-<room_id>` untuk bot, `room_epoch` & `host_id` dari server, `speaker_epoch` & `seq` dari bot.
+- Snapshot menyertakan `context_id`, `participants` dengan `role`, serta `repeat` (`my_pending`, `host_queue`, status `pending | acknowledged | closed`).
+- `t_rel_ms` dihapus dari v1; heartbeat bot tiap 2 detik dengan timeout browser 6 detik; `mode: null` saat menunggu; `segment_id: null` untuk status tingkat room; `data.epoch === room_epoch`.
