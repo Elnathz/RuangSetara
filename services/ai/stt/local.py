@@ -3,9 +3,12 @@
 import argparse
 import asyncio
 import io
+import os
+import sys
 import time
 import wave
 from collections.abc import Callable, Iterator
+from contextlib import asynccontextmanager
 from pathlib import Path
 
 import webrtcvad
@@ -13,9 +16,19 @@ from livekit import rtc
 
 from live.segmenter import FRAME_BYTES, MAX_SEGMENT_BYTES, LiveSegmenter, Segment
 
-ROOT = Path(__file__).resolve().parents[3]
-WHISPER = ROOT / "raw-datasets/stt-benchmark"
-CLI = WHISPER / "whisper-cpp/whisper-cli.exe"
+ROOT = Path(__file__).resolve().parent.parent.parent.parent
+
+
+def model_directory(configured: str | None, *, linux: bool) -> Path:
+    if configured:
+        return Path(configured)
+    return Path("/data/models") if linux else ROOT / "raw-datasets/stt-benchmark"
+
+
+WHISPER = model_directory(os.getenv("RS_MODEL_DIR"), linux=sys.platform == "linux")
+CLI = Path(os.getenv("RS_WHISPER_CLI") or (
+    WHISPER / "whisper-cpp/whisper-cli.exe" if os.name == "nt" else "/usr/local/bin/whisper-cli"
+))
 WEIGHTS = WHISPER / "ggml-base-id-q8_0.bin"
 RATE = 16000
 
@@ -32,8 +45,47 @@ def new_vad() -> Callable[[bytes], bool]:
     return detect
 
 
-async def transcribe(pcm: bytes) -> str:
-    """Run the local Base ID CLI on a single speech segment, entirely via pipes."""
+def has_speech(pcm: bytes) -> bool:
+    """Run Silero on a complete WebRTC segment."""
+    import numpy as np
+    from faster_whisper.vad import get_speech_timestamps
+
+    samples = np.frombuffer(pcm, dtype="<i2").astype("float32") / 32768
+    return bool(get_speech_timestamps(
+        samples, threshold=0.5, min_speech_duration_ms=250,
+        min_silence_duration_ms=600, speech_pad_ms=0, max_speech_duration_s=5,
+    ))
+
+
+class SpeechWorker:
+    """Share one instance between the local Live and Studio adapters."""
+
+    def __init__(self):
+        self._slot = asyncio.Lock()
+        self._studio_slot = asyncio.Lock()
+
+    @asynccontextmanager
+    async def live_session(self):
+        """Finish any current Studio segment, then reserve the room until exit."""
+        async with self._studio_slot:
+            yield self.live
+
+    async def live(self, pcm: bytes) -> str | None:
+        return await self._recognize(pcm, WEIGHTS)
+
+    async def studio(self, pcm: bytes) -> str | None:
+        async with self._studio_slot:
+            return await self._recognize(pcm, WHISPER / "ggml-small-id-q8_0.bin")
+
+    async def _recognize(self, pcm: bytes, weights: Path) -> str | None:
+        async with self._slot:
+            if not await asyncio.to_thread(has_speech, pcm):
+                return None
+            return await transcribe(pcm, weights=weights)
+
+
+async def transcribe(pcm: bytes, *, weights: Path = WEIGHTS) -> str:
+    """Run whisper.cpp on one speech segment, entirely via pipes."""
     if not pcm or len(pcm) % FRAME_BYTES or len(pcm) > MAX_SEGMENT_BYTES:
         raise ValueError("Expected complete 20 ms frames, up to 5 seconds")
     audio = io.BytesIO()
@@ -44,7 +96,7 @@ async def transcribe(pcm: bytes) -> str:
     # An explicit output base keeps stdout enabled with stdin on this CLI.
     # No output file flags are enabled.
     process = await asyncio.create_subprocess_exec(
-        str(CLI), "-m", str(WEIGHTS), "-f", "-", "-of", "preview",
+        str(CLI), "-m", str(weights), "-f", "-", "-of", "preview",
         "-l", "id", "-t", "2", "-bs", "5", "-ac", "256", "-ng", "-nt", "-np",
         stdin=asyncio.subprocess.PIPE,
         stdout=asyncio.subprocess.PIPE,
