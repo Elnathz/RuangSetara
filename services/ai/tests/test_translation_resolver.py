@@ -1,19 +1,65 @@
 """Synthetic rules and clips only. No production vocabulary is approved here."""
 
 from dataclasses import replace
+import json
+from pathlib import Path
 
 import pytest
 
-from translation.resolver import Clip, Rule, resolve
+from translation.resolver import (
+    DEFAULT_CONTEXT_ID,
+    Clip,
+    Rule,
+    UnknownContextError,
+    load_contexts,
+    load_glossary,
+    resolve,
+)
+
+REPO_ROOT = Path(__file__).resolve().parents[3]
+CONTEXTS_PATH = REPO_ROOT / "assets/catalog/contexts.json"
+GLOSSARY_PATH = REPO_ROOT / "assets/catalog/glossary.jsonl"
 
 TWO = Rule(("dua", "2"), "test:two", "local", "approved", "fixture-review")
 THANKS = Rule(("terima kasih",), "test:thanks", "local", "approved", "fixture-review")
+DB_PK = Rule(
+    ("kunci utama", "primary key"),
+    "test:db_primary_key",
+    "local",
+    "approved",
+    "fixture-review",
+    context_id="db_basic",
+    concept_id="db.primary_key",
+)
+MATH_SQUARE = Rule(
+    ("persegi", "bujur sangkar"),
+    "test:math_persegi",
+    "local",
+    "approved",
+    "fixture-review",
+    context_id="math_bangun_datar",
+    concept_id="math.persegi",
+)
 CLIP = Clip("two_v1", 1967, "rig1", "v1", "local", "approved")
-MANIFEST = {"test:two": CLIP, "test:thanks": replace(CLIP, clip_id="thanks_v1")}
+MANIFEST = {
+    "test:two": CLIP,
+    "test:thanks": replace(CLIP, clip_id="thanks_v1"),
+    "test:db_primary_key": replace(CLIP, clip_id="db_pk_v1", duration_ms=1400),
+    "test:math_persegi": replace(CLIP, clip_id="math_persegi_v1", duration_ms=1250),
+}
+ALLOWED_CONTEXTS = frozenset({"general", "ipa_wujud", "math_bangun_datar", "db_basic"})
 
 
-def lookup(text, rules=(TWO, THANKS), manifest=MANIFEST):
-    return resolve(text, rules, manifest, variant="local", rig_version="rig1", library_version="v1")
+def lookup(text, rules=(TWO, THANKS), manifest=MANIFEST, **kwargs):
+    return resolve(
+        text,
+        rules,
+        manifest,
+        variant="local",
+        rig_version="rig1",
+        library_version="v1",
+        **kwargs,
+    )
 
 
 @pytest.mark.parametrize("text", ["dua", "2", "Dua!", "2."])
@@ -21,6 +67,8 @@ def test_number_alias_keeps_subtitle_and_uses_manifest_timing(text):
     result = lookup(text)
     assert result.subtitle == text
     assert result.mode == "supported"
+    assert result.reason is None
+    assert result.unsupported_spans == ()
     assert result.cues == [
         {"clip_id": "two_v1", "at_ms": 0, "duration_ms": 1967, "transition_ms": 0}
     ]
@@ -35,19 +83,26 @@ def test_whole_phrase_preserves_original_spacing():
 @pytest.mark.parametrize("text", [
     ".2", ",2", "-2", "2,5", "2!", "2!!", "2 !", "dua puluh", "bukan dua", "jangan dua",
     "dua?", "2 + 3 = 5", "terima kasih dua", "kata asing",
+    "Primary key itu bukan foreign key",
 ])
 def test_unsupported_context_keeps_whole_subtitle(text):
-    result = lookup(text)
+    result = lookup(
+        text, rules=(TWO, THANKS, DB_PK), context_id="db_basic",
+        allowed_contexts=ALLOWED_CONTEXTS,
+    )
     assert result.subtitle == text
     assert result.mode == "text_only"
     assert result.cues == []
+    assert result.unsupported_spans == (text,)
 
 
 @pytest.mark.parametrize("change", [
     {"review_status": "candidate"}, {"review_ref": "   "}, {"variant": "other"},
 ])
 def test_rule_requires_review_and_matching_variant(change):
-    assert lookup("dua", (replace(TWO, **change),)).mode == "text_only"
+    result = lookup("dua", (replace(TWO, **change),))
+    assert result.mode == "text_only"
+    assert result.reason == "missing_approved_clip"
 
 
 @pytest.mark.parametrize("change", [
@@ -57,13 +112,19 @@ def test_rule_requires_review_and_matching_variant(change):
 def test_unusable_clip_falls_back_to_text(change):
     result = lookup("dua", manifest={"test:two": replace(CLIP, **change)})
     assert result.mode == "text_only"
+    assert result.reason == "missing_approved_clip"
     assert result.cues == []
 
 
 def test_missing_clip_or_ambiguous_approved_rules_cannot_trigger_motion():
-    assert lookup("dua", manifest={}).mode == "text_only"
+    missing = lookup("dua", manifest={})
+    assert missing.mode == "text_only"
+    assert missing.reason == "missing_approved_clip"
+
     conflict = replace(THANKS, aliases=("Dua",))
-    assert lookup("dua", (TWO, conflict)).mode == "text_only"
+    ambiguous = lookup("dua", (TWO, conflict))
+    assert ambiguous.mode == "text_only"
+    assert ambiguous.reason == "ambiguous_context"
 
 
 def test_shared_gloss_cannot_reuse_motion_from_another_variant():
@@ -79,4 +140,135 @@ def test_silence_creates_no_caption():
     result = lookup("  ")
     assert result.subtitle is None
     assert result.mode == "unrecognized"
+    assert result.reason == "stt_unrecognized"
     assert result.cues == []
+
+
+def test_context_scoping_resolves_topic_aliases_only_in_matching_context():
+    rules = (TWO, DB_PK, MATH_SQUARE)
+    for phrase in ("primary key", "Kunci Utama."):
+        hit = lookup(
+            phrase,
+            rules=rules,
+            context_id="db_basic",
+            allowed_contexts=ALLOWED_CONTEXTS,
+            glossary_version="0.1.0",
+        )
+        assert hit.mode == "supported"
+        assert hit.subtitle == phrase
+        assert hit.context_id == "db_basic"
+        assert hit.matched_concept_ids == ("db.primary_key",)
+        assert hit.cues[0]["clip_id"] == "db_pk_v1"
+        assert hit.versions == {
+            "glossary_version": "0.1.0",
+            "library_version": "v1",
+            "rig_version": "rig1",
+        }
+
+    # General rules stay available inside topic contexts.
+    general_in_db = lookup("dua", rules=rules, context_id="db_basic", allowed_contexts=ALLOWED_CONTEXTS)
+    assert general_in_db.mode == "supported"
+
+    # Topic concepts must not leak into general or another topic.
+    for other_ctx in ("general", "math_bangun_datar"):
+        miss = lookup("primary key", rules=rules, context_id=other_ctx, allowed_contexts=ALLOWED_CONTEXTS)
+        assert miss.mode == "text_only"
+        assert miss.reason == "no_supported_sign"
+        assert miss.cues == []
+
+
+def test_context_collision_between_general_and_topic_falls_back_as_ambiguous():
+    general_key = Rule(("kunci utama",), "test:general_key", "local", "approved", "fixture-review")
+    result = lookup(
+        "kunci utama",
+        rules=(general_key, DB_PK),
+        context_id="db_basic",
+        allowed_contexts=ALLOWED_CONTEXTS,
+    )
+    assert result.mode == "text_only"
+    assert result.reason == "ambiguous_context"
+    assert result.cues == []
+
+
+@pytest.mark.parametrize("topic", [
+    replace(DB_PK, review_status="planned", review_ref="", variant="", gloss_id=""),
+    replace(DB_PK, review_ref=""),
+    replace(DB_PK, gloss_id="test:general_key"),
+])
+def test_ambiguous_meaning_blocks_motion_before_review_filter(topic):
+    general = Rule(
+        ("kunci utama",), "test:general_key", "local", "approved", "fixture-review",
+        concept_id="general.key",
+    )
+    clips = {"test:general_key": replace(CLIP, clip_id="general_key_v1")}
+    text = "Kunci   Utama."
+    result = lookup(
+        text, (general, topic), clips, context_id="db_basic", allowed_contexts=ALLOWED_CONTEXTS,
+    )
+    assert result.subtitle == text
+    assert result.mode == "text_only"
+    assert result.reason == "ambiguous_context"
+    assert result.cues == []
+    assert lookup(text, (general, topic), clips).mode == "supported"
+
+
+def test_duplicate_meaning_does_not_block_motion():
+    assert lookup("dua", (TWO, TWO)).mode == "supported"
+
+
+def test_unknown_context_raises_for_http_400_handling():
+    with pytest.raises(UnknownContextError):
+        lookup("dua", context_id="db_basic")
+    with pytest.raises(UnknownContextError):
+        lookup("dua", context_id="fisika_kuantum", allowed_contexts=ALLOWED_CONTEXTS)
+    with pytest.raises(UnknownContextError):
+        lookup("dua", context_id="   ", allowed_contexts=ALLOWED_CONTEXTS)
+
+
+@pytest.mark.parametrize("ref", [True, 1, [""], {"review": None}, "   ", "review-123"])
+def test_glossary_only_accepts_nonblank_string_review_reference(tmp_path, ref):
+    entry = {
+        "concept_id": "general.dua",
+        "context_id": "general",
+        "term_id": "dua",
+        "gloss_id": "test:two",
+        "variant": "local",
+        "status": "approved",
+        "semantic_review_ref": ref,
+    }
+    path = tmp_path / "glossary.jsonl"
+    path.write_text(json.dumps(entry), encoding="utf-8")
+    result = lookup("dua", rules=load_glossary(path))
+    if ref == "review-123":
+        assert result.mode == "supported"
+    else:
+        assert result.mode == "text_only"
+        assert result.cues == []
+        assert result.subtitle == "dua"
+
+
+def test_catalog_contexts_and_glossary_registry_integrity():
+    registry = load_contexts(CONTEXTS_PATH)
+    assert registry.default_context_id == DEFAULT_CONTEXT_ID
+    assert registry.context_ids == ALLOWED_CONTEXTS
+    assert sum(registry.target_counts.values()) == 100
+
+    rules = load_glossary(GLOSSARY_PATH, allowed_contexts=registry.context_ids, default_variant="local")
+    assert len(rules) == 100
+    assert all(rule.review_status != "approved" for rule in rules)
+
+    # Planned glossary terms must never trigger motion even if a clip exists.
+    res = resolve(
+        "primary key",
+        rules,
+        MANIFEST,
+        variant="local",
+        rig_version="rig1",
+        library_version="v1",
+        context_id="db_basic",
+        allowed_contexts=registry.context_ids,
+        glossary_version=registry.version,
+    )
+    assert res.mode == "text_only"
+    assert res.reason == "missing_approved_clip"
+    assert res.cues == []
