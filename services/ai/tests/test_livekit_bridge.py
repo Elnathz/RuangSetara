@@ -553,6 +553,8 @@ def test_room_requires_registry_for_non_default_context():
 
 def test_live_translation_publishes_animation_plan_and_text_only_fallback(monkeypatch):
     rules = (
+        Rule(("uji urutan",), "test:db_pk", "local", "approved", "fixture-review",
+             following_gloss_ids=("test:next",)),
         Rule(
             ("kunci utama", "primary key"),
             "test:db_pk",
@@ -564,7 +566,8 @@ def test_live_translation_publishes_animation_plan_and_text_only_fallback(monkey
         ),
     )
     manifest = {
-        "test:db_pk": Clip("db_pk_v1", 1400, "rs-humanoid-v1", "rs-lib-1", "local", "approved")
+        "test:db_pk": Clip("db_pk_v1", 1400, "rs-humanoid-v1", "rs-lib-1", "local", "approved"),
+        "test:next": Clip("next_v1", 800, "rs-humanoid-v1", "rs-lib-1", "local", "approved"),
     }
     allowed = frozenset({"general", "db_basic"})
 
@@ -620,6 +623,13 @@ def test_live_translation_publishes_animation_plan_and_text_only_fallback(monkey
     assert datetime.fromisoformat(plan["data"]["starts_at"]) < datetime.fromisoformat(
         plan["data"]["expires_at"]
     )
+
+    caption, plan = asyncio.run(scenario("general", "uji urutan"))
+    assert plan["data"]["segment_id"] == caption["data"]["segment_id"]
+    assert plan["data"]["cues"] == [
+        {"clip_id": "db_pk_v1", "at_ms": 0, "duration_ms": 1400, "transition_ms": 0},
+        {"clip_id": "next_v1", "at_ms": 1400, "duration_ms": 800, "transition_ms": 120},
+    ]
 
     # Same phrase in 'general' context falls back to text_only status.
     caption2, status2 = asyncio.run(scenario("general", "Primary key."))
