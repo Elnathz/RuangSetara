@@ -31,10 +31,12 @@ from .segmenter import (
 SWITCH_SECONDS = 0.4
 HEARTBEAT_SECONDS = 2.0
 STT_TIMEOUT = 8.0
+VISUAL_PACKET_TIMEOUT = 0.35  # Plan and fallback together must fit one short utterance.
 SEGMENT_TTL_SECONDS = 8.0
 MAX_PACKET = 12 * 1024
 STREAM_BUFFER_MS = 1200
 PRE_ROLL_MS = 200
+EARLY_SILENCE_MS = (300, 400)  # Require a longer pause before spending a second inference.
 logger = logging.getLogger(__name__)
 
 
@@ -95,6 +97,7 @@ class LiveKitBridge:
         self._speaker_epoch = 0
         self._sending = asyncio.Lock()
         self._heartbeat: asyncio.Task | None = None
+        self._worker: asyncio.Task | None = None
         self._speaker: rtc.RemoteParticipant | None = None
         self._mic: rtc.RemoteTrackPublication | None = None
         self._track: rtc.RemoteAudioTrack | None = None
@@ -104,7 +107,11 @@ class LiveKitBridge:
         self._host_controlled = False
         self._invalidated = False
         self._ready_turn: Turn | None = None
-        self._jobs: asyncio.Queue[tuple[Segment, datetime]] = asyncio.Queue(maxsize=2)
+        self._jobs: asyncio.Queue[tuple[Segment, datetime | None]] = asyncio.Queue(maxsize=2)
+        self._draft: Segment | None = None
+        self._draft_result: tuple[str | None, str | None] | None = None
+        self._busy = False
+        self._visual_ends: deque[datetime] = deque()
         self._events = {
             "active_speakers_changed": self._speakers,
             "track_subscribed": self._subscribed,
@@ -128,6 +135,7 @@ class LiveKitBridge:
     async def __aexit__(self, *_):
         for event, callback in self._events.items():
             self.room.off(event, callback)
+        assert self._worker is not None
         tasks = [self._worker]
         if self._heartbeat:
             tasks.append(self._heartbeat)
@@ -297,6 +305,8 @@ class LiveKitBridge:
         self._release_mic()
 
     def _release_mic(self):
+        self._draft = self._draft_result = None
+        self._visual_ends.clear()
         self._ready_turn = None
         # Keep the pending speaker's deadline if the previous microphone goes away.
         while not self._jobs.empty():
@@ -323,7 +333,10 @@ class LiveKitBridge:
             spoken_end = None
             # Only this reader owns the prefix. Never feed it back into VAD or the clock.
             recent = deque(maxlen=PRE_ROLL_MS // FRAME_MS)
+            trailing = deque(maxlen=recent.maxlen)
+            silence = bytes(FRAME_BYTES)
             quiet_ms = 0
+            attempts = 0
             async for event in stream:
                 if turn is not self.audio.turn or not self._authorized():
                     break
@@ -333,27 +346,53 @@ class LiveKitBridge:
                 pcm = bytes(frame.data)
                 speech = detect(pcm)
                 if speech:
+                    trailing.clear()  # An internal pause is already part of the segment.
+                    if attempts and quiet_ms and self._draft is not None:
+                        self._draft = self._draft_result = None
                     spoken_end = self._clock()
                     quiet_ms = 0
                 elif spoken_end is None:
                     recent.append(pcm)
                 else:
+                    trailing.append(pcm)
                     quiet_ms += FRAME_MS
-                segment = self.audio.push(turn, pcm, speech=speech)
+                segment = self.audio.push(turn, pcm, speech=speech, live=True)
                 self._ready_turn = turn
-                if segment and spoken_end is not None:
-                    headroom = MAX_SEGMENT_BYTES - len(segment.pcm)
+                # Speculation may only use idle capacity. A draft never publishes.
+                early = (
+                    segment is None and attempts < len(EARLY_SILENCE_MS)
+                    and quiet_ms == EARLY_SILENCE_MS[attempts]
+                    and not self._busy and self._jobs.empty() and self._draft is None
+                    and self._worker is not None
+                )
+                candidate = self.audio.snapshot() if early else segment
+                if candidate and spoken_end is not None:
+                    segment_to_send = candidate
+                    headroom = MAX_SEGMENT_BYTES - len(candidate.pcm)
                     if recent and headroom > 0:
                         lead = b"".join(recent)[-headroom:]
-                        segment = Segment(
-                            turn, segment.start_ms - len(lead) // FRAME_BYTES * FRAME_MS,
-                            segment.end_ms, lead + segment.pcm,
+                        segment_to_send = Segment(
+                            turn, candidate.start_ms - len(lead) // FRAME_BYTES * FRAME_MS,
+                            candidate.end_ms, lead + candidate.pcm,
                         )
+                    if early:
+                        attempts += 1
+                        self._draft = segment_to_send
+                        self._jobs.put_nowait((segment_to_send, None))
+                        continue
                     if self._jobs.full():
-                        self._jobs.get_nowait()
-                    self._jobs.put_nowait((segment, spoken_end))
+                        dropped, _ = self._jobs.get_nowait()
+                        if dropped == self._draft:
+                            self._draft = self._draft_result = None
+                    self._jobs.put_nowait((segment_to_send, spoken_end))
                 if segment or quiet_ms >= END_SILENCE_MS:
+                    attempts = 0
                     recent.clear()
+                    # VAD may miss a quiet onset in the trimmed end of this pause.
+                    # Carry only unvoiced frames from this turn, skipping pure digital silence.
+                    if any(frame != silence for frame in trailing):
+                        recent.extend(trailing)
+                    trailing.clear()
                     spoken_end = None
                     quiet_ms = 0
         except Exception:
@@ -364,21 +403,39 @@ class LiveKitBridge:
             if stream is not None:
                 await stream.aclose()
 
+    async def _infer(self, segment: Segment) -> tuple[str | None, str | None]:
+        try:
+            async with asyncio.timeout(STT_TIMEOUT):
+                transcript = await self.transcribe(segment.pcm)
+            if transcript is None:
+                return None, None
+            text = transcript.strip()
+            return text, None if text else "stt_unrecognized"
+        except Exception:
+            return "", "bot_error"
+
     async def _recognize(self):
         while True:
             segment, spoken_end = await self._jobs.get()
             if not self.audio.is_current(segment) or not self._authorized():
                 continue
+            self._busy = True
             try:
-                async with asyncio.timeout(STT_TIMEOUT):
-                    transcript = await self.transcribe(segment.pcm)
-                if transcript is None:  # VAD rejected noise before recognition.
+                if spoken_end is None:
+                    if self._draft is segment:
+                        result = await self._infer(segment)
+                        if self._draft is segment:
+                            self._draft_result = result
                     continue
-                text = transcript.strip()
-                reason = None if text else "stt_unrecognized"
-            except Exception:
-                reason = "bot_error"
-                text = ""
+                if self._draft == segment and self._draft_result is not None:
+                    text, reason = self._draft_result
+                    self._draft = self._draft_result = None
+                else:
+                    text, reason = await self._infer(segment)
+            finally:
+                self._busy = False
+            if text is None:
+                continue
             if not self.audio.is_current(segment) or not self._authorized():
                 continue
             await self._publish(segment, spoken_end, text, reason)
@@ -399,12 +456,16 @@ class LiveKitBridge:
 
     async def _send_packet(self, topic: str, packet: bytes, turn: Turn | None = None) -> bool:
         seq = self.seq
-        heartbeat = topic == "rs.heartbeat"
+        timeout = {
+            "rs.heartbeat": HEARTBEAT_SECONDS,
+            "rs.animation.plan": VISUAL_PACKET_TIMEOUT,
+            "rs.status": VISUAL_PACKET_TIMEOUT,
+        }.get(topic, STT_TIMEOUT)
         async with self._sending:
             if turn and (turn is not self.audio.turn or not self._authorized()):
                 return False
             try:
-                async with asyncio.timeout(HEARTBEAT_SECONDS if heartbeat else STT_TIMEOUT):
+                async with asyncio.timeout(timeout):
                     await self.room.local_participant.publish_data(
                         # Keep the shared seq on one ordered channel.
                         packet, reliable=True, topic=topic
@@ -470,7 +531,7 @@ class LiveKitBridge:
             return
 
         expires_at = spoken_end + timedelta(seconds=SEGMENT_TTL_SECONDS)
-        if self._clock() >= expires_at:
+        if self._clock() >= expires_at or not self._jobs.empty():
             await self._publish_status(
                 turn, segment_id, status="text_only", reason="late_segment"
             )
@@ -489,8 +550,15 @@ class LiveKitBridge:
             return
 
         if resolution.mode == "supported" and resolution.cues:
-            starts_at = self._clock()
-            if starts_at >= expires_at:
+            # Schedule at most one successor. Captions never wait for playback.
+            now = self._clock()
+            while self._visual_ends and self._visual_ends[0] <= now:
+                self._visual_ends.popleft()
+            starts_at = self._visual_ends[-1] if self._visual_ends else now
+            if (
+                starts_at >= expires_at or len(self._visual_ends) >= 2
+                or (self._visual_ends and starts_at >= spoken_end + timedelta(seconds=5))
+            ):
                 await self._publish_status(
                     turn, segment_id, status="text_only", reason="late_segment"
                 )
@@ -510,7 +578,12 @@ class LiveKitBridge:
             plan_packet = json.dumps(plan_event, ensure_ascii=False).encode("utf-8")
             if len(plan_packet) <= MAX_PACKET:
                 sent = await self._send_packet("rs.animation.plan", plan_packet, turn)
-                if not sent and self.audio.is_current(segment) and self._authorized():
+                if sent and self.audio.is_current(segment) and self._authorized():
+                    duration_ms = max(
+                        cue["at_ms"] + cue["duration_ms"] for cue in resolution.cues
+                    )
+                    self._visual_ends.append(starts_at + timedelta(milliseconds=duration_ms))
+                elif not sent and self.audio.is_current(segment) and self._authorized():
                     await self._publish_status(
                         turn, segment_id, status="disrupted", reason="bot_error"
                     )

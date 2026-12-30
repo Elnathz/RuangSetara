@@ -111,6 +111,216 @@ def setup_bridge(monkeypatch, transcribe, *, new_vad=synthetic_vad, translate=No
     return room, bridge
 
 
+def test_early_result_waits_for_final_or_is_discarded(monkeypatch):
+    async def scenario(resume):
+        calls = asyncio.Queue()
+
+        async def recognize(pcm):
+            calls.put_nowait(pcm)
+            return "full" if len(pcm) > 15 * 640 else "first"
+
+        room, bridge = setup_bridge(monkeypatch, recognize)
+        async with bridge:
+            bridge.set_floor("A")
+            track = room.connect_mic("A")
+            track.send(SOUND * 15 + QUIET * 15)
+            assert await asyncio.wait_for(calls.get(), 0.5) == SOUND * 15
+            assert room.packets.empty()
+            if resume:
+                track.send(SOUND * 15 + QUIET * 30)
+            else:
+                track.send(QUIET * 15)
+            event = await asyncio.wait_for(room.packets.get(), 1)
+            assert event["data"]["text_id"] == ("full" if resume else "first")
+            assert calls.qsize() == int(resume)
+            assert room.packets.empty()
+
+    asyncio.run(scenario(False))
+    asyncio.run(scenario(True))
+
+
+def test_retry_draft_once_after_a_false_endpoint(monkeypatch):
+    async def scenario():
+        calls = asyncio.Queue()
+
+        async def recognize(pcm):
+            calls.put_nowait(pcm)
+            return str(len(pcm))
+
+        room, bridge = setup_bridge(monkeypatch, recognize)
+        async with bridge:
+            bridge.set_floor("A")
+            track = room.connect_mic("A")
+            track.send(SOUND * 15 + QUIET * 27)
+            assert await asyncio.wait_for(calls.get(), 0.5) == SOUND * 15
+            track.send(SOUND * 5 + QUIET * 20)
+            second = SOUND * 15 + QUIET * 27 + SOUND * 5
+            assert await asyncio.wait_for(calls.get(), 0.5) == second
+            assert room.packets.empty()
+            track.send(SOUND * 5 + QUIET * 20)
+            await track.frames.join()
+            await asyncio.sleep(0)
+            assert calls.empty()
+            track.send(QUIET * 10)
+            event = await asyncio.wait_for(room.packets.get(), 1)
+            assert event["data"]["text_id"] == str(len(second + QUIET * 20 + SOUND * 5))
+            assert calls.qsize() == 1
+
+    asyncio.run(scenario())
+
+
+def test_new_segment_cannot_invalidate_previous_final(monkeypatch):
+    async def scenario():
+        started, release = asyncio.Event(), asyncio.Event()
+        calls = []
+
+        async def recognize(pcm):
+            calls.append(len(pcm) // 640)
+            started.set()
+            await release.wait()
+            return "ok"
+
+        room, bridge = setup_bridge(monkeypatch, recognize)
+        async with bridge:
+            bridge.set_floor("A")
+            track = room.connect_mic("A")
+            track.send(SOUND * 15 + QUIET * 15)
+            await asyncio.wait_for(started.wait(), 1)
+            track.send(QUIET * 15 + SOUND * 10 + QUIET + SOUND * 10 + QUIET * 30)
+            await asyncio.wait_for(track.frames.join(), 1)
+            release.set()
+            for _ in range(2):
+                assert (await asyncio.wait_for(room.packets.get(), 1))["topic"] == "rs.caption.final"
+            assert calls == [15, 21]
+
+    asyncio.run(scenario())
+
+
+def test_turn_change_during_early_recognition(monkeypatch):
+    async def scenario():
+        started, release = asyncio.Event(), asyncio.Event()
+        busy = False
+
+        async def recognize(pcm):
+            nonlocal busy
+            assert not busy
+            busy = True
+            started.set()
+            await release.wait()
+            busy = False
+            return "old" if pcm == SOUND * 15 else "new"
+
+        room, bridge = setup_bridge(monkeypatch, recognize)
+        async with bridge:
+            bridge.set_floor("A")
+            room.connect_mic("A").send(SOUND * 15 + QUIET * 15)
+            await asyncio.wait_for(started.wait(), 0.5)
+            bridge.set_floor("B")
+            room.connect_mic("B").send(SOUND * 20 + QUIET * 30)
+            await asyncio.sleep(0)
+            release.set()
+            event = await asyncio.wait_for(room.packets.get(), 1)
+            assert event["data"]["text_id"] == "new"
+            assert room.packets.empty()
+
+    asyncio.run(scenario())
+
+
+def test_caption_survives_visual_backlog(monkeypatch):
+    async def scenario():
+        async def recognize(_):
+            return "dua"
+
+        translator = build_translator(
+            rules=[Rule(("dua",), "two", "local", "approved", "fixture")],
+            manifest={"two": Clip("two", 1900, "rig", "lib", "local", "approved")},
+            variant="local", rig_version="rig", library_version="lib",
+        )
+        room, bridge = setup_bridge(monkeypatch, recognize, translate=translator)
+        async with bridge:
+            bridge.set_floor("A")
+            room.connect_mic("A").send((SOUND * 15 + QUIET * 30) * 2)
+            packets = [await asyncio.wait_for(room.packets.get(), 1) for _ in range(4)]
+            assert [p["topic"] for p in packets] == [
+                "rs.caption.final", "rs.status", "rs.caption.final", "rs.animation.plan"
+            ]
+            assert packets[1]["data"]["reason"] == "late_segment"
+
+    asyncio.run(scenario())
+
+
+def test_visual_schedule_does_not_delay_captions_or_cross_turns(monkeypatch):
+    async def scenario():
+        async def recognize(_):
+            return "dua"
+
+        translator = build_translator(
+            rules=[Rule(("dua",), "two", "local", "approved", "fixture")],
+            manifest={"two": Clip("two", 3100, "rig", "lib", "local", "approved")},
+            variant="local", rig_version="rig", library_version="lib",
+        )
+        now = datetime(2027, 1, 1, tzinfo=UTC)
+        room, bridge = setup_bridge(monkeypatch, recognize, translate=translator, clock=lambda: now)
+
+        async def send(track):
+            track.send(SOUND * 15 + QUIET * 30)
+            caption = await asyncio.wait_for(room.packets.get(), 1)
+            assert caption["topic"] == "rs.caption.final"
+            return (await asyncio.wait_for(room.packets.get(), 1))["data"]
+
+        async with bridge:
+            bridge.set_floor("A")
+            track = room.connect_mic("A")
+            assert (await send(track))["starts_at"] == now.isoformat()
+            second = await send(track)
+            assert second["starts_at"] == (now + timedelta(milliseconds=3100)).isoformat()
+            assert second["cues"][0]["duration_ms"] == 3100
+            assert (await send(track))["status"] == "text_only"
+            bridge.set_floor("B")
+            assert (await send(room.connect_mic("B")))["starts_at"] == now.isoformat()
+
+    asyncio.run(scenario())
+
+
+def test_long_live_segment_uses_natural_pause(monkeypatch):
+    async def scenario():
+        async def recognize(_):
+            return "ok"
+
+        room, bridge = setup_bridge(monkeypatch, recognize)
+        async with bridge:
+            bridge.set_floor("A")
+            room.connect_mic("A").send(SOUND * 160 + QUIET * 25)
+            event = await asyncio.wait_for(room.packets.get(), 0.7)
+            assert event["topic"] == "rs.caption.final"
+
+    asyncio.run(scenario())
+
+
+def test_repeated_pauses_cost_at_most_one_extra_inference(monkeypatch):
+    async def scenario():
+        calls = []
+
+        async def recognize(pcm):
+            calls.append(pcm)
+            return "ok"
+
+        room, bridge = setup_bridge(monkeypatch, recognize)
+        async with bridge:
+            bridge.set_floor("A")
+            track = room.connect_mic("A")
+            for _ in range(3):
+                track.send(SOUND * 15 + QUIET * 16)
+                await track.frames.join()
+                await asyncio.sleep(0)
+                assert room.packets.empty()
+            track.send(SOUND * 15 + QUIET * 30)
+            assert (await asyncio.wait_for(room.packets.get(), 1))["topic"] == "rs.caption.final"
+            assert calls == [SOUND * 15, (SOUND * 15 + QUIET * 16) * 3 + SOUND * 15]
+
+    asyncio.run(scenario())
+
+
 def test_ready_only_after_valid_frame_and_clear_on_mute(monkeypatch):
     async def scenario():
         room, bridge = setup_bridge(monkeypatch, None)
@@ -124,6 +334,63 @@ def test_ready_only_after_valid_frame_and_clear_on_mute(monkeypatch):
             assert bridge._jobs.empty()
             room.emit("track_muted", room.remote_participants["A"], room.mic("A"))
             assert not bridge.audio_ready
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("voiced, pause", [(15, 30), (150, 25), (5, 30), (245, 5)])
+def test_live_preserves_unvoiced_onset_across_boundary(monkeypatch, voiced, pause):
+    async def scenario():
+        received = asyncio.Queue()
+
+        async def capture(pcm):
+            received.put_nowait(pcm)
+            return "ok"
+
+        room, bridge = setup_bridge(monkeypatch, capture, new_vad=lambda: lambda p: p == SOUND)
+        soft = b"\x03\x00" * 320
+        async with bridge:
+            bridge.set_floor("A")
+            track = room.connect_mic("A")
+            tail = QUIET * max(0, pause - 7) + soft * min(pause, 7)
+            track.send(SOUND * voiced + tail)
+            await asyncio.wait_for(track.frames.join(), 1)
+            if voiced >= 15:
+                assert await asyncio.wait_for(received.get(), 1) == SOUND * voiced
+                await asyncio.wait_for(room.packets.get(), 1)
+            else:
+                assert received.empty()
+            track.send(SOUND * 17 + QUIET * 30)
+            captured = await asyncio.wait_for(received.get(), 1)
+            assert captured == tail[-6400:] + SOUND * 17
+            await asyncio.wait_for(room.packets.get(), 1)
+            assert received.empty()
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("mute", [True, False])
+def test_live_discards_unvoiced_onset_when_mic_changes(monkeypatch, mute):
+    async def scenario():
+        received = asyncio.Queue()
+
+        async def capture(pcm):
+            received.put_nowait(pcm)
+            return "ok"
+
+        room, bridge = setup_bridge(monkeypatch, capture, new_vad=lambda: lambda p: p == SOUND)
+        async with bridge:
+            bridge.set_floor("A")
+            old = room.connect_mic("A")
+            old.send(SOUND * 15 + QUIET * 20 + b"\x03\x00" * 3200)
+            await asyncio.wait_for(room.packets.get(), 1)
+            assert received.get_nowait() == SOUND * 15
+            if mute:
+                room.emit("track_muted", room.remote_participants["A"], room.mic("A"))
+            name = "A" if mute else "B"
+            bridge.set_floor(name)
+            room.connect_mic(name).send(SOUND * 17 + QUIET * 30)
+            assert await asyncio.wait_for(received.get(), 1) == SOUND * 17
 
     asyncio.run(scenario())
 
@@ -809,6 +1076,39 @@ def test_live_translation_publishes_animation_plan_and_text_only_fallback(monkey
     assert status2["data"]["status"] == "text_only"
     assert status2["data"]["reason"] == "no_supported_sign"
     assert status2["data"]["epoch"] == 9
+
+
+def test_hung_plan_and_status_release_worker_before_next_caption(monkeypatch):
+    async def scenario():
+        async def recognize(pcm):
+            return "dua"
+
+        translator = build_translator(
+            rules=[Rule(("dua",), "two", "local", "approved", "fixture")],
+            manifest={"two": Clip("two", 1000, "rig", "lib", "local", "approved")},
+            variant="local", rig_version="rig", library_version="lib",
+        )
+        room, bridge = setup_bridge(monkeypatch, recognize, translate=translator)
+        publish = room.publish_data
+        blocked = []
+
+        async def hang(payload, *, reliable, topic):
+            if topic in ("rs.animation.plan", "rs.status"):
+                blocked.append(topic)
+                await asyncio.Event().wait()
+            await publish(payload, reliable=reliable, topic=topic)
+
+        monkeypatch.setattr(room, "publish_data", hang)
+        async with bridge:
+            bridge.set_floor("A")
+            track = room.connect_mic("A")
+            for _ in range(2):
+                track.send(SOUND * 15 + QUIET * 30)
+                packet = await asyncio.wait_for(room.packets.get(), 1)
+                assert packet["topic"] == "rs.caption.final"
+            assert blocked[:2] == ["rs.animation.plan", "rs.status"]
+
+    asyncio.run(scenario())
 
 
 @pytest.mark.parametrize("disconnect", [False, True])
