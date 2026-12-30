@@ -1,0 +1,181 @@
+import assert from "node:assert/strict"
+import test from "node:test"
+
+import {
+  getAiLiveSessionStatus,
+  setAiLiveSpeaker,
+  startAiLiveSession,
+  stopAiLiveSession,
+  validateSpeakerFloorInput,
+} from "../lib/server/ai-live-client.ts"
+import { createLiveKitBotToken } from "../lib/server/livekit.ts"
+
+const TEST_URL = "wss://livekit.example.invalid"
+const TEST_KEY = "APIkeySyntheticBotTest"
+const TEST_SECRET = "SecretSyntheticBotTestWithSufficientEntropy12345"
+
+function decodeJwtPayload(jwt: string): Record<string, unknown> {
+  const parts = jwt.split(".")
+  assert.equal(parts.length, 3)
+  return JSON.parse(Buffer.from(parts[1], "base64url").toString("utf8")) as Record<
+    string,
+    unknown
+  >
+}
+
+test("createLiveKitBotToken issues subscribe-only + publishData JWT matching services/ai/live/session.py", async () => {
+  const roomId = "00000000-0000-4000-8000-000000000901"
+  const providerRoom = `rs-room-${roomId}-e2`
+  const res = await createLiveKitBotToken(
+    { roomId, providerRoom },
+    { url: TEST_URL, apiKey: TEST_KEY, apiSecret: TEST_SECRET }
+  )
+
+  assert.equal(res.identity, `rs-bot-${roomId}`)
+  assert.equal(res.livekitUrl, TEST_URL)
+
+  const payload = decodeJwtPayload(res.token)
+  assert.equal(payload.sub, `rs-bot-${roomId}`)
+  const video = payload.video as Record<string, unknown>
+  assert.equal(video.room, providerRoom)
+  assert.equal(video.roomJoin, true)
+  assert.equal(video.canPublish, false)
+  assert.equal(video.canSubscribe, true)
+  assert.equal(video.canPublishData, true)
+})
+
+test("validateSpeakerFloorInput accepts UUID or null and rejects extra fields or invalid UUID", () => {
+  assert.deepEqual(validateSpeakerFloorInput({ speaker_id: null }), {
+    ok: true,
+    speakerId: null,
+  })
+  assert.deepEqual(
+    validateSpeakerFloorInput({
+      speaker_id: " 00000000-0000-4000-8000-ABCDEF000902 ",
+    }),
+    {
+      ok: true,
+      speakerId: "00000000-0000-4000-8000-abcdef000902",
+    }
+  )
+
+  assert.equal(validateSpeakerFloorInput({ speaker_id: "not-a-uuid" }).ok, false)
+  assert.equal(
+    validateSpeakerFloorInput({ speaker_id: null, role: "host" }).ok,
+    false
+  )
+  assert.equal(validateSpeakerFloorInput([]).ok, false)
+})
+
+test("ai-live-client sends X-Internal-Token & X-Request-Id and degrades gracefully on failures", async () => {
+  const calls: Array<{ url: string; method: string; headers: Headers; body: string | null }> = []
+  const mockFetch: typeof fetch = async (input, init) => {
+    const url = String(input)
+    const method = init?.method ?? "GET"
+    const headers = new Headers(init?.headers)
+    const body = typeof init?.body === "string" ? init.body : null
+    calls.push({ url, method, headers, body })
+
+    if (url.endsWith("/internal/v1/live/sessions") && method === "POST") {
+      return new Response(
+        JSON.stringify({
+          data: {
+            room_id: "00000000-0000-4000-8000-000000000901",
+            room_epoch: 1,
+            bot_identity: "rs-bot-00000000-0000-4000-8000-000000000901",
+            active_speaker_id: null,
+            speaker_epoch: 0,
+            status: "ready",
+            reason: null,
+          },
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      )
+    }
+
+    if (url.includes("/speaker")) {
+      return new Response(
+        JSON.stringify({
+          data: {
+            room_id: "00000000-0000-4000-8000-000000000901",
+            room_epoch: 1,
+            active_speaker_id: "00000000-0000-4000-8000-000000000902",
+            speaker_epoch: 1,
+            accepted: true,
+            status: "ready",
+            reason: null,
+          },
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      )
+    }
+
+    if (method === "DELETE") {
+      return new Response(
+        JSON.stringify({
+          data: { room_id: "00000000-0000-4000-8000-000000000901", stopped: true },
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      )
+    }
+
+    return new Response("Service Unavailable", { status: 503 })
+  }
+
+  const cfg = {
+    baseUrl: "http://ai:8000/",
+    internalToken: "test-internal-secret",
+    fetchImpl: mockFetch,
+  }
+
+  const startRes = await startAiLiveSession(
+    {
+      roomId: "00000000-0000-4000-8000-000000000901",
+      roomEpoch: 1,
+      livekitUrl: TEST_URL,
+      botToken: "header.payload.sig",
+      participants: ["00000000-0000-4000-8000-000000000902"],
+      contextId: "general",
+      requestId: "req-1",
+    },
+    cfg
+  )
+  assert.equal(startRes.ok, true)
+  assert.equal(calls[0].headers.get("X-Internal-Token"), "test-internal-secret")
+  assert.equal(calls[0].headers.get("X-Request-Id"), "req-1")
+
+  const speakerRes = await setAiLiveSpeaker(
+    {
+      roomId: "00000000-0000-4000-8000-000000000901",
+      roomEpoch: 1,
+      speakerId: "00000000-0000-4000-8000-000000000902",
+      requestId: "req-2",
+    },
+    cfg
+  )
+  assert.equal(speakerRes.ok, true)
+
+  const stopRes = await stopAiLiveSession(
+    { roomId: "00000000-0000-4000-8000-000000000901", roomEpoch: 1, requestId: "req-3" },
+    cfg
+  )
+  assert.equal(stopRes.ok, true)
+
+  // Degraded AI service (503) returns ok=false instead of throwing
+  const degradedRes = await getAiLiveSessionStatus(
+    { roomId: "00000000-0000-4000-8000-000000000901" },
+    cfg
+  )
+  assert.equal(degradedRes.ok, false)
+  if (!degradedRes.ok) {
+    assert.equal(degradedRes.status, 503)
+    assert.equal(degradedRes.reason, "bot_error")
+  }
+
+  // Missing INTERNAL_API_TOKEN fails closed without calling fetch
+  const unconfigured = await getAiLiveSessionStatus(
+    { roomId: "00000000-0000-4000-8000-000000000901" },
+    { baseUrl: "http://ai:8000", internalToken: "", fetchImpl: mockFetch }
+  )
+  assert.equal(unconfigured.ok, false)
+})

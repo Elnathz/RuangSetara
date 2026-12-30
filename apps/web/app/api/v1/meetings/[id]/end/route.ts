@@ -1,3 +1,4 @@
+import { stopAiLiveSession } from "@/lib/server/ai-live-client"
 import {
   apiError,
   apiSuccess,
@@ -116,6 +117,7 @@ export async function POST(
 
     smartRepeatStore.clearRoom(row.id)
     handRaiseStore.clearRoom(row.id)
+    await stopAiLiveSession({ roomId: row.id, requestId })
 
     if (row.provider_room) {
       try {

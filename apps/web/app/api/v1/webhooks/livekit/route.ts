@@ -1,3 +1,4 @@
+import { stopAiLiveSession } from "@/lib/server/ai-live-client"
 import {
   apiError,
   apiSuccess,
@@ -178,6 +179,7 @@ export async function POST(request: Request): Promise<Response> {
     } else if (eventType === "room_finished" && row.outcome === "room_ended" && row.meeting_id) {
       handRaiseStore.clearRoom(row.meeting_id)
       smartRepeatStore.clearRoom(row.meeting_id)
+      await stopAiLiveSession({ roomId: row.meeting_id, requestId })
     } else if (
       eventType === "participant_left" &&
       row.outcome === "left" &&

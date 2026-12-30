@@ -1,3 +1,4 @@
+import { startAiLiveSession } from "@/lib/server/ai-live-client"
 import {
   apiError,
   apiSuccess,
@@ -7,6 +8,7 @@ import {
 import {
   LiveKitConfigError,
   buildProviderRoomName,
+  createLiveKitBotToken,
   ensureLiveKitRoom,
   getLiveKitConfig,
 } from "@/lib/server/livekit"
@@ -152,6 +154,29 @@ export async function POST(
       )
     }
 
+    // Start internal AI translation bot (best-effort: media room stays active if AI is degraded, per TDD §7).
+    let translationStatus: "ready" | "disrupted" = "disrupted"
+    try {
+      const botCreds = await createLiveKitBotToken({
+        roomId: row.id,
+        providerRoom: row.provider_room,
+      })
+      const aiRes = await startAiLiveSession({
+        roomId: row.id,
+        roomEpoch: row.room_epoch,
+        livekitUrl: botCreds.livekitUrl,
+        botToken: botCreds.token,
+        participants: [user.id],
+        contextId: row.context_id,
+        requestId,
+      })
+      if (aiRes.ok && aiRes.data.status === "ready") {
+        translationStatus = "ready"
+      }
+    } catch {
+      translationStatus = "disrupted"
+    }
+
     return apiSuccess(
       {
         id: row.id,
@@ -159,6 +184,7 @@ export async function POST(
         room_epoch: row.room_epoch,
         context_id: row.context_id,
         started_at: row.started_at,
+        translation_status: translationStatus,
       },
       { status: 200, requestId }
     )

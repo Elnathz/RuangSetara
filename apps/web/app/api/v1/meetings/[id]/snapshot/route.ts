@@ -1,3 +1,4 @@
+import { getAiLiveSessionStatus } from "@/lib/server/ai-live-client"
 import {
   apiError,
   apiSuccess,
@@ -109,20 +110,30 @@ export async function GET(
       .listRaisedHands(meeting.id)
       .filter((entry) => activeParticipantIds.has(entry.user_id.toLowerCase()))
 
-    // Graceful fallback snapshot while AI worker bridge (S3-01) is not attached:
-    // bot_identity is null, so status honestly reports "disrupted" with "bot_error".
+    const aiStatusRes = await getAiLiveSessionStatus({
+      roomId: meeting.id,
+      requestId,
+    })
+
+    const aiLive =
+      aiStatusRes.ok &&
+      aiStatusRes.data.room_epoch === meeting.room_epoch &&
+      aiStatusRes.data.status === "ready"
+        ? aiStatusRes.data
+        : null
+
     return apiSuccess(
       {
         room_id: meeting.id,
         context_id: meeting.context_id,
-        bot_identity: null,
+        bot_identity: aiLive?.bot_identity ?? null,
         server_now: new Date().toISOString(),
         room_epoch: meeting.room_epoch,
-        speaker_epoch: 0,
+        speaker_epoch: aiLive?.speaker_epoch ?? 0,
         last_seq: null,
-        active_speaker_id: null,
-        status: "disrupted",
-        reason: "bot_error",
+        active_speaker_id: aiLive?.active_speaker_id ?? null,
+        status: aiLive ? "ready" : "disrupted",
+        reason: aiLive ? null : (aiStatusRes.ok ? (aiStatusRes.data.reason ?? "bot_error") : "bot_error"),
         participants,
         raised_hands: raisedHands,
         recent_segments: [],

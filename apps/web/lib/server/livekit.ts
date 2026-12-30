@@ -153,3 +153,37 @@ export async function createLiveKitJoinToken(params: {
     expiresInSeconds: LIVEKIT_TOKEN_TTL_SECONDS,
   }
 }
+
+export async function createLiveKitBotToken(
+  params: {
+    roomId: string
+    providerRoom: string
+    ttlSeconds?: number
+  },
+  credentials?: { url: string; apiKey: string; apiSecret: string }
+): Promise<{ token: string; livekitUrl: string; identity: string }> {
+  const { url, apiKey, apiSecret } = credentials ?? getLiveKitConfig()
+  const identity = `rs-bot-${params.roomId}`
+  const token = new AccessToken(apiKey, apiSecret, {
+    identity,
+    name: "RuangSetara Translator Bot",
+    ttl: params.ttlSeconds ?? 3600,
+    metadata: JSON.stringify({ role: "bot" }),
+  })
+
+  // Matches services/ai/live/session.py permission checks:
+  // can_publish=False, can_subscribe=True, can_publish_data=True.
+  token.addGrant({
+    room: params.providerRoom,
+    roomJoin: true,
+    canPublish: false,
+    canSubscribe: true,
+    canPublishData: true,
+  })
+
+  return {
+    token: await token.toJwt(),
+    livekitUrl: url,
+    identity,
+  }
+}
