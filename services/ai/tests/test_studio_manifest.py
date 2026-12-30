@@ -23,7 +23,7 @@ def write_wav(path, pcm, *, rate=16000):
     return path
 
 
-def manifest(path, *, clip_ms=900, review="approved", variant="local", **options):
+def manifest(path, *, clip_ms=900, review="approved", variant="local", following=(), **options):
     return asyncio.run(build_manifest(
         path,
         asset_id=ASSET_ID,
@@ -36,7 +36,8 @@ def manifest(path, *, clip_ms=900, review="approved", variant="local", **options
         **options,
         rig_version="rig1",
         library_version="lib1",
-        rules=(Rule(("2",), "test:two", "local", "approved", "fixture-review"),),
+        rules=(Rule(("2",), "test:two", "local", "approved", "fixture-review",
+                    following_gloss_ids=following),),
         clips={"test:two": Clip("two_v1", clip_ms, "rig1", "lib1", "local", review)},
     ))
 
@@ -88,6 +89,22 @@ def test_noise_does_not_cut_previous_cue(tmp_path, monkeypatch, empty):
     segment, = manifest(path, clip_ms=1100, transcribe=recognize)["segments"]
     assert segment["mode"] == "supported"
     assert segment["end_ms"] == 1100
+
+
+@pytest.mark.parametrize("duration", [450, 451])
+def test_studio_fits_whole_sequence_or_none(tmp_path, monkeypatch, duration):
+    path = write_wav(tmp_path / "pair.wav", QUIET * 5 + SPEECH * 15 + QUIET * 30)
+    monkeypatch.setattr(local, "new_vad", lambda: lambda frame: frame != QUIET)
+
+    async def recognize(_):
+        return "2"
+
+    segment, = manifest(path, clip_ms=duration, following=("test:two",), transcribe=recognize)["segments"]
+    assert segment["mode"] == ("supported" if duration == 450 else "text_only")
+    assert segment["cues"] == ([
+        {"clip_id": "two_v1", "t_start_ms": 100, "t_end_ms": 550, "transition_ms": 0},
+        {"clip_id": "two_v1", "t_start_ms": 550, "t_end_ms": 1000, "transition_ms": 120},
+    ] if duration == 450 else [])
 
 
 def test_reject_blank_variant_before_open(tmp_path):

@@ -74,6 +74,54 @@ def test_number_alias_keeps_subtitle_and_uses_manifest_timing(text):
     ]
 
 
+def test_reviewed_phrase_uses_explicit_order_and_repeats(tmp_path):
+    path = tmp_path / "phrase.jsonl"
+    path.write_text(json.dumps({
+        "concept_id": "fixture", "context_id": "general", "term_id": "dua terima kasih",
+        "gloss_id": "test:thanks", "following_gloss_ids": ["test:two", "test:two"],
+        "variant": "local", "status": "approved", "semantic_review_ref": "fixture-review",
+    }), encoding="utf-8")
+    rules = load_glossary(path)
+    result = lookup("Dua terima kasih.", rules)
+    assert result.cues == [
+        {"clip_id": "thanks_v1", "at_ms": 0, "duration_ms": 1967, "transition_ms": 0},
+        {"clip_id": "two_v1", "at_ms": 1967, "duration_ms": 1967, "transition_ms": 120},
+        {"clip_id": "two_v1", "at_ms": 3934, "duration_ms": 1967, "transition_ms": 120},
+    ]
+    assert lookup("tidak dua terima kasih", rules).mode == "text_only"
+    assert lookup("dua terima kasih").mode == "text_only"
+
+
+@pytest.mark.parametrize("tail", ["test:two", [""], [None]])
+def test_invalid_sequence_cannot_silently_become_one_clip(tmp_path, tail):
+    path = tmp_path / "invalid.jsonl"
+    path.write_text(json.dumps({
+        "concept_id": "fixture", "context_id": "general", "term_id": "uji",
+        "status": "approved", "gloss_id": "test:two", "following_gloss_ids": tail,
+    }), encoding="utf-8")
+    with pytest.raises(ValueError, match="following_gloss_ids"):
+        load_glossary(path)
+
+
+def test_sequence_never_returns_partial_or_conflicting_motion():
+    phrase = replace(TWO, aliases=("uji",), following_gloss_ids=("test:thanks",))
+    other = replace(phrase, following_gloss_ids=("test:two",))
+    assert lookup("uji", (phrase, other)).reason == "ambiguous_context"
+    for clips in ({"test:two": CLIP}, {**MANIFEST, "test:thanks": replace(CLIP, review_status="pending")}):
+        result = lookup("uji", (phrase,), clips)
+        assert (result.mode, result.cues, result.unsupported_spans) == ("text_only", [], ("uji",))
+    short = {**MANIFEST, "test:two": replace(CLIP, duration_ms=80)}
+    assert lookup("uji", (phrase,), short).cues[1]["transition_ms"] == 40
+    assert lookup("uji", (phrase,), transition_ms=160).cues[1]["transition_ms"] == 160
+    assert lookup("uji", (phrase,), transition_ms=200).cues[1]["transition_ms"] == 200
+    assert lookup("uji", (phrase,), transition_ms=0).cues[1]["transition_ms"] == 0
+    blank_tail = replace(phrase, following_gloss_ids=("  ",))
+    assert lookup("uji", (blank_tail,), {**MANIFEST, "  ": CLIP}).mode == "text_only"
+    for bad in (-1, True, 120.5):
+        with pytest.raises(ValueError, match="transition_ms"):
+            lookup("uji", (phrase,), transition_ms=bad)
+
+
 def test_whole_phrase_preserves_original_spacing():
     result = lookup("Terima   KASIH.")
     assert result.subtitle == "Terima   KASIH."

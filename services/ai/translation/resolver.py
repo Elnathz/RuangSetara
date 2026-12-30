@@ -8,6 +8,7 @@ from typing import Literal
 from unicodedata import normalize
 
 DEFAULT_CONTEXT_ID = "general"
+TRANSITION_MS = 120
 
 
 class UnknownContextError(ValueError):
@@ -38,6 +39,11 @@ class Rule:
     review_ref: str
     context_id: str = DEFAULT_CONTEXT_ID
     concept_id: str | None = None
+    following_gloss_ids: tuple[str, ...] = ()
+
+    @property
+    def sequence(self) -> tuple[str, ...]:
+        return (self.gloss_id, *self.following_gloss_ids)
 
 
 @dataclass(frozen=True)
@@ -123,6 +129,11 @@ def load_glossary(
         ctx_id = str(item.get("context_id", "")).strip()
         term_id = str(item.get("term_id", "")).strip()
         aliases_raw = item.get("aliases", [])
+        following = item.get("following_gloss_ids", [])
+        if not isinstance(following, list) or any(
+            not isinstance(value, str) or not value.strip() for value in following
+        ):
+            raise ValueError(f"Invalid following_gloss_ids at line {line_no}")
         review_ref = item.get("semantic_review_ref")
         status = str(item.get("status", "")).strip()
         if not concept_id or concept_id in seen_concepts:
@@ -142,6 +153,7 @@ def load_glossary(
                 review_ref=review_ref.strip() if isinstance(review_ref, str) else "",
                 context_id=ctx_id,
                 concept_id=concept_id,
+                following_gloss_ids=tuple(value.strip() for value in following),
             )
         )
     return tuple(rules)
@@ -158,9 +170,12 @@ def resolve(
     context_id: str = DEFAULT_CONTEXT_ID,
     allowed_contexts: Collection[str] | None = None,
     glossary_version: str = "",
+    transition_ms: int = TRANSITION_MS,
 ) -> Resolution:
-    """Match one complete segment to one approved clip within active contexts."""
+    """Use only the reviewed sequence for a whole phrase. Never join word matches."""
     validate_context(context_id, allowed_contexts)
+    if type(transition_ms) is not int or transition_ms < 0:
+        raise ValueError("transition_ms must be a non-negative integer")
 
     versions = {
         "glossary_version": glossary_version,
@@ -203,7 +218,7 @@ def resolve(
     ]
     # Review status determines clip eligibility, not the meaning of an alias.
     meanings = {
-        ("concept", rule.concept_id) if rule.concept_id else ("gloss", rule.gloss_id)
+        ("concept", rule.concept_id) if rule.concept_id else ("sequence", rule.sequence)
         for rule in scoped_matches
     }
     if len(meanings) > 1:
@@ -213,43 +228,50 @@ def resolve(
         rule
         for rule in scoped_matches
         if rule.review_status == "approved"
+        and isinstance(rule.review_ref, str)
         and rule.review_ref.strip()
         and rule.variant == variant
         and rule.gloss_id.strip()
+        and all(isinstance(g, str) and g.strip() for g in rule.following_gloss_ids)
     ]
 
-    approved_gloss_ids = {rule.gloss_id for rule in approved_matches}
-    if len(approved_gloss_ids) > 1:
+    sequences = {rule.sequence for rule in approved_matches}
+    if len(sequences) > 1:
         return fallback("ambiguous_context")
-    if not approved_gloss_ids:
+    if not sequences:
         reason = "missing_approved_clip" if scoped_matches else "no_supported_sign"
         return fallback(reason)
 
-    gloss_id = approved_gloss_ids.pop()
     matched_concepts = tuple(sorted({r.concept_id for r in approved_matches if r.concept_id}))
-    clip = manifest.get(gloss_id)
-    if (
-        clip is None
-        or clip.review_status != "approved"
-        or clip.variant != variant
-        or clip.rig_version != rig_version
-        or clip.library_version != library_version
-        or not clip.clip_id.strip()
-        or type(clip.duration_ms) is not int
-        or clip.duration_ms <= 0
-    ):
-        return fallback("missing_approved_clip", matched_concepts)
+    cues: list[dict[str, str | int]] = []
+    at_ms = previous_ms = 0
+    for gloss_id in sequences.pop():
+        clip = manifest.get(gloss_id)
+        if (
+            clip is None
+            or clip.review_status != "approved"
+            or clip.variant != variant
+            or clip.rig_version != rig_version
+            or clip.library_version != library_version
+            or not clip.clip_id.strip()
+            or type(clip.duration_ms) is not int
+            or clip.duration_ms <= 0
+        ):
+            return fallback("missing_approved_clip", matched_concepts)
 
-    cue = {
-        "clip_id": clip.clip_id,
-        "at_ms": 0,
-        "duration_ms": clip.duration_ms,
-        "transition_ms": 0,
-    }
+        # Blend inside the cue window without extending the subtitle timeline.
+        cues.append({
+            "clip_id": clip.clip_id,
+            "at_ms": at_ms,
+            "duration_ms": clip.duration_ms,
+            "transition_ms": min(transition_ms, previous_ms // 2, clip.duration_ms // 2),
+        })
+        at_ms += clip.duration_ms
+        previous_ms = clip.duration_ms
     return Resolution(
         text,
         "supported",
-        [cue],
+        cues,
         context_id=context_id,
         matched_concept_ids=matched_concepts,
         unsupported_spans=(),
