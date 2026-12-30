@@ -43,6 +43,7 @@ const {
   clampStudioTimeMs,
   collectPrefetchClipIds,
   createStudioClipCache,
+  createStudioMediaPlaybackController,
   findActiveCueBinary,
   findActiveSegmentBinary,
   findActiveSegmentIndexBinary,
@@ -50,6 +51,7 @@ const {
   resolveRepeatSegmentTargetMs,
   resolveStudioClipUrl,
   resolveStudioPlaybackPresentation,
+  shouldRunManifestFallbackClock,
 } = await import("../features/studio/studio-player-sync.ts")
 
 const { fetchStudioManifest } = await import(
@@ -599,4 +601,174 @@ test("S2-13 PR #40 review #3: aborting ensureClips then immediately re-requestin
   assert.equal(snap2.clipsById.clip_A?.clip_id, "clip_A")
   assert.equal(snap3.statusByClipId.clip_A, "ready")
   assert.ok(resolveFirstLate)
+})
+
+test("S2-13 PR #40 review #4: delayed audio & video metadata queues Play and segment selection without fake playback, restricts manifest clock to fallback, and handles rejected play()", async () => {
+  function makeMockMediaElement(kind, options = {}) {
+    const el = {
+      kind,
+      currentTime: 0,
+      duration: options.durationSec ?? 12,
+      playbackRate: 1,
+      paused: true,
+      ended: false,
+      playCalls: 0,
+      pauseCalls: 0,
+      play() {
+        el.playCalls += 1
+        if (options.rejectPlay) {
+          el.paused = true
+          return Promise.reject(
+            new DOMException("Autoplay blocked", "NotAllowedError")
+          )
+        }
+        el.paused = false
+        return Promise.resolve()
+      },
+      pause() {
+        el.pauseCalls += 1
+        el.paused = true
+      },
+    }
+    return el
+  }
+
+  // Test BOTH audio (MP3/WAV) and video (MP4) with delayed metadata
+  for (const kind of ["audio", "video"]) {
+    let blockedNotices = 0
+    const controller = createStudioMediaPlaybackController({
+      onPlayBlocked: () => {
+        blockedNotices += 1
+      },
+    })
+    controller.syncContext({
+      hasMediaUrl: true,
+      manifestDurationMs: 12000,
+      assetDurationMs: 12000,
+      playbackRate: 1.25,
+    })
+
+    const el = makeMockMediaElement(kind, { durationSec: 12 })
+
+    // 1. User clicks Play while metadata is still idle -> never fakes isPlaying or runs fallback clock
+    await controller.togglePlay(el)
+    let st = controller.getState()
+    assert.equal(st.mediaLoadState, "idle")
+    assert.equal(st.isPlaying, false)
+    assert.equal(st.pendingPlay, true)
+    assert.equal(st.isBuffering, true)
+    assert.equal(el.playCalls, 0)
+    assert.equal(el.paused, true)
+    assert.equal(shouldRunManifestFallbackClock(st.mediaLoadState, true), false)
+
+    // Fallback clock step during idle must be a complete no-op
+    controller.stepFallbackClock(250)
+    assert.equal(controller.getState().currentMs, 0)
+
+    // 2. User also clicks a segment at 4200ms while still idle -> queued, position/status still follows real media
+    await controller.seekToMs(4200, { autoPlay: true, el })
+    st = controller.getState()
+    assert.equal(st.isPlaying, false)
+    assert.equal(st.pendingPlay, true)
+    assert.equal(st.pendingSeekMs, 4200)
+    assert.equal(st.currentMs, 0)
+    assert.equal(el.playCalls, 0)
+
+    // 3. Metadata finally arrives -> applies playbackRate, queued seek, and invokes el.play()
+    await controller.handleLoadedMetadata(el)
+    st = controller.getState()
+    assert.equal(st.mediaLoadState, "ready")
+    assert.equal(el.playbackRate, 1.25)
+    assert.equal(el.currentTime, 4.2)
+    assert.equal(el.playCalls, 1)
+    assert.equal(el.paused, false)
+    assert.equal(st.isPlaying, true)
+    assert.equal(st.isBuffering, false)
+    assert.equal(st.currentMs, 4200)
+    assert.equal(blockedNotices, 0)
+  }
+
+  // Test BOTH audio and video when play() is rejected (both after delayed metadata and while ready)
+  for (const kind of ["audio", "video"]) {
+    let blockedNotices = 0
+    const controller = createStudioMediaPlaybackController({
+      onPlayBlocked: () => {
+        blockedNotices += 1
+      },
+    })
+    controller.syncContext({
+      hasMediaUrl: true,
+      manifestDurationMs: 10000,
+      assetDurationMs: 10000,
+      playbackRate: 1,
+    })
+
+    const el = makeMockMediaElement(kind, { durationSec: 10, rejectPlay: true })
+
+    // Queue Play + segment seek at 3000ms during idle, then resolve metadata with play() rejected
+    await controller.seekToMs(3000, { autoPlay: true, el })
+    await controller.handleLoadedMetadata(el)
+    let st = controller.getState()
+    assert.equal(st.mediaLoadState, "ready")
+    assert.equal(el.playCalls, 1)
+    assert.equal(el.paused, true)
+    assert.equal(st.isPlaying, false)
+    assert.equal(st.playBlocked, true)
+    assert.equal(st.currentMs, 3000)
+    assert.equal(blockedNotices, 1)
+
+    // Direct togglePlay while ready with play() rejected also stays paused and honest
+    await controller.togglePlay(el)
+    st = controller.getState()
+    assert.equal(el.playCalls, 2)
+    assert.equal(el.paused, true)
+    assert.equal(st.isPlaying, false)
+    assert.equal(blockedNotices, 2)
+  }
+
+  // Test canceling queued Play during idle before metadata arrives + fallback activation on media error
+  {
+    const controller = createStudioMediaPlaybackController()
+    controller.syncContext({
+      hasMediaUrl: true,
+      manifestDurationMs: 8000,
+      assetDurationMs: 8000,
+      playbackRate: 1,
+    })
+    const el = makeMockMediaElement("audio", { durationSec: 8 })
+
+    await controller.togglePlay(el)
+    assert.equal(controller.getState().pendingPlay, true)
+    await controller.togglePlay(el) // second click cancels queued play
+    assert.equal(controller.getState().pendingPlay, false)
+    assert.equal(controller.getState().isBuffering, false)
+
+    await controller.handleLoadedMetadata(el)
+    assert.equal(el.playCalls, 0)
+    assert.equal(controller.getState().isPlaying, false)
+
+    // Now test media error transitioning queued seek+play into real fallback clock
+    const fallbackCtrl = createStudioMediaPlaybackController()
+    fallbackCtrl.syncContext({
+      hasMediaUrl: true,
+      manifestDurationMs: 8000,
+      assetDurationMs: 8000,
+      playbackRate: 1,
+    })
+    await fallbackCtrl.seekToMs(2000, { autoPlay: true, el: null })
+    assert.equal(fallbackCtrl.getState().isPlaying, false)
+    fallbackCtrl.handleMediaError()
+    assert.equal(fallbackCtrl.getState().mediaLoadState, "fallback")
+    assert.equal(
+      shouldRunManifestFallbackClock(
+        fallbackCtrl.getState().mediaLoadState,
+        true
+      ),
+      true
+    )
+    assert.equal(fallbackCtrl.getState().currentMs, 2000)
+    assert.equal(fallbackCtrl.getState().isPlaying, true)
+    fallbackCtrl.stepFallbackClock(250)
+    assert.equal(fallbackCtrl.getState().currentMs, 2250)
+  }
 })

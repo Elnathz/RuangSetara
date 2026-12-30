@@ -64,14 +64,17 @@ import { StudioAvatarStage } from "./studio-avatar-stage"
 import {
   buildStudioMediaUrl,
   checkStudioManifestCompatibility,
-  clampStudioTimeMs,
   collectPrefetchClipIds,
   createStudioClipCache,
+  createStudioMediaPlaybackController,
   findActiveCueBinary,
   findActiveSegmentBinary,
   resolveRepeatSegmentTargetMs,
   resolveStudioPlaybackPresentation,
+  shouldRunManifestFallbackClock,
   type StudioClipCacheSnapshot,
+  type StudioMediaPlaybackController,
+  type StudioPlaybackState,
 } from "./studio-player-sync"
 
 export interface StudioPlayerViewProps {
@@ -140,22 +143,42 @@ export function StudioPlayerView({ assetId }: StudioPlayerViewProps) {
   const captionSize = localCaptionSize ?? prefs.captionSize
   const preferredAvatar = localPreferredAvatar ?? prefs.preferredAvatar
 
-  // Playback state (single source of truth: media currentTime when available, manifest clock fallback otherwise)
+  // Playback state (single source of truth: real HTMLMediaElement when present, manifest clock fallback strictly in fallback mode)
   const mediaRef = useRef<HTMLVideoElement | HTMLAudioElement | null>(null)
-  const [isPlaying, setIsPlaying] = useState(false)
-  const [isBuffering, setIsBuffering] = useState(false)
-  const [currentMs, setCurrentMs] = useState(0)
+  const playbackControllerRef = useRef<StudioMediaPlaybackController | null>(
+    null
+  )
+  const [playbackState, setPlaybackState] = useState<StudioPlaybackState>({
+    mediaLoadState: "idle",
+    mediaDurationMs: null,
+    isPlaying: false,
+    isBuffering: false,
+    pendingPlay: false,
+    pendingSeekMs: null,
+    currentMs: 0,
+    seekTargetMs: null,
+    seekNonce: 0,
+    playBlocked: false,
+  })
   const [speedIndex, setSpeedIndex] = useState(1)
-  const [seekState, setSeekState] = useState<{
-    targetMs: number | null
-    nonce: number
-  }>({ targetMs: null, nonce: 0 })
-  const [mediaLoadState, setMediaLoadState] = useState<
-    "idle" | "ready" | "fallback"
-  >("idle")
   const [mediaReloadNonce, setMediaReloadNonce] = useState(0)
-  const [mediaDurationMs, setMediaDurationMs] = useState<number | null>(null)
   const [avatarEngineFallback, setAvatarEngineFallback] = useState(false)
+
+  const {
+    mediaLoadState,
+    mediaDurationMs,
+    isPlaying,
+    isBuffering,
+    pendingPlay,
+    currentMs,
+  } = playbackState
+  const seekState = useMemo(
+    () => ({
+      targetMs: playbackState.seekTargetMs,
+      nonce: playbackState.seekNonce,
+    }),
+    [playbackState.seekNonce, playbackState.seekTargetMs]
+  )
 
   // Clip cache & prefetch snapshot (per library_version)
   const clipCacheRef = useRef(createStudioClipCache())
@@ -332,12 +355,38 @@ export function StudioPlayerView({ assetId }: StudioPlayerViewProps) {
     [activeSegment, currentMs]
   )
 
-  // Keep HTMLMediaElement playbackRate synchronized
+  const getPlaybackController = useCallback(() => {
+    if (!playbackControllerRef.current) {
+      playbackControllerRef.current = createStudioMediaPlaybackController({
+        onStateChange: (next) => {
+          setPlaybackState(next)
+        },
+        onPlayBlocked: () => {
+          setStatusNotice({
+            tone: "warning",
+            title: "Pemutaran tertahan browser",
+            description:
+              "Browser memblokir pemutaran otomatis. Tekan tombol Putar sekali lagi untuk memulai media.",
+          })
+        },
+      })
+    }
+    playbackControllerRef.current.syncContext({
+      hasMediaUrl: Boolean(mediaUrl),
+      manifestDurationMs: manifest?.duration_ms ?? 0,
+      assetDurationMs: asset?.duration_ms ?? 0,
+      playbackRate,
+    })
+    return playbackControllerRef.current
+  }, [asset?.duration_ms, manifest?.duration_ms, mediaUrl, playbackRate])
+
+  // Keep controller & HTMLMediaElement playbackRate synchronized
   useEffect(() => {
+    getPlaybackController()
     const el = mediaRef.current
     if (!el) return
     el.playbackRate = playbackRate
-  }, [playbackRate, mediaUrl])
+  }, [getPlaybackController, playbackRate, mediaUrl])
 
   // Prefetch active + upcoming segment clips into in-memory cache
   const prefetchSignature = useMemo(() => {
@@ -380,10 +429,10 @@ export function StudioPlayerView({ assetId }: StudioPlayerViewProps) {
       let vfcId: number | null = null
       const videoEl = el as VideoFrameCapableElement
 
+        const controller = getPlaybackController()
       const syncFromMedia = (mediaTimeSec: number) => {
         if (!active) return
-        const nextMs = clampStudioTimeMs(mediaTimeSec * 1000, totalDurationMs)
-        setCurrentMs(nextMs)
+        controller.syncMediaTimeSec(mediaTimeSec)
       }
 
       if (
@@ -424,24 +473,24 @@ export function StudioPlayerView({ assetId }: StudioPlayerViewProps) {
       }
     }
 
-    // Manifest fallback clock when server /media stream is not active yet
+    // Restrict manifest fallback clock strictly to fallback mode (never run while real media is idle/loading)
+    if (!shouldRunManifestFallbackClock(mediaLoadState, Boolean(mediaUrl))) {
+      return
+    }
+
     let active = true
     let lastTs = performance.now()
     let rafId = 0
+    const controller = getPlaybackController()
 
     const stepFallbackClock = (now: number) => {
       if (!active) return
       const deltaMs = Math.max(0, Math.min(250, now - lastTs))
       lastTs = now
-      setCurrentMs((prev) => {
-        const next = prev + deltaMs * playbackRate
-        if (next >= totalDurationMs) {
-          setIsPlaying(false)
-          return totalDurationMs
-        }
-        return next
-      })
-      rafId = window.requestAnimationFrame(stepFallbackClock)
+      const next = controller.stepFallbackClock(deltaMs)
+      if (next.isPlaying) {
+        rafId = window.requestAnimationFrame(stepFallbackClock)
+      }
     }
 
     rafId = window.requestAnimationFrame(stepFallbackClock)
@@ -451,9 +500,11 @@ export function StudioPlayerView({ assetId }: StudioPlayerViewProps) {
     }
   }, [
     asset?.source_format,
+    getPlaybackController,
     isPlaying,
     manifest,
     mediaLoadState,
+    mediaUrl,
     playbackRate,
     totalDurationMs,
   ])
@@ -570,9 +621,7 @@ export function StudioPlayerView({ assetId }: StudioPlayerViewProps) {
     }
 
     // Per studio-v1.md: immediately close player access and display deleting status.
-    mediaRef.current?.pause()
-    setIsPlaying(false)
-    setIsBuffering(false)
+    getPlaybackController().stopForDeletion(mediaRef.current)
     setAsset((prev) =>
       prev ? { ...prev, status: res.data.status, can_retry: false } : prev
     )
@@ -616,69 +665,19 @@ export function StudioPlayerView({ assetId }: StudioPlayerViewProps) {
 
   const handleSeekToMs = useCallback(
     (targetMs: number, autoPlay = false) => {
-      const clamped = clampStudioTimeMs(targetMs, totalDurationMs)
-      const el = mediaRef.current
-      if (mediaLoadState === "ready" && el) {
-        try {
-          el.currentTime = clamped / 1000
-        } catch {
-          // Ignore seek errors while metadata is still settling
-        }
-      }
-      setCurrentMs(clamped)
-      setSeekState((prev) => ({ targetMs: clamped, nonce: prev.nonce + 1 }))
-      if (autoPlay) {
-        if (mediaLoadState === "ready" && el) {
-          el.playbackRate = playbackRate
-          void el.play().then(
-            () => setIsPlaying(true),
-            () => setIsPlaying(false)
-          )
-        } else {
-          setIsPlaying(true)
-        }
-      }
+      if (!manifest || totalDurationMs <= 0) return
+      void getPlaybackController().seekToMs(targetMs, {
+        autoPlay,
+        el: mediaRef.current,
+      })
     },
-    [mediaLoadState, playbackRate, totalDurationMs]
+    [getPlaybackController, manifest, totalDurationMs]
   )
 
   const handleTogglePlay = useCallback(() => {
     if (!manifest || totalDurationMs <= 0) return
-    const el = mediaRef.current
-
-    if (mediaLoadState === "ready" && el) {
-      if (el.paused || el.ended) {
-        if (el.ended || currentMs >= totalDurationMs) {
-          el.currentTime = 0
-          setCurrentMs(0)
-          setSeekState((prev) => ({ targetMs: 0, nonce: prev.nonce + 1 }))
-        }
-        el.playbackRate = playbackRate
-        void el.play().then(
-          () => setIsPlaying(true),
-          () => {
-            setIsPlaying(false)
-            setStatusNotice({
-              tone: "warning",
-              title: "Pemutaran tertahan browser",
-              description:
-                "Browser memblokir pemutaran otomatis. Tekan tombol Putar sekali lagi untuk memulai media.",
-            })
-          }
-        )
-      } else {
-        el.pause()
-        setIsPlaying(false)
-      }
-      return
-    }
-
-    if (!isPlaying && currentMs >= totalDurationMs) {
-      setCurrentMs(0)
-      setSeekState((prev) => ({ targetMs: 0, nonce: prev.nonce + 1 }))
-    }
-    setIsPlaying((prev) => !prev)
-  }, [currentMs, isPlaying, manifest, mediaLoadState, playbackRate, totalDurationMs])
+    void getPlaybackController().togglePlay(mediaRef.current)
+  }, [getPlaybackController, manifest, totalDurationMs])
 
   const handleSelectSegment = useCallback(
     (segment: StudioManifestSegment) => {
@@ -1344,55 +1343,41 @@ export function StudioPlayerView({ assetId }: StudioPlayerViewProps) {
                             playsInline
                             aria-label={`Video materi ${asset.title}`}
                             onLoadedMetadata={(event) => {
-                              const vid = event.currentTarget
-                              setMediaLoadState("ready")
-                              if (
-                                Number.isFinite(vid.duration) &&
-                                vid.duration > 0
-                              ) {
-                                setMediaDurationMs(
-                                  Math.round(vid.duration * 1000)
-                                )
-                              }
-                              vid.playbackRate = playbackRate
+                              void getPlaybackController().handleLoadedMetadata(
+                                event.currentTarget
+                              )
                             }}
                             onTimeUpdate={(event) => {
-                              setCurrentMs(
-                                clampStudioTimeMs(
-                                  event.currentTarget.currentTime * 1000,
-                                  totalDurationMs
-                                )
+                              getPlaybackController().handleMediaTimeUpdate(
+                                event.currentTarget
                               )
                             }}
-                            onPlay={() => {
-                              setIsPlaying(true)
-                              setIsBuffering(false)
+                            onPlay={(event) => {
+                              getPlaybackController().handleMediaPlay(
+                                event.currentTarget
+                              )
                             }}
-                            onPause={() => {
-                              setIsPlaying(false)
-                              setIsBuffering(false)
+                            onPause={(event) => {
+                              getPlaybackController().handleMediaPause(
+                                event.currentTarget
+                              )
                             }}
-                            onWaiting={() => setIsBuffering(true)}
-                            onPlaying={() => setIsBuffering(false)}
+                            onWaiting={() =>
+                              getPlaybackController().handleMediaWaiting()
+                            }
+                            onPlaying={() =>
+                              getPlaybackController().handleMediaPlaying()
+                            }
                             onSeeked={(event) => {
-                              const nextMs = clampStudioTimeMs(
-                                event.currentTarget.currentTime * 1000,
-                                totalDurationMs
+                              getPlaybackController().handleMediaSeeked(
+                                event.currentTarget
                               )
-                              setCurrentMs(nextMs)
-                              setSeekState((prev) => ({
-                                targetMs: nextMs,
-                                nonce: prev.nonce + 1,
-                              }))
                             }}
                             onEnded={() => {
-                              setIsPlaying(false)
-                              setIsBuffering(false)
-                              setCurrentMs(totalDurationMs)
+                              getPlaybackController().handleMediaEnded()
                             }}
                             onError={() => {
-                              setMediaLoadState("fallback")
-                              setIsBuffering(false)
+                              getPlaybackController().handleMediaError()
                             }}
                             className="aspect-video max-h-[380px] w-full object-contain"
                           />
@@ -1403,7 +1388,9 @@ export function StudioPlayerView({ assetId }: StudioPlayerViewProps) {
                               className="pointer-events-none absolute inset-x-4 bottom-3 flex items-center justify-center"
                             >
                               <span className="rounded-full bg-[#1b1822]/90 px-3 py-1 text-xs font-semibold text-[#fdfb95]">
-                                Menyangga video...
+                                {pendingPlay
+                                  ? "Memuat video..."
+                                  : "Menyangga video..."}
                               </span>
                             </div>
                           ) : null}
@@ -1422,55 +1409,41 @@ export function StudioPlayerView({ assetId }: StudioPlayerViewProps) {
                               preload="metadata"
                               aria-label={`Audio materi ${asset.title}`}
                               onLoadedMetadata={(event) => {
-                                const aud = event.currentTarget
-                                setMediaLoadState("ready")
-                                if (
-                                  Number.isFinite(aud.duration) &&
-                                  aud.duration > 0
-                                ) {
-                                  setMediaDurationMs(
-                                    Math.round(aud.duration * 1000)
-                                  )
-                                }
-                                aud.playbackRate = playbackRate
+                                void getPlaybackController().handleLoadedMetadata(
+                                  event.currentTarget
+                                )
                               }}
                               onTimeUpdate={(event) => {
-                                setCurrentMs(
-                                  clampStudioTimeMs(
-                                    event.currentTarget.currentTime * 1000,
-                                    totalDurationMs
-                                  )
+                                getPlaybackController().handleMediaTimeUpdate(
+                                  event.currentTarget
                                 )
                               }}
-                              onPlay={() => {
-                                setIsPlaying(true)
-                                setIsBuffering(false)
+                              onPlay={(event) => {
+                                getPlaybackController().handleMediaPlay(
+                                  event.currentTarget
+                                )
                               }}
-                              onPause={() => {
-                                setIsPlaying(false)
-                                setIsBuffering(false)
+                              onPause={(event) => {
+                                getPlaybackController().handleMediaPause(
+                                  event.currentTarget
+                                )
                               }}
-                              onWaiting={() => setIsBuffering(true)}
-                              onPlaying={() => setIsBuffering(false)}
+                              onWaiting={() =>
+                                getPlaybackController().handleMediaWaiting()
+                              }
+                              onPlaying={() =>
+                                getPlaybackController().handleMediaPlaying()
+                              }
                               onSeeked={(event) => {
-                                const nextMs = clampStudioTimeMs(
-                                  event.currentTarget.currentTime * 1000,
-                                  totalDurationMs
+                                getPlaybackController().handleMediaSeeked(
+                                  event.currentTarget
                                 )
-                                setCurrentMs(nextMs)
-                                setSeekState((prev) => ({
-                                  targetMs: nextMs,
-                                  nonce: prev.nonce + 1,
-                                }))
                               }}
                               onEnded={() => {
-                                setIsPlaying(false)
-                                setIsBuffering(false)
-                                setCurrentMs(totalDurationMs)
+                                getPlaybackController().handleMediaEnded()
                               }}
                               onError={() => {
-                                setMediaLoadState("fallback")
-                                setIsBuffering(false)
+                                getPlaybackController().handleMediaError()
                               }}
                               className="sr-only"
                             />
@@ -1512,7 +1485,9 @@ export function StudioPlayerView({ assetId }: StudioPlayerViewProps) {
                                 <button
                                   type="button"
                                   onClick={() => {
-                                    setMediaLoadState("idle")
+                                    getPlaybackController().reloadMedia(
+                                      mediaRef.current
+                                    )
                                     setMediaReloadNonce((prev) => prev + 1)
                                   }}
                                   className="inline-flex min-h-11 shrink-0 cursor-pointer items-center gap-1.5 rounded-full border border-[#d8d0dc] bg-white px-3.5 text-xs font-semibold text-[#1e1e24] hover:bg-[#fdf4ff] focus-visible:outline-[3px] focus-visible:outline-offset-2 focus-visible:outline-[#9312aa]"
@@ -1596,9 +1571,14 @@ export function StudioPlayerView({ assetId }: StudioPlayerViewProps) {
                         <button
                           type="button"
                           onClick={handleTogglePlay}
+                          aria-busy={pendingPlay || undefined}
                           className="inline-flex min-h-11 cursor-pointer items-center justify-center rounded-full bg-[#9312aa] px-4 text-[12px] font-bold text-white transition-colors hover:bg-[#7b0e8f] focus-visible:outline-[3px] focus-visible:outline-offset-2 focus-visible:outline-[#fdfb95]"
                         >
-                          {isPlaying ? "Jeda" : "Putar"}
+                          {isPlaying
+                            ? "Jeda"
+                            : pendingPlay
+                              ? "Memuat..."
+                              : "Putar"}
                         </button>
 
                         <button

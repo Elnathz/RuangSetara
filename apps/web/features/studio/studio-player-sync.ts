@@ -833,3 +833,445 @@ export function resolveStudioPlaybackPresentation(params: {
     canAnimateCurrentCue: false,
   }
 }
+
+export type StudioMediaLoadState = "idle" | "ready" | "fallback"
+
+export interface StudioMediaElementLike {
+  currentTime: number
+  duration: number
+  playbackRate: number
+  paused: boolean
+  ended: boolean
+  play: () => Promise<void> | void
+  pause: () => void
+}
+
+export interface StudioPlaybackState {
+  mediaLoadState: StudioMediaLoadState
+  mediaDurationMs: number | null
+  isPlaying: boolean
+  isBuffering: boolean
+  pendingPlay: boolean
+  pendingSeekMs: number | null
+  currentMs: number
+  seekTargetMs: number | null
+  seekNonce: number
+  playBlocked: boolean
+}
+
+export function shouldRunManifestFallbackClock(
+  mediaLoadState: StudioMediaLoadState,
+  hasMediaUrl: boolean
+): boolean {
+  return !hasMediaUrl || mediaLoadState === "fallback"
+}
+
+export interface StudioMediaPlaybackController {
+  getState: () => StudioPlaybackState
+  syncContext: (context: {
+    hasMediaUrl: boolean
+    manifestDurationMs: number
+    assetDurationMs: number
+    playbackRate: number
+  }) => StudioPlaybackState
+  togglePlay: (el: StudioMediaElementLike | null) => Promise<StudioPlaybackState>
+  seekToMs: (
+    targetMs: number,
+    options?: { autoPlay?: boolean; el?: StudioMediaElementLike | null }
+  ) => Promise<StudioPlaybackState>
+  handleLoadedMetadata: (
+    el: StudioMediaElementLike
+  ) => Promise<StudioPlaybackState>
+  handleMediaError: () => StudioPlaybackState
+  handleMediaPlay: (el: StudioMediaElementLike) => StudioPlaybackState
+  handleMediaPause: (el: StudioMediaElementLike) => StudioPlaybackState
+  handleMediaWaiting: () => StudioPlaybackState
+  handleMediaPlaying: () => StudioPlaybackState
+  handleMediaTimeUpdate: (el: StudioMediaElementLike) => StudioPlaybackState
+  syncMediaTimeSec: (mediaTimeSec: number) => StudioPlaybackState
+  handleMediaSeeked: (el: StudioMediaElementLike) => StudioPlaybackState
+  handleMediaEnded: () => StudioPlaybackState
+  stepFallbackClock: (deltaMs: number) => StudioPlaybackState
+  reloadMedia: (el?: StudioMediaElementLike | null) => StudioPlaybackState
+  stopForDeletion: (el?: StudioMediaElementLike | null) => StudioPlaybackState
+}
+
+export function createStudioMediaPlaybackController(options?: {
+  onStateChange?: (state: StudioPlaybackState) => void
+  onPlayBlocked?: () => void
+}): StudioMediaPlaybackController {
+  let hasMediaUrl = false
+  let manifestDurationMs = 0
+  let assetDurationMs = 0
+  let playbackRate = 1
+  let playAttemptSeq = 0
+
+  let state: StudioPlaybackState = {
+    mediaLoadState: "idle",
+    mediaDurationMs: null,
+    isPlaying: false,
+    isBuffering: false,
+    pendingPlay: false,
+    pendingSeekMs: null,
+    currentMs: 0,
+    seekTargetMs: null,
+    seekNonce: 0,
+    playBlocked: false,
+  }
+
+  function getTotalDurationMs(): number {
+    const candidates = [
+      manifestDurationMs,
+      state.mediaDurationMs ?? 0,
+      assetDurationMs,
+    ].filter((val) => Number.isFinite(val) && val > 0)
+    return candidates.length > 0 ? Math.max(...candidates) : 0
+  }
+
+  function emit(patch: Partial<StudioPlaybackState>): StudioPlaybackState {
+    state = { ...state, ...patch }
+    options?.onStateChange?.(state)
+    return state
+  }
+
+  function readElementMs(el: StudioMediaElementLike): number {
+    const rawMs = Number.isFinite(el.currentTime) ? el.currentTime * 1000 : 0
+    return clampStudioTimeMs(rawMs, getTotalDurationMs())
+  }
+
+  async function runElementPlay(
+    el: StudioMediaElementLike
+  ): Promise<StudioPlaybackState> {
+    const attemptId = ++playAttemptSeq
+    el.playbackRate = playbackRate
+    emit({ playBlocked: false })
+    try {
+      await Promise.resolve(el.play())
+      if (attemptId !== playAttemptSeq) {
+        return state
+      }
+      const actualPlaying = !el.paused && !el.ended
+      return emit({
+        isPlaying: actualPlaying,
+        isBuffering: false,
+        playBlocked: false,
+        currentMs: readElementMs(el),
+      })
+    } catch {
+      if (attemptId !== playAttemptSeq) {
+        return state
+      }
+      const next = emit({
+        isPlaying: false,
+        isBuffering: false,
+        pendingPlay: false,
+        playBlocked: true,
+        currentMs: readElementMs(el),
+      })
+      options?.onPlayBlocked?.()
+      return next
+    }
+  }
+
+  return {
+    getState() {
+      return state
+    },
+    syncContext(context) {
+      hasMediaUrl = context.hasMediaUrl
+      manifestDurationMs = context.manifestDurationMs
+      assetDurationMs = context.assetDurationMs
+      playbackRate = context.playbackRate
+      return state
+    },
+    async togglePlay(el) {
+      const totalDurationMs = getTotalDurationMs()
+      if (totalDurationMs <= 0) {
+        return state
+      }
+
+      // Real media element is still loading metadata: queue or cancel without faking playback
+      if (hasMediaUrl && state.mediaLoadState === "idle") {
+        if (state.pendingPlay) {
+          return emit({
+            pendingPlay: false,
+            isBuffering: false,
+            isPlaying: false,
+          })
+        }
+        const queuedSeek =
+          state.pendingSeekMs !== null
+            ? state.pendingSeekMs
+            : state.currentMs >= totalDurationMs
+              ? 0
+              : null
+        return emit({
+          pendingPlay: true,
+          pendingSeekMs: queuedSeek,
+          isBuffering: true,
+          isPlaying: false,
+          playBlocked: false,
+        })
+      }
+
+      // Real media element is ready: drive actual HTMLMediaElement
+      if (hasMediaUrl && state.mediaLoadState === "ready" && el) {
+        if (el.paused || el.ended) {
+          if (el.ended || state.currentMs >= totalDurationMs) {
+            try {
+              el.currentTime = 0
+            } catch {
+              // Ignore seek errors on constrained buffers
+            }
+            emit({
+              currentMs: readElementMs(el),
+              seekTargetMs: 0,
+              seekNonce: state.seekNonce + 1,
+            })
+          }
+          return runElementPlay(el)
+        }
+
+        playAttemptSeq += 1
+        el.pause()
+        return emit({
+          isPlaying: false,
+          isBuffering: false,
+          pendingPlay: false,
+          currentMs: readElementMs(el),
+        })
+      }
+
+      // Explicit fallback mode only (!hasMediaUrl || mediaLoadState === "fallback")
+      if (!shouldRunManifestFallbackClock(state.mediaLoadState, hasMediaUrl)) {
+        return state
+      }
+      if (!state.isPlaying && state.currentMs >= totalDurationMs) {
+        return emit({
+          currentMs: 0,
+          seekTargetMs: 0,
+          seekNonce: state.seekNonce + 1,
+          isPlaying: true,
+          isBuffering: false,
+          playBlocked: false,
+        })
+      }
+      return emit({
+        isPlaying: !state.isPlaying,
+        isBuffering: false,
+        playBlocked: false,
+      })
+    },
+    async seekToMs(targetMs, seekOpts) {
+      const totalDurationMs = getTotalDurationMs()
+      const clamped = clampStudioTimeMs(targetMs, totalDurationMs)
+      const autoPlay = Boolean(seekOpts?.autoPlay)
+      const el = seekOpts?.el ?? null
+
+      // While real media metadata is still loading (idle), queue seek/play so status & position stay honest
+      if (hasMediaUrl && state.mediaLoadState === "idle") {
+        return emit({
+          pendingSeekMs: clamped,
+          pendingPlay: autoPlay ? true : state.pendingPlay,
+          isBuffering: autoPlay ? true : state.isBuffering,
+          isPlaying: false,
+          playBlocked: false,
+        })
+      }
+
+      if (hasMediaUrl && state.mediaLoadState === "ready" && el) {
+        try {
+          el.currentTime = clamped / 1000
+        } catch {
+          // Ignore seek errors while buffer is settling
+        }
+        const actualMs = readElementMs(el)
+        emit({
+          currentMs: actualMs,
+          seekTargetMs: actualMs,
+          seekNonce: state.seekNonce + 1,
+        })
+        if (autoPlay) {
+          return runElementPlay(el)
+        }
+        return state
+      }
+
+      if (!shouldRunManifestFallbackClock(state.mediaLoadState, hasMediaUrl)) {
+        return state
+      }
+
+      return emit({
+        currentMs: clamped,
+        seekTargetMs: clamped,
+        seekNonce: state.seekNonce + 1,
+        isPlaying: autoPlay ? true : state.isPlaying,
+        isBuffering: false,
+      })
+    },
+    async handleLoadedMetadata(el) {
+      const nextMediaDurationMs =
+        Number.isFinite(el.duration) && el.duration > 0
+          ? Math.round(el.duration * 1000)
+          : state.mediaDurationMs
+      const queuedSeek = state.pendingSeekMs
+      const queuedPlay = state.pendingPlay
+
+      state = {
+        ...state,
+        mediaLoadState: "ready",
+        mediaDurationMs: nextMediaDurationMs,
+        pendingSeekMs: null,
+        pendingPlay: false,
+      }
+
+      el.playbackRate = playbackRate
+      const totalDurationMs = getTotalDurationMs()
+      let nextSeekTargetMs = state.seekTargetMs
+      let nextSeekNonce = state.seekNonce
+
+      if (queuedSeek !== null) {
+        const clampedSeek = clampStudioTimeMs(queuedSeek, totalDurationMs)
+        try {
+          el.currentTime = clampedSeek / 1000
+        } catch {
+          // Ignore seek error if stream is unseekable
+        }
+        nextSeekTargetMs = readElementMs(el)
+        nextSeekNonce += 1
+      }
+
+      const actualMs = readElementMs(el)
+      emit({
+        mediaLoadState: "ready",
+        mediaDurationMs: nextMediaDurationMs,
+        pendingSeekMs: null,
+        pendingPlay: false,
+        currentMs: actualMs,
+        seekTargetMs: nextSeekTargetMs,
+        seekNonce: nextSeekNonce,
+        isPlaying: !el.paused && !el.ended,
+        isBuffering: queuedPlay,
+      })
+
+      if (queuedPlay) {
+        return runElementPlay(el)
+      }
+      return state
+    },
+    handleMediaError() {
+      playAttemptSeq += 1
+      const totalDurationMs = getTotalDurationMs()
+      const queuedSeek = state.pendingSeekMs
+      const queuedPlay = state.pendingPlay
+      const nextMs =
+        queuedSeek !== null
+          ? clampStudioTimeMs(queuedSeek, totalDurationMs)
+          : state.currentMs
+
+      return emit({
+        mediaLoadState: "fallback",
+        pendingSeekMs: null,
+        pendingPlay: false,
+        isBuffering: false,
+        currentMs: nextMs,
+        seekTargetMs: queuedSeek !== null ? nextMs : state.seekTargetMs,
+        seekNonce: queuedSeek !== null ? state.seekNonce + 1 : state.seekNonce,
+        isPlaying: queuedPlay,
+      })
+    },
+    handleMediaPlay(el) {
+      return emit({
+        isPlaying: true,
+        isBuffering: false,
+        playBlocked: false,
+        currentMs: readElementMs(el),
+      })
+    },
+    handleMediaPause(el) {
+      playAttemptSeq += 1
+      return emit({
+        isPlaying: false,
+        isBuffering: false,
+        currentMs: readElementMs(el),
+      })
+    },
+    handleMediaWaiting() {
+      return emit({ isBuffering: true })
+    },
+    handleMediaPlaying() {
+      return emit({ isBuffering: false, isPlaying: true })
+    },
+    handleMediaTimeUpdate(el) {
+      return emit({ currentMs: readElementMs(el) })
+    },
+    syncMediaTimeSec(mediaTimeSec) {
+      const nextMs = clampStudioTimeMs(
+        Number.isFinite(mediaTimeSec) ? mediaTimeSec * 1000 : 0,
+        getTotalDurationMs()
+      )
+      if (nextMs === state.currentMs) return state
+      return emit({ currentMs: nextMs })
+    },
+    handleMediaSeeked(el) {
+      const nextMs = readElementMs(el)
+      return emit({
+        currentMs: nextMs,
+        seekTargetMs: nextMs,
+        seekNonce: state.seekNonce + 1,
+      })
+    },
+    handleMediaEnded() {
+      playAttemptSeq += 1
+      return emit({
+        isPlaying: false,
+        isBuffering: false,
+        currentMs: getTotalDurationMs(),
+      })
+    },
+    stepFallbackClock(deltaMs) {
+      if (
+        !state.isPlaying ||
+        !shouldRunManifestFallbackClock(state.mediaLoadState, hasMediaUrl)
+      ) {
+        return state
+      }
+      const totalDurationMs = getTotalDurationMs()
+      if (totalDurationMs <= 0) {
+        return state
+      }
+      const clampedDelta = Math.max(0, Math.min(250, deltaMs))
+      const next = state.currentMs + clampedDelta * playbackRate
+      if (next >= totalDurationMs) {
+        return emit({
+          currentMs: totalDurationMs,
+          isPlaying: false,
+        })
+      }
+      return emit({ currentMs: next })
+    },
+    reloadMedia(el) {
+      playAttemptSeq += 1
+      el?.pause()
+      return emit({
+        mediaLoadState: "idle",
+        mediaDurationMs: null,
+        isPlaying: false,
+        isBuffering: false,
+        pendingPlay: false,
+        pendingSeekMs: null,
+        playBlocked: false,
+      })
+    },
+    stopForDeletion(el) {
+      playAttemptSeq += 1
+      el?.pause()
+      return emit({
+        isPlaying: false,
+        isBuffering: false,
+        pendingPlay: false,
+        pendingSeekMs: null,
+      })
+    },
+  }
+}
