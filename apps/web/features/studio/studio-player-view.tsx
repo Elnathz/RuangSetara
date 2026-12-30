@@ -3,7 +3,10 @@
 import Link from "next/link"
 import { useRouter } from "next/navigation"
 import {
+  useCallback,
   useEffect,
+  useMemo,
+  useRef,
   useState,
   useSyncExternalStore,
   type FormEvent,
@@ -30,14 +33,12 @@ import {
   type AvatarCharacterOption,
   type VisualScaleOption,
 } from "@/features/auth/accessibility-preferences"
+import { buildCueSequenceFromStudioManifest } from "@/features/avatar/cue-sequencer"
 import { getLearningContextMeta } from "@/features/live/contracts"
 import {
   STUDIO_SEGMENT_MODE_META,
   STUDIO_STAGE_LABELS,
   STUDIO_STAGE_ORDER,
-  STUDIO_SUPPORTED_RIG_VERSION,
-  findActiveCueAtMs,
-  findActiveSegmentAtMs,
   formatDurationClock,
   formatDurationHuman,
   formatFileSizeMb,
@@ -59,6 +60,19 @@ import {
   validateStudioMetadataInput,
   type ServerStudioAssetDetail,
 } from "./studio-api"
+import { StudioAvatarStage } from "./studio-avatar-stage"
+import {
+  buildStudioMediaUrl,
+  checkStudioManifestCompatibility,
+  clampStudioTimeMs,
+  collectPrefetchClipIds,
+  createStudioClipCache,
+  findActiveCueBinary,
+  findActiveSegmentBinary,
+  resolveRepeatSegmentTargetMs,
+  resolveStudioPlaybackPresentation,
+  type StudioClipCacheSnapshot,
+} from "./studio-player-sync"
 
 export interface StudioPlayerViewProps {
   assetId: string
@@ -66,6 +80,22 @@ export interface StudioPlayerViewProps {
 
 const SPEED_OPTIONS = [0.75, 1, 1.25, 1.5] as const
 const POLL_INTERVAL_MS = 4_000
+const KEYBOARD_SEEK_STEP_MS = 5_000
+
+const EMPTY_CLIP_SNAPSHOT: StudioClipCacheSnapshot = {
+  clipsById: {},
+  statusByClipId: {},
+  loadingClipIds: [],
+  missingClipIds: [],
+  mismatchClipIds: [],
+}
+
+type VideoFrameCapableElement = HTMLVideoElement & {
+  requestVideoFrameCallback?: (
+    callback: (now: number, metadata: { mediaTime: number }) => void
+  ) => number
+  cancelVideoFrameCallback?: (handle: number) => void
+}
 
 export function StudioPlayerView({ assetId }: StudioPlayerViewProps) {
   const router = useRouter()
@@ -110,10 +140,27 @@ export function StudioPlayerView({ assetId }: StudioPlayerViewProps) {
   const captionSize = localCaptionSize ?? prefs.captionSize
   const preferredAvatar = localPreferredAvatar ?? prefs.preferredAvatar
 
-  // Playback state (used when real manifest is available)
+  // Playback state (single source of truth: media currentTime when available, manifest clock fallback otherwise)
+  const mediaRef = useRef<HTMLVideoElement | HTMLAudioElement | null>(null)
   const [isPlaying, setIsPlaying] = useState(false)
+  const [isBuffering, setIsBuffering] = useState(false)
   const [currentMs, setCurrentMs] = useState(0)
   const [speedIndex, setSpeedIndex] = useState(1)
+  const [seekState, setSeekState] = useState<{
+    targetMs: number | null
+    nonce: number
+  }>({ targetMs: null, nonce: 0 })
+  const [mediaLoadState, setMediaLoadState] = useState<
+    "idle" | "ready" | "fallback"
+  >("idle")
+  const [mediaReloadNonce, setMediaReloadNonce] = useState(0)
+  const [mediaDurationMs, setMediaDurationMs] = useState<number | null>(null)
+  const [avatarEngineFallback, setAvatarEngineFallback] = useState(false)
+
+  // Clip cache & prefetch snapshot (per library_version)
+  const clipCacheRef = useRef(createStudioClipCache())
+  const [clipSnapshot, setClipSnapshot] =
+    useState<StudioClipCacheSnapshot>(EMPTY_CLIP_SNAPSHOT)
 
   // Edit metadata dialog (PATCH /api/v1/studio/assets/[id])
   const [editOpen, setEditOpen] = useState(false)
@@ -250,25 +297,166 @@ export function StudioPlayerView({ assetId }: StudioPlayerViewProps) {
   }, [assetId, assetStatus, isValidId, manifestKey, router])
 
   const playbackRate = SPEED_OPTIONS[speedIndex]
-  const totalDurationMs =
-    manifest?.duration_ms ?? asset?.duration_ms ?? 0
+  const totalDurationMs = useMemo(() => {
+    const candidates = [
+      manifest?.duration_ms ?? 0,
+      mediaDurationMs ?? 0,
+      asset?.duration_ms ?? 0,
+    ].filter((val) => Number.isFinite(val) && val > 0)
+    return candidates.length > 0 ? Math.max(...candidates) : 0
+  }, [asset?.duration_ms, manifest?.duration_ms, mediaDurationMs])
 
-  // Manifest timeline clock (only active when a real manifest is loaded)
+  const manifestCompatibility = useMemo(
+    () => checkStudioManifestCompatibility(manifest),
+    [manifest]
+  )
+
+  const cueSequence = useMemo(() => {
+    if (!manifest || !manifestCompatibility.canPlayCues) return null
+    return buildCueSequenceFromStudioManifest(manifest)
+  }, [manifest, manifestCompatibility.canPlayCues])
+
+  const mediaUrl = useMemo(() => {
+    if (!asset || asset.status !== "ready") return null
+    const base = buildStudioMediaUrl(asset.asset_id)
+    if (!base) return null
+    return mediaReloadNonce > 0 ? `${base}?reload=${mediaReloadNonce}` : base
+  }, [asset, mediaReloadNonce])
+
+  const activeSegment = useMemo(
+    () => (manifest ? findActiveSegmentBinary(manifest.segments, currentMs) : null),
+    [manifest, currentMs]
+  )
+  const activeCue = useMemo(
+    () => findActiveCueBinary(activeSegment, currentMs),
+    [activeSegment, currentMs]
+  )
+
+  // Keep HTMLMediaElement playbackRate synchronized
+  useEffect(() => {
+    const el = mediaRef.current
+    if (!el) return
+    el.playbackRate = playbackRate
+  }, [playbackRate, mediaUrl])
+
+  // Prefetch active + upcoming segment clips into in-memory cache
+  const prefetchSignature = useMemo(() => {
+    if (!manifest || !manifestCompatibility.canPlayCues) return ""
+    const ids = collectPrefetchClipIds(manifest.segments, currentMs, 2)
+    return `${manifest.library_version}|${ids.join(",")}`
+  }, [manifest, manifestCompatibility.canPlayCues, currentMs])
+
+  useEffect(() => {
+    if (!manifest || !manifestCompatibility.canPlayCues || !prefetchSignature) {
+      return
+    }
+    const ids = collectPrefetchClipIds(manifest.segments, currentMs, 2)
+    if (ids.length === 0) return
+
+    const controller = new AbortController()
+    const cache = clipCacheRef.current
+    void cache
+      .ensureClips(manifest.library_version, ids, controller.signal)
+      .then((nextSnapshot) => {
+        if (controller.signal.aborted) return
+        setClipSnapshot(nextSnapshot)
+      })
+
+    return () => {
+      controller.abort()
+    }
+    // Trigger prefetch when active/upcoming clip set changes rather than every frame
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [manifest, manifestCompatibility.canPlayCues, prefetchSignature])
+
+  // High-frequency media clock sync (requestVideoFrameCallback with RAF fallback)
   useEffect(() => {
     if (!isPlaying || !manifest || totalDurationMs <= 0) return
-    const tickMs = 100
-    const timer = window.setInterval(() => {
+
+    const el = mediaRef.current
+    if (mediaLoadState === "ready" && el) {
+      let active = true
+      let rafId: number | null = null
+      let vfcId: number | null = null
+      const videoEl = el as VideoFrameCapableElement
+
+      const syncFromMedia = (mediaTimeSec: number) => {
+        if (!active) return
+        const nextMs = clampStudioTimeMs(mediaTimeSec * 1000, totalDurationMs)
+        setCurrentMs(nextMs)
+      }
+
+      if (
+        asset?.source_format === "MP4" &&
+        typeof videoEl.requestVideoFrameCallback === "function"
+      ) {
+        const onVideoFrame = (
+          _now: number,
+          metadata: { mediaTime: number }
+        ) => {
+          if (!active) return
+          syncFromMedia(metadata.mediaTime)
+          if (!el.paused && !el.ended) {
+            vfcId = videoEl.requestVideoFrameCallback?.(onVideoFrame) ?? null
+          }
+        }
+        vfcId = videoEl.requestVideoFrameCallback(onVideoFrame)
+      } else {
+        const tick = () => {
+          if (!active) return
+          syncFromMedia(el.currentTime)
+          if (!el.paused && !el.ended) {
+            rafId = window.requestAnimationFrame(tick)
+          }
+        }
+        rafId = window.requestAnimationFrame(tick)
+      }
+
+      return () => {
+        active = false
+        if (rafId !== null) window.cancelAnimationFrame(rafId)
+        if (
+          vfcId !== null &&
+          typeof videoEl.cancelVideoFrameCallback === "function"
+        ) {
+          videoEl.cancelVideoFrameCallback(vfcId)
+        }
+      }
+    }
+
+    // Manifest fallback clock when server /media stream is not active yet
+    let active = true
+    let lastTs = performance.now()
+    let rafId = 0
+
+    const stepFallbackClock = (now: number) => {
+      if (!active) return
+      const deltaMs = Math.max(0, Math.min(250, now - lastTs))
+      lastTs = now
       setCurrentMs((prev) => {
-        const next = prev + tickMs * playbackRate
+        const next = prev + deltaMs * playbackRate
         if (next >= totalDurationMs) {
           setIsPlaying(false)
           return totalDurationMs
         }
         return next
       })
-    }, tickMs)
-    return () => window.clearInterval(timer)
-  }, [isPlaying, manifest, playbackRate, totalDurationMs])
+      rafId = window.requestAnimationFrame(stepFallbackClock)
+    }
+
+    rafId = window.requestAnimationFrame(stepFallbackClock)
+    return () => {
+      active = false
+      window.cancelAnimationFrame(rafId)
+    }
+  }, [
+    asset?.source_format,
+    isPlaying,
+    manifest,
+    mediaLoadState,
+    playbackRate,
+    totalDurationMs,
+  ])
 
   function updateVisualPreference(
     patch: Partial<{
@@ -382,7 +570,9 @@ export function StudioPlayerView({ assetId }: StudioPlayerViewProps) {
     }
 
     // Per studio-v1.md: immediately close player access and display deleting status.
+    mediaRef.current?.pause()
     setIsPlaying(false)
+    setIsBuffering(false)
     setAsset((prev) =>
       prev ? { ...prev, status: res.data.status, can_retry: false } : prev
     )
@@ -424,34 +614,126 @@ export function StudioPlayerView({ assetId }: StudioPlayerViewProps) {
     })
   }
 
-  function handleTogglePlay() {
+  const handleSeekToMs = useCallback(
+    (targetMs: number, autoPlay = false) => {
+      const clamped = clampStudioTimeMs(targetMs, totalDurationMs)
+      const el = mediaRef.current
+      if (mediaLoadState === "ready" && el) {
+        try {
+          el.currentTime = clamped / 1000
+        } catch {
+          // Ignore seek errors while metadata is still settling
+        }
+      }
+      setCurrentMs(clamped)
+      setSeekState((prev) => ({ targetMs: clamped, nonce: prev.nonce + 1 }))
+      if (autoPlay) {
+        if (mediaLoadState === "ready" && el) {
+          el.playbackRate = playbackRate
+          void el.play().then(
+            () => setIsPlaying(true),
+            () => setIsPlaying(false)
+          )
+        } else {
+          setIsPlaying(true)
+        }
+      }
+    },
+    [mediaLoadState, playbackRate, totalDurationMs]
+  )
+
+  const handleTogglePlay = useCallback(() => {
     if (!manifest || totalDurationMs <= 0) return
+    const el = mediaRef.current
+
+    if (mediaLoadState === "ready" && el) {
+      if (el.paused || el.ended) {
+        if (el.ended || currentMs >= totalDurationMs) {
+          el.currentTime = 0
+          setCurrentMs(0)
+          setSeekState((prev) => ({ targetMs: 0, nonce: prev.nonce + 1 }))
+        }
+        el.playbackRate = playbackRate
+        void el.play().then(
+          () => setIsPlaying(true),
+          () => {
+            setIsPlaying(false)
+            setStatusNotice({
+              tone: "warning",
+              title: "Pemutaran tertahan browser",
+              description:
+                "Browser memblokir pemutaran otomatis. Tekan tombol Putar sekali lagi untuk memulai media.",
+            })
+          }
+        )
+      } else {
+        el.pause()
+        setIsPlaying(false)
+      }
+      return
+    }
+
     if (!isPlaying && currentMs >= totalDurationMs) {
       setCurrentMs(0)
+      setSeekState((prev) => ({ targetMs: 0, nonce: prev.nonce + 1 }))
     }
     setIsPlaying((prev) => !prev)
-  }
+  }, [currentMs, isPlaying, manifest, mediaLoadState, playbackRate, totalDurationMs])
 
-  function handleSeekToMs(targetMs: number, autoPlay = false) {
-    const clamped = Math.max(0, Math.min(totalDurationMs, Math.round(targetMs)))
-    setCurrentMs(clamped)
-    if (autoPlay) {
-      setIsPlaying(true)
-    }
-  }
+  const handleSelectSegment = useCallback(
+    (segment: StudioManifestSegment) => {
+      handleSeekToMs(segment.start_ms, true)
+    },
+    [handleSeekToMs]
+  )
 
-  function handleSelectSegment(segment: StudioManifestSegment) {
-    handleSeekToMs(segment.start_ms, true)
-  }
-
-  function handleRepeatActiveSegment() {
+  const handleRepeatActiveSegment = useCallback(() => {
     if (!manifest) return
-    const currentSeg =
-      findActiveSegmentAtMs(manifest.segments, currentMs) ??
-      manifest.segments[0]
-    if (!currentSeg) return
-    handleSeekToMs(currentSeg.start_ms, true)
-  }
+    const targetMs = resolveRepeatSegmentTargetMs(manifest.segments, currentMs)
+    if (targetMs === null) return
+    handleSeekToMs(targetMs, true)
+  }, [currentMs, handleSeekToMs, manifest])
+
+  // Keyboard shortcuts for Studio player (Space play/pause, Left/Right +/-5s, R repeat segment)
+  useEffect(() => {
+    if (!manifest || editOpen || deleteOpen) return
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.metaKey || event.ctrlKey || event.altKey) return
+      const target = event.target as HTMLElement | null
+      const tag = target?.tagName ?? ""
+      if (
+        tag === "INPUT" ||
+        tag === "TEXTAREA" ||
+        tag === "SELECT" ||
+        target?.isContentEditable
+      ) {
+        return
+      }
+      if (event.key === " " && tag !== "BUTTON" && tag !== "A") {
+        event.preventDefault()
+        handleTogglePlay()
+      } else if (event.key === "ArrowLeft") {
+        event.preventDefault()
+        handleSeekToMs(currentMs - KEYBOARD_SEEK_STEP_MS)
+      } else if (event.key === "ArrowRight") {
+        event.preventDefault()
+        handleSeekToMs(currentMs + KEYBOARD_SEEK_STEP_MS)
+      } else if (event.key === "r" || event.key === "R") {
+        event.preventDefault()
+        handleRepeatActiveSegment()
+      }
+    }
+    window.addEventListener("keydown", handleKeyDown)
+    return () => window.removeEventListener("keydown", handleKeyDown)
+  }, [
+    currentMs,
+    deleteOpen,
+    editOpen,
+    handleRepeatActiveSegment,
+    handleSeekToMs,
+    handleTogglePlay,
+    manifest,
+  ])
 
   if (!isValidId) {
     return (
@@ -555,7 +837,7 @@ export function StudioPlayerView({ assetId }: StudioPlayerViewProps) {
             action={
               <Link
                 href="/studio"
-                className="inline-flex min-h-10 items-center rounded-full bg-[#9312aa] px-4 text-[12px] font-semibold text-white hover:bg-[#7b0e8f]"
+                className="inline-flex min-h-11 cursor-pointer items-center rounded-full bg-[#9312aa] px-4 text-[12px] font-semibold text-white hover:bg-[#7b0e8f] focus-visible:outline-[3px] focus-visible:outline-offset-2 focus-visible:outline-[#9312aa]"
               >
                 Kembali ke Koleksi Studio
               </Link>
@@ -582,13 +864,13 @@ export function StudioPlayerView({ assetId }: StudioPlayerViewProps) {
             <button
               type="button"
               onClick={handleOpenEdit}
-              className="inline-flex min-h-10 items-center rounded-full border border-[#e3dce7] bg-white px-4 text-[12px] font-semibold text-[#1e1e24] hover:bg-[#fdf4ff]"
+              className="inline-flex min-h-11 cursor-pointer items-center rounded-full border border-[#e3dce7] bg-white px-4 text-[12px] font-semibold text-[#1e1e24] hover:bg-[#fdf4ff] focus-visible:outline-[3px] focus-visible:outline-offset-2 focus-visible:outline-[#9312aa]"
             >
               Ubah info
             </button>
             <Link
               href="/studio"
-              className="inline-flex min-h-10 items-center rounded-full border border-[#e3dce7] bg-white px-4 text-[12px] font-semibold text-[#1e1e24] hover:bg-[#fdf4ff]"
+              className="inline-flex min-h-11 cursor-pointer items-center rounded-full border border-[#e3dce7] bg-white px-4 text-[12px] font-semibold text-[#1e1e24] hover:bg-[#fdf4ff] focus-visible:outline-[3px] focus-visible:outline-offset-2 focus-visible:outline-[#9312aa]"
             >
               Kembali ke Koleksi
             </Link>
@@ -762,28 +1044,30 @@ export function StudioPlayerView({ assetId }: StudioPlayerViewProps) {
     )
   }
 
-  // Ready state: fetch real manifest and render player or honest unavailable notice
+  // Ready state: fetch real manifest and render synchronized player
   const isLoadingManifest = manifestLoadedFor !== manifestKey && !manifestError
-  const activeSegment = manifest
-    ? findActiveSegmentAtMs(manifest.segments, currentMs)
-    : null
-  const activeCue = findActiveCueAtMs(activeSegment, currentMs)
   const activeModeMeta = activeSegment
     ? STUDIO_SEGMENT_MODE_META[activeSegment.mode]
     : null
-  const activeVrmLabel =
-    preferredAvatar === "character_2" ? "Wanita" : "Pria"
-  const activeVrmFile =
-    preferredAvatar === "character_2"
-      ? "bisindo-female.vrm"
-      : "bisindo-male.vrm"
-  const isRigCompatible =
-    !manifest || manifest.rig_version === STUDIO_SUPPORTED_RIG_VERSION
+  const activeClipStatus = activeCue
+    ? (clipSnapshot.statusByClipId[activeCue.clip_id] ?? "idle")
+    : "idle"
+
+  const presentation = resolveStudioPlaybackPresentation({
+    compatibility: manifestCompatibility,
+    activeSegment,
+    activeCue,
+    activeClipStatus,
+    avatarEnabled,
+    avatarEngineFallback,
+    isPlaying,
+    isBuffering,
+  })
 
   const playerStageColumns = avatarEnabled
     ? avatarSize === "large"
-      ? "md:grid-cols-[minmax(0,1fr)_280px]"
-      : "md:grid-cols-[minmax(0,1fr)_230px]"
+      ? "md:grid-cols-[minmax(0,1fr)_320px]"
+      : "md:grid-cols-[minmax(0,1fr)_260px]"
     : "md:grid-cols-1"
 
   function renderEditAndDeleteDialogs() {
@@ -963,13 +1247,13 @@ export function StudioPlayerView({ assetId }: StudioPlayerViewProps) {
             <button
               type="button"
               onClick={handleOpenEdit}
-              className="inline-flex min-h-10 items-center justify-center rounded-full border border-[#e3dce7] bg-white px-4 text-[12px] font-semibold text-[#1e1e24] transition-colors hover:bg-[#fdf4ff]"
+              className="inline-flex min-h-11 cursor-pointer items-center justify-center rounded-full border border-[#e3dce7] bg-white px-4 text-[12px] font-semibold text-[#1e1e24] transition-colors hover:bg-[#fdf4ff] focus-visible:outline-[3px] focus-visible:outline-offset-2 focus-visible:outline-[#9312aa]"
             >
               Ubah info
             </button>
             <Link
               href="/studio"
-              className="inline-flex min-h-10 items-center justify-center rounded-full border border-[#e3dce7] bg-white px-4 text-[12px] font-semibold text-[#1e1e24] transition-colors hover:bg-[#fdf4ff]"
+              className="inline-flex min-h-11 cursor-pointer items-center justify-center rounded-full border border-[#e3dce7] bg-white px-4 text-[12px] font-semibold text-[#1e1e24] transition-colors hover:bg-[#fdf4ff] focus-visible:outline-[3px] focus-visible:outline-offset-2 focus-visible:outline-[#9312aa]"
             >
               Kembali ke Koleksi
             </Link>
@@ -979,7 +1263,7 @@ export function StudioPlayerView({ assetId }: StudioPlayerViewProps) {
                 setDeleteError(null)
                 setDeleteOpen(true)
               }}
-              className="inline-flex min-h-10 items-center justify-center rounded-full border border-[#fca5a5] bg-white px-4 text-[12px] font-semibold text-[#b91c1c] transition-colors hover:bg-[#fee2e2]"
+              className="inline-flex min-h-11 cursor-pointer items-center justify-center rounded-full border border-[#fca5a5] bg-white px-4 text-[12px] font-semibold text-[#b91c1c] transition-colors hover:bg-[#fee2e2] focus-visible:outline-[3px] focus-visible:outline-offset-2 focus-visible:outline-[#b91c1c]"
             >
               Hapus materi
             </button>
@@ -1020,11 +1304,16 @@ export function StudioPlayerView({ assetId }: StudioPlayerViewProps) {
           />
         ) : (
           <>
-            {!isRigCompatible ? (
+            {!manifestCompatibility.canPlayCues &&
+            manifestCompatibility.message ? (
               <Alert
                 tone="warning"
-                title="Versi rig avatar tidak cocok"
-                description={`Manifest menggunakan rig "${manifest.rig_version}", sedangkan pemutar mendukung "${STUDIO_SUPPORTED_RIG_VERSION}". Subtitle Bahasa Indonesia tetap ditampilkan.`}
+                title={
+                  manifestCompatibility.reason === "rig_mismatch"
+                    ? "Versi rig avatar tidak cocok"
+                    : "Versi pustaka isyarat tidak lengkap"
+                }
+                description={manifestCompatibility.message}
               />
             ) : null}
 
@@ -1039,80 +1328,221 @@ export function StudioPlayerView({ assetId }: StudioPlayerViewProps) {
                   <div
                     className={`grid gap-3.5 p-4 sm:p-[18px] ${playerStageColumns}`}
                   >
-                    {/* Media Summary Pane */}
-                    <div className="relative flex min-h-[260px] flex-col justify-center overflow-hidden rounded-[16px] bg-white px-6 py-6 text-[#1e1e24] sm:min-h-[310px] sm:px-7">
-                      <div className="space-y-3.5">
-                        <div className="flex flex-wrap items-center gap-2">
-                          <span className="inline-flex items-center rounded-full bg-[#f8dcff] px-2.5 py-1 text-[10px] font-semibold tracking-[0.03em] text-[#6f0d82]">
-                            MANIFEST v{manifest.result_version} ·{" "}
-                            {contextMeta.shortLabel.toUpperCase()}
-                          </span>
-                          <span className="inline-flex items-center rounded-full bg-[#f4f1f8] px-2.5 py-1 text-[10px] font-semibold text-[#52525b]">
-                            {mediaKind} · {asset.source_format}
-                          </span>
+                    {/* Media Stage: real <video> for MP4 or <audio> + visual info card for MP3/WAV */}
+                    <div className="relative flex min-h-[260px] flex-col justify-center overflow-hidden rounded-[16px] bg-[#120f17] text-white sm:min-h-[310px]">
+                      {mediaKind === "VIDEO" &&
+                      mediaUrl &&
+                      mediaLoadState !== "fallback" ? (
+                        <div className="relative flex h-full w-full items-center justify-center bg-black">
+                          <video
+                            key={mediaUrl}
+                            ref={(node) => {
+                              mediaRef.current = node
+                            }}
+                            src={mediaUrl}
+                            preload="metadata"
+                            playsInline
+                            aria-label={`Video materi ${asset.title}`}
+                            onLoadedMetadata={(event) => {
+                              const vid = event.currentTarget
+                              setMediaLoadState("ready")
+                              if (
+                                Number.isFinite(vid.duration) &&
+                                vid.duration > 0
+                              ) {
+                                setMediaDurationMs(
+                                  Math.round(vid.duration * 1000)
+                                )
+                              }
+                              vid.playbackRate = playbackRate
+                            }}
+                            onTimeUpdate={(event) => {
+                              setCurrentMs(
+                                clampStudioTimeMs(
+                                  event.currentTarget.currentTime * 1000,
+                                  totalDurationMs
+                                )
+                              )
+                            }}
+                            onPlay={() => {
+                              setIsPlaying(true)
+                              setIsBuffering(false)
+                            }}
+                            onPause={() => {
+                              setIsPlaying(false)
+                              setIsBuffering(false)
+                            }}
+                            onWaiting={() => setIsBuffering(true)}
+                            onPlaying={() => setIsBuffering(false)}
+                            onSeeked={(event) => {
+                              const nextMs = clampStudioTimeMs(
+                                event.currentTarget.currentTime * 1000,
+                                totalDurationMs
+                              )
+                              setCurrentMs(nextMs)
+                              setSeekState((prev) => ({
+                                targetMs: nextMs,
+                                nonce: prev.nonce + 1,
+                              }))
+                            }}
+                            onEnded={() => {
+                              setIsPlaying(false)
+                              setIsBuffering(false)
+                              setCurrentMs(totalDurationMs)
+                            }}
+                            onError={() => {
+                              setMediaLoadState("fallback")
+                              setIsBuffering(false)
+                            }}
+                            className="aspect-video max-h-[380px] w-full object-contain"
+                          />
+                          {isBuffering ? (
+                            <div
+                              role="status"
+                              aria-live="polite"
+                              className="pointer-events-none absolute inset-x-4 bottom-3 flex items-center justify-center"
+                            >
+                              <span className="rounded-full bg-[#1b1822]/90 px-3 py-1 text-xs font-semibold text-[#fdfb95]">
+                                Menyangga video...
+                              </span>
+                            </div>
+                          ) : null}
                         </div>
+                      ) : (
+                        <div className="flex h-full flex-col justify-center bg-white px-6 py-6 text-[#1e1e24] sm:px-7">
+                          {mediaKind === "AUDIO" &&
+                          mediaUrl &&
+                          mediaLoadState !== "fallback" ? (
+                            <audio
+                              key={mediaUrl}
+                              ref={(node) => {
+                                mediaRef.current = node
+                              }}
+                              src={mediaUrl}
+                              preload="metadata"
+                              aria-label={`Audio materi ${asset.title}`}
+                              onLoadedMetadata={(event) => {
+                                const aud = event.currentTarget
+                                setMediaLoadState("ready")
+                                if (
+                                  Number.isFinite(aud.duration) &&
+                                  aud.duration > 0
+                                ) {
+                                  setMediaDurationMs(
+                                    Math.round(aud.duration * 1000)
+                                  )
+                                }
+                                aud.playbackRate = playbackRate
+                              }}
+                              onTimeUpdate={(event) => {
+                                setCurrentMs(
+                                  clampStudioTimeMs(
+                                    event.currentTarget.currentTime * 1000,
+                                    totalDurationMs
+                                  )
+                                )
+                              }}
+                              onPlay={() => {
+                                setIsPlaying(true)
+                                setIsBuffering(false)
+                              }}
+                              onPause={() => {
+                                setIsPlaying(false)
+                                setIsBuffering(false)
+                              }}
+                              onWaiting={() => setIsBuffering(true)}
+                              onPlaying={() => setIsBuffering(false)}
+                              onSeeked={(event) => {
+                                const nextMs = clampStudioTimeMs(
+                                  event.currentTarget.currentTime * 1000,
+                                  totalDurationMs
+                                )
+                                setCurrentMs(nextMs)
+                                setSeekState((prev) => ({
+                                  targetMs: nextMs,
+                                  nonce: prev.nonce + 1,
+                                }))
+                              }}
+                              onEnded={() => {
+                                setIsPlaying(false)
+                                setIsBuffering(false)
+                                setCurrentMs(totalDurationMs)
+                              }}
+                              onError={() => {
+                                setMediaLoadState("fallback")
+                                setIsBuffering(false)
+                              }}
+                              className="sr-only"
+                            />
+                          ) : null}
 
-                        <h2 className="text-[24px] font-extrabold leading-[1.15] tracking-[-0.02em] text-[#1e1e24] sm:text-[28px]">
-                          {asset.title}
-                        </h2>
+                          <div className="space-y-3.5">
+                            <div className="flex flex-wrap items-center gap-2">
+                              <span className="inline-flex items-center rounded-full bg-[#f8dcff] px-2.5 py-1 text-[10px] font-semibold tracking-[0.03em] text-[#6f0d82]">
+                                MANIFEST v{manifest.result_version} ·{" "}
+                                {contextMeta.shortLabel.toUpperCase()}
+                              </span>
+                              <span className="inline-flex items-center rounded-full bg-[#f4f1f8] px-2.5 py-1 text-[10px] font-semibold text-[#52525b]">
+                                {mediaKind} · {asset.source_format}
+                              </span>
+                              {mediaLoadState === "ready" ? (
+                                <span className="inline-flex items-center rounded-full bg-[#dcfce7] px-2.5 py-1 text-[10px] font-semibold text-[#15803d]">
+                                  Audio tersambung
+                                </span>
+                              ) : null}
+                            </div>
 
-                        <span className="inline-flex items-center rounded-full bg-[#fdfb95] px-3 py-1 text-[13px] font-semibold text-[#4a4300]">
-                          {contextMeta.label}
-                        </span>
+                            <h2 className="text-[24px] font-extrabold leading-[1.15] tracking-[-0.02em] text-[#1e1e24] sm:text-[28px]">
+                              {asset.title}
+                            </h2>
 
-                        <p className="max-w-lg text-[13px] leading-relaxed text-[#6b6b76]">
-                          {asset.description || contextMeta.hint}
-                        </p>
-                      </div>
+                            <span className="inline-flex items-center rounded-full bg-[#fdfb95] px-3 py-1 text-[13px] font-semibold text-[#4a4300]">
+                              {contextMeta.label}
+                            </span>
+
+                            <p className="max-w-lg text-[13px] leading-relaxed text-[#52525b]">
+                              {asset.description || contextMeta.hint}
+                            </p>
+
+                            {mediaLoadState === "fallback" ? (
+                              <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[#e3dce7] bg-[#f9f7fa] px-3.5 py-2.5 text-xs text-[#52525b]">
+                                <span>
+                                  Aliran media server belum tersedia atau format tidak didukung browser. Pemutar memakai jam manifest untuk meninjau subtitle dan avatar.
+                                </span>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setMediaLoadState("idle")
+                                    setMediaReloadNonce((prev) => prev + 1)
+                                  }}
+                                  className="inline-flex min-h-11 shrink-0 cursor-pointer items-center gap-1.5 rounded-full border border-[#d8d0dc] bg-white px-3.5 text-xs font-semibold text-[#1e1e24] hover:bg-[#fdf4ff] focus-visible:outline-[3px] focus-visible:outline-offset-2 focus-visible:outline-[#9312aa]"
+                                >
+                                  <RefreshIcon className="h-3.5 w-3.5" />
+                                  <span>Muat ulang media</span>
+                                </button>
+                              </div>
+                            ) : null}
+                          </div>
+                        </div>
+                      )}
                     </div>
 
-                    {/* Avatar BISINDO Slot (S2-13 VRM binding target) */}
-                    {avatarEnabled ? (
-                      <div
-                        data-vrm-model={activeVrmFile}
-                        className="flex min-h-[220px] flex-col items-center justify-center gap-3 rounded-[16px] bg-[#262130] p-4 text-center md:min-h-[310px]"
-                      >
-                        <p className="text-[10px] font-bold tracking-[0.06em] text-[#fdfb95]">
-                          SLOT AVATAR BISINDO (S2-13)
-                        </p>
-
-                        {/* eslint-disable-next-line @next/next/no-img-element */}
-                        <img
-                          src="/images/studio/icon-av-play.svg"
-                          alt=""
-                          aria-hidden="true"
-                          width={72}
-                          height={72}
-                          className="h-[72px] w-[72px] shrink-0"
-                        />
-
-                        <div className="space-y-1">
-                          <p className="text-[12px] font-bold text-white">
-                            Model {activeVrmLabel}
-                          </p>
-                          {activeModeMeta ? (
-                            <span
-                              className={`inline-flex items-center rounded-full px-2.5 py-0.5 text-[10px] font-semibold ${activeModeMeta.badgeClass}`}
-                            >
-                              {activeModeMeta.label}
-                            </span>
-                          ) : (
-                            <span className="inline-flex items-center rounded-full bg-[#3a3347] px-2.5 py-0.5 text-[10px] font-semibold text-[#e6deed]">
-                              Posisi netral
-                            </span>
-                          )}
-                          <p className="max-w-[200px] text-[11px] leading-relaxed text-[#cfc6d8]">
-                            {!isRigCompatible
-                              ? "Rig tidak kompatibel. Subtitle tetap aktif."
-                              : activeCue
-                                ? `Cue aktif: ${activeCue.clip_id}`
-                                : activeModeMeta
-                                  ? activeModeMeta.helper
-                                  : "Avatar menunggu segmen ucapan berikutnya pada posisi netral."}
-                          </p>
-                        </div>
-                      </div>
-                    ) : null}
+                    {/* Real 3D VRM Avatar Stage synchronized with media clock */}
+                    <StudioAvatarStage
+                      avatarId={preferredAvatar}
+                      avatarSize={avatarSize}
+                      enabled={avatarEnabled}
+                      cueSequence={cueSequence}
+                      cueClipsById={clipSnapshot.clipsById}
+                      externalTimeMs={currentMs}
+                      paused={presentation.shouldFreezeAvatar}
+                      seekTargetMs={seekState.targetMs}
+                      seekNonce={seekState.nonce}
+                      badgeLabel={presentation.badgeLabel}
+                      badgeClass={presentation.badgeClass}
+                      helperText={presentation.avatarHelperText}
+                      onEngineFallbackChange={setAvatarEngineFallback}
+                    />
                   </div>
 
                   {/* Caption Strip */}
@@ -1127,17 +1557,15 @@ export function StudioPlayerView({ assetId }: StudioPlayerViewProps) {
                             : "text-[14px]",
                         ].join(" ")}
                       >
-                        {!activeSegment
-                          ? "Belum ada ucapan pada posisi waktu ini."
-                          : activeSegment.mode === "unrecognized"
-                            ? "Ucapan pada potongan ini tidak dapat dikenali (status gangguan)."
-                            : `"${activeSegment.text_id}"`}
+                        {presentation.subtitleKind === "caption"
+                          ? `"${presentation.subtitleText}"`
+                          : presentation.subtitleText}
                       </p>
-                      {!avatarEnabled && activeModeMeta ? (
+                      {!avatarEnabled ? (
                         <span
-                          className={`shrink-0 rounded-full px-2.5 py-0.5 text-[10px] font-semibold ${activeModeMeta.badgeClass}`}
+                          className={`shrink-0 rounded-full px-2.5 py-0.5 text-[10px] font-semibold ${presentation.badgeClass}`}
                         >
-                          {activeModeMeta.label}
+                          {presentation.badgeLabel}
                         </span>
                       ) : null}
                     </div>
@@ -1159,7 +1587,7 @@ export function StudioPlayerView({ assetId }: StudioPlayerViewProps) {
                         onChange={(event) =>
                           handleSeekToMs(Number(event.target.value))
                         }
-                        className="h-2 w-full accent-[#fdfb95] focus-visible:outline-[3px] focus-visible:outline-offset-2 focus-visible:outline-[#f8dcff]"
+                        className="h-3 w-full cursor-pointer accent-[#fdfb95] focus-visible:outline-[3px] focus-visible:outline-offset-2 focus-visible:outline-[#f8dcff]"
                       />
                     </div>
 
@@ -1168,7 +1596,7 @@ export function StudioPlayerView({ assetId }: StudioPlayerViewProps) {
                         <button
                           type="button"
                           onClick={handleTogglePlay}
-                          className="inline-flex min-h-10 items-center justify-center rounded-full bg-[#9312aa] px-4 text-[12px] font-bold text-white transition-colors hover:bg-[#7b0e8f]"
+                          className="inline-flex min-h-11 cursor-pointer items-center justify-center rounded-full bg-[#9312aa] px-4 text-[12px] font-bold text-white transition-colors hover:bg-[#7b0e8f] focus-visible:outline-[3px] focus-visible:outline-offset-2 focus-visible:outline-[#fdfb95]"
                         >
                           {isPlaying ? "Jeda" : "Putar"}
                         </button>
@@ -1176,7 +1604,7 @@ export function StudioPlayerView({ assetId }: StudioPlayerViewProps) {
                         <button
                           type="button"
                           onClick={handleRepeatActiveSegment}
-                          className="inline-flex min-h-10 items-center gap-1.5 rounded-full bg-[#262130] px-3.5 text-[12px] font-semibold text-white transition-colors hover:bg-[#352e42]"
+                          className="inline-flex min-h-11 cursor-pointer items-center gap-1.5 rounded-full bg-[#262130] px-3.5 text-[12px] font-semibold text-white transition-colors hover:bg-[#352e42] focus-visible:outline-[3px] focus-visible:outline-offset-2 focus-visible:outline-[#fdfb95]"
                         >
                           <RefreshIcon className="h-3.5 w-3.5" />
                           <span>Ulangi segmen</span>
@@ -1196,8 +1624,8 @@ export function StudioPlayerView({ assetId }: StudioPlayerViewProps) {
                               (prev) => (prev + 1) % SPEED_OPTIONS.length
                             )
                           }
-                          aria-label={`Kecepatan putar ${playbackRate} kali`}
-                          className="inline-flex min-h-10 items-center rounded-full bg-[#262130] px-3 text-[12px] font-semibold text-[#f8dcff] transition-colors hover:bg-[#352e42]"
+                          aria-label={`Kecepatan putar ${playbackRate}x`}
+                          className="inline-flex min-h-11 cursor-pointer items-center rounded-full bg-[#262130] px-3.5 text-[12px] font-semibold text-[#f8dcff] transition-colors hover:bg-[#352e42] focus-visible:outline-[3px] focus-visible:outline-offset-2 focus-visible:outline-[#fdfb95]"
                         >
                           {playbackRate}x
                         </button>
@@ -1211,7 +1639,7 @@ export function StudioPlayerView({ assetId }: StudioPlayerViewProps) {
                             })
                           }
                           className={[
-                            "inline-flex min-h-10 items-center gap-1.5 rounded-full px-3 text-[12px] font-bold transition-colors",
+                            "inline-flex min-h-11 cursor-pointer items-center gap-1.5 rounded-full px-3.5 text-[12px] font-bold transition-colors focus-visible:outline-[3px] focus-visible:outline-offset-2 focus-visible:outline-[#fdfb95]",
                             captionsEnabled
                               ? "bg-[#f8dcff] text-[#6f0d82]"
                               : "bg-[#262130] text-[#e6deed] hover:bg-[#352e42]",
@@ -1231,7 +1659,7 @@ export function StudioPlayerView({ assetId }: StudioPlayerViewProps) {
                                   captionSize === "large" ? "normal" : "large",
                               })
                             }
-                            className="inline-flex min-h-10 items-center rounded-full bg-[#262130] px-3 text-[12px] font-semibold text-[#e6deed] transition-colors hover:bg-[#352e42]"
+                            className="inline-flex min-h-11 cursor-pointer items-center rounded-full bg-[#262130] px-3.5 text-[12px] font-semibold text-[#e6deed] transition-colors hover:bg-[#352e42] focus-visible:outline-[3px] focus-visible:outline-offset-2 focus-visible:outline-[#fdfb95]"
                           >
                             {captionSize === "large"
                               ? "Teks Besar"
@@ -1248,7 +1676,7 @@ export function StudioPlayerView({ assetId }: StudioPlayerViewProps) {
                             })
                           }
                           className={[
-                            "inline-flex min-h-10 items-center gap-1.5 rounded-full px-3 text-[12px] font-bold transition-colors",
+                            "inline-flex min-h-11 cursor-pointer items-center gap-1.5 rounded-full px-3.5 text-[12px] font-bold transition-colors focus-visible:outline-[3px] focus-visible:outline-offset-2 focus-visible:outline-[#fdfb95]",
                             avatarEnabled
                               ? "bg-[#f8dcff] text-[#6f0d82]"
                               : "bg-[#262130] text-[#e6deed] hover:bg-[#352e42]",
@@ -1268,7 +1696,7 @@ export function StudioPlayerView({ assetId }: StudioPlayerViewProps) {
                                   avatarSize === "large" ? "normal" : "large",
                               })
                             }
-                            className="inline-flex min-h-10 items-center gap-1.5 rounded-full bg-[#262130] px-3 text-[12px] font-semibold text-[#e6deed] transition-colors hover:bg-[#352e42]"
+                            className="inline-flex min-h-11 cursor-pointer items-center gap-1.5 rounded-full bg-[#262130] px-3.5 text-[12px] font-semibold text-[#e6deed] transition-colors hover:bg-[#352e42] focus-visible:outline-[3px] focus-visible:outline-offset-2 focus-visible:outline-[#fdfb95]"
                           >
                             <MaximizeIcon className="h-3.5 w-3.5" />
                             <span>
@@ -1290,8 +1718,8 @@ export function StudioPlayerView({ assetId }: StudioPlayerViewProps) {
                     <h2 className="text-[13px] font-bold text-[#1e1e24]">
                       Pilih karakter avatar
                     </h2>
-                    <p className="text-[11px] text-[#6b6b76]">
-                      Tampilan pribadi, tidak mengubah hasil media asli.
+                    <p className="text-[11px] text-[#52525b]">
+                      Tampilan pribadi pada posisi waktu aktif, tanpa memproses ulang media atau transkrip.
                     </p>
                   </div>
 
@@ -1318,7 +1746,7 @@ export function StudioPlayerView({ assetId }: StudioPlayerViewProps) {
                             })
                           }
                           className={[
-                            "min-h-10 rounded-full px-4 text-[12px] font-semibold transition-colors",
+                            "min-h-11 cursor-pointer rounded-full px-4 text-[12px] font-semibold transition-colors focus-visible:outline-[3px] focus-visible:outline-offset-2 focus-visible:outline-[#9312aa]",
                             selected
                               ? "bg-[#f8dcff] text-[#6f0d82]"
                               : "bg-[#f7f7fa] text-[#52525b] hover:bg-[#efeaf5] hover:text-[#1e1e24]",
@@ -1346,8 +1774,8 @@ export function StudioPlayerView({ assetId }: StudioPlayerViewProps) {
                   </span>
                 </div>
 
-                <p className="text-[11px] leading-relaxed text-[#6b6b76]">
-                  Klik segmen mana pun untuk melompat langsung ke waktu tersebut.
+                <p className="text-[11px] leading-relaxed text-[#52525b]">
+                  Klik segmen mana pun untuk melompat langsung ke waktu tersebut. Pintasan: Spasi (putar/jeda), Panah kiri/kanan (5 detik), R (ulangi segmen).
                 </p>
 
                 <ol className="space-y-2.5">
@@ -1363,7 +1791,7 @@ export function StudioPlayerView({ assetId }: StudioPlayerViewProps) {
                           aria-current={isActive ? "true" : undefined}
                           onClick={() => handleSelectSegment(segment)}
                           className={[
-                            "flex w-full flex-col gap-1.5 rounded-[14px] px-3.5 py-3 text-left transition-colors",
+                            "flex min-h-11 w-full cursor-pointer flex-col gap-1.5 rounded-[14px] px-3.5 py-3 text-left transition-colors focus-visible:outline-[3px] focus-visible:outline-offset-2 focus-visible:outline-[#9312aa]",
                             isActive
                               ? "bg-[#fdfb95] shadow-[0_6px_14px_-4px_rgba(74,67,0,0.14)]"
                               : "bg-[#f7f7fa] hover:bg-[#f2ecf7]",

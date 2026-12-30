@@ -13,5 +13,6 @@ interface StudioAssetPageProps {
 
 export default async function StudioAssetPage({ params }: StudioAssetPageProps) {
   const { id } = await params
-  return <StudioPlayerView assetId={decodeURIComponent(id)} />
+  const decodedId = decodeURIComponent(id)
+  return <StudioPlayerView key={decodedId} assetId={decodedId} />
 }
