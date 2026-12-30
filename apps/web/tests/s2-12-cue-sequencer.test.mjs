@@ -42,9 +42,12 @@ const {
   buildCueSequenceFromClips,
   buildCueSequenceFromLivePlan,
   buildCueSequenceFromStudioManifest,
+  computeServerClockOffsetMs,
   estimateBoundaryPoseDistanceDeg,
+  estimateServerNowMs,
   evaluateCueSequenceAt,
   resolveDirectJoinTransitionMs,
+  resolveLiveStartDeadlineMs,
   shouldAcceptLiveSequence,
   smoothstep,
 } = await import("../features/avatar/cue-sequencer.ts")
@@ -376,4 +379,243 @@ test("VrmAvatarEngine multi-cue playback blends directly between clips without d
   assert.equal(weights.get("happy"), 0)
   assert.equal(weights.get("surprised"), 0)
   assert.equal(cueEvents[cueEvents.length - 1]?.reason, "completed")
+})
+
+test("Live start deadline (PR #32 review): allows started 2000ms sign to finish past expires_at, rejects unstarted plan at/after deadline, and honors server clock offset", () => {
+  const clip2s = {
+    clip_id: "clip_2000ms",
+    rig_version: "rs-humanoid-v1",
+    duration_ms: 2000,
+    tracks: [
+      {
+        bone: "rightUpperArm",
+        t_ms: [0, 2000],
+        q_xyzw: [
+          [Q_A.x, Q_A.y, Q_A.z, Q_A.w],
+          [Q_A.x, Q_A.y, Q_A.z, Q_A.w],
+        ],
+      },
+    ],
+    expression_tracks: [
+      { expression: "happy", t_ms: [0, 2000], values: [0.7, 0.7] },
+    ],
+  }
+  const clipsMap = { clip_2000ms: clip2s }
+
+  // Farros reproduction scenario: 2000 ms clip, expires_at = T+8000 ms, slot starts at T+7500 ms
+  const baseEpoch = Date.parse("2027-01-03T02:00:00.000Z")
+  const liveSeq = buildCueSequenceFromLivePlan(
+    {
+      segment_id: "seg-deadline-test",
+      rig_version: "rs-humanoid-v1",
+      starts_at: new Date(baseEpoch + 2300).toISOString(),
+      expires_at: new Date(baseEpoch + 8000).toISOString(),
+      spoken_end_at: new Date(baseEpoch).toISOString(),
+      cues: [
+        {
+          clip_id: "clip_2000ms",
+          at_ms: 0,
+          duration_ms: 2000,
+          transition_ms: 0,
+        },
+      ],
+    },
+    { room_epoch: 2, speaker_epoch: 7, seq: 42 }
+  )
+
+  assert.equal(resolveLiveStartDeadlineMs(liveSeq), baseEpoch + 8000)
+
+  // Side 1: Slot available BEFORE deadline (7500 ms < 8000 ms) -> accepted and MUST finish all 2000 ms!
+  const startBefore = baseEpoch + 7500
+  assert.equal(shouldAcceptLiveSequence(liveSeq, null, startBefore).accept, true)
+  assert.equal(
+    evaluateCueSequenceAt(liveSeq, 499, clipsMap, {
+      startedAtServerMs: startBefore,
+    }).mode,
+    "active"
+  )
+  // At 500 ms elapsed (wall/server time is now 8000 ms === expires_at), sign MUST stay active!
+  assert.equal(
+    evaluateCueSequenceAt(liveSeq, 500, clipsMap, {
+      startedAtServerMs: startBefore,
+    }).mode,
+    "active"
+  )
+  // At 1500 ms elapsed (wall/server time is 9000 ms > expires_at), sign MUST still stay active!
+  assert.equal(
+    evaluateCueSequenceAt(liveSeq, 1500, clipsMap, {
+      startedAtServerMs: startBefore,
+    }).mode,
+    "active"
+  )
+
+  // Verify in VrmAvatarEngine: even when Date.now() is way past expires_at during playback,
+  // an already-started sequence finishes naturally instead of aborting to neutral/expired.
+  const { vrm, nodes, weights } = createMockVrm()
+  const events = []
+  let completedId = null
+  const engine = new VrmAvatarEngine(
+    {},
+    {
+      onStateChange() {},
+      onSequenceCueChange(evt) {
+        events.push(evt)
+      },
+      onClipComplete(id) {
+        completedId = id
+      },
+    }
+  )
+  engine.vrm = vrm
+
+  engine.playSequence(liveSeq, clipsMap, { serverNowMs: startBefore })
+  assert.equal(events[events.length - 1]?.mode, "active")
+
+  // Advance 500 ms (server clock now at 8000 ms) -> still active, bone matches Q_A (after 120ms neutral fade-in)
+  engine.stepFrame(0.5, 500)
+  assert.equal(events[events.length - 1]?.mode, "active")
+  assert.ok(nodes.get("rightUpperArm").quaternion.angleTo(Q_A) < 1e-3)
+  assert.ok(Math.abs((weights.get("happy") ?? 0) - 0.7) < 1e-5)
+
+  // Advance another 1000 ms (1500 ms elapsed, server clock now at 9000 ms) -> still active!
+  engine.stepFrame(1.0, 1500)
+  assert.equal(events[events.length - 1]?.mode, "active")
+  assert.equal(completedId, null)
+
+  // Advance final 600 ms (2100 ms >= 2000 ms) -> completes cleanly!
+  engine.stepFrame(0.6, 2100)
+  assert.equal(completedId, "seg-deadline-test")
+  assert.equal(events[events.length - 1]?.reason, "completed")
+
+  // Side 2: Slot available AT or AFTER deadline (8000 ms & 8001 ms) -> rejected before starting!
+  assert.equal(
+    shouldAcceptLiveSequence(liveSeq, null, baseEpoch + 8000).reason,
+    "expired"
+  )
+  assert.equal(
+    shouldAcceptLiveSequence(liveSeq, null, baseEpoch + 8001).reason,
+    "expired"
+  )
+  assert.equal(
+    evaluateCueSequenceAt(liveSeq, 0, clipsMap, {
+      startedAtServerMs: baseEpoch + 8000,
+    }).reason,
+    "expired"
+  )
+
+  const neutralRight = new THREE.Quaternion(
+    ...NEUTRAL_POSE_ROTATIONS.rightUpperArm
+  ).normalize()
+  engine.playSequence(liveSeq, clipsMap, { serverNowMs: baseEpoch + 8000 })
+  assert.equal(events[events.length - 1]?.mode, "neutral")
+  assert.equal(events[events.length - 1]?.reason, "expired")
+  assert.ok(nodes.get("rightUpperArm").quaternion.angleTo(neutralRight) < 1e-3)
+  assert.equal(weights.get("happy"), 0)
+
+  // live-v1.md Contoh 3: spoken_end_at + 8000 ms is earlier than expires_at -> earlier bound wins!
+  const lateSpokenSeq = buildCueSequenceFromLivePlan({
+    segment_id: "seg-spoken-8s",
+    rig_version: "rs-humanoid-v1",
+    spoken_end_at: "2027-01-03T02:00:10.000Z",
+    expires_at: "2027-01-03T02:00:19.000Z",
+    cues: [
+      { clip_id: "clip_2000ms", at_ms: 0, duration_ms: 2000, transition_ms: 0 },
+    ],
+  })
+  const eightSecBound = Date.parse("2027-01-03T02:00:18.000Z")
+  assert.equal(resolveLiveStartDeadlineMs(lateSpokenSeq), eightSecBound)
+  assert.equal(
+    shouldAcceptLiveSequence(lateSpokenSeq, null, eightSecBound - 1).accept,
+    true
+  )
+  assert.equal(
+    shouldAcceptLiveSequence(lateSpokenSeq, null, eightSecBound).reason,
+    "expired"
+  )
+
+  // Server clock offset estimation: even if local client clock is 10s behind server,
+  // syncServerClock / setServerClockOffsetMs estimates true server time and rejects expired plan.
+  const clientNow = Date.now()
+  const serverNowIso = new Date(baseEpoch + 8500).toISOString()
+  const offset = computeServerClockOffsetMs(serverNowIso, clientNow)
+  assert.equal(offset, baseEpoch + 8500 - clientNow)
+  assert.equal(estimateServerNowMs(offset, clientNow), baseEpoch + 8500)
+  engine.syncServerClock(serverNowIso, clientNow)
+  // Without explicit serverNowMs, engine uses Date.now() + offset (~baseEpoch + 8500 >= 8000) -> expired!
+  engine.playSequence(liveSeq, clipsMap)
+  assert.equal(events[events.length - 1]?.reason, "expired")
+})
+
+test("Live cancellation still aborts mid-clip on speaker switch, room_epoch change, or session end", () => {
+  const { vrm, nodes, weights } = createMockVrm()
+  const events = []
+  const engine = new VrmAvatarEngine(
+    {},
+    {
+      onStateChange() {},
+      onSequenceCueChange(evt) {
+        events.push(evt)
+      },
+    }
+  )
+  engine.vrm = vrm
+
+  const baseEpoch = Date.parse("2027-01-03T02:00:00.000Z")
+  const liveSeq = buildCueSequenceFromLivePlan(
+    {
+      segment_id: "seg-cancel-test",
+      rig_version: "rs-humanoid-v1",
+      expires_at: new Date(baseEpoch + 8000).toISOString(),
+      cues: [{ clip_id: "clip_a", at_ms: 0, duration_ms: 1000, transition_ms: 0 }],
+    },
+    { room_epoch: 2, speaker_epoch: 7, seq: 10 }
+  )
+  const neutralRight = new THREE.Quaternion(
+    ...NEUTRAL_POSE_ROTATIONS.rightUpperArm
+  ).normalize()
+
+  // Start on time, advance 400 ms into sign
+  engine.playSequence(liveSeq, CLIPS_MAP, { serverNowMs: baseEpoch + 7500 })
+  engine.stepFrame(0.4, 400)
+  assert.equal(events[events.length - 1]?.mode, "active")
+  assert.ok(Math.abs((weights.get("happy") ?? 0) - 0.8) < 1e-5)
+
+  // Speaker switch (speaker_epoch 7 -> 8) MUST cancel immediately mid-clip!
+  const cancelledSpeaker = engine.invalidateLiveContext({
+    roomEpoch: 2,
+    speakerEpoch: 8,
+    sessionActive: true,
+  })
+  assert.equal(cancelledSpeaker, true)
+  assert.equal(events[events.length - 1]?.mode, "neutral")
+  assert.equal(events[events.length - 1]?.reason, "speaker_changed")
+  assert.ok(nodes.get("rightUpperArm").quaternion.angleTo(neutralRight) < 1e-3)
+  assert.equal(weights.get("happy"), 0)
+
+  // Session end MUST cancel immediately mid-clip!
+  engine.playSequence(liveSeq, CLIPS_MAP, { serverNowMs: baseEpoch + 7500 })
+  engine.stepFrame(0.3, 300)
+  assert.equal(events[events.length - 1]?.mode, "active")
+  const cancelledSession = engine.invalidateLiveContext({ sessionActive: false })
+  assert.equal(cancelledSession, true)
+  assert.equal(events[events.length - 1]?.reason, "session_ended")
+  assert.equal(weights.get("happy"), 0)
+
+  // room_epoch change (worker restart 2 -> 3) MUST cancel mid-clip, and stale room_epoch is rejected!
+  engine.playSequence(liveSeq, CLIPS_MAP, { serverNowMs: baseEpoch + 7500 })
+  engine.stepFrame(0.3, 300)
+  const cancelledRoom = engine.invalidateLiveContext({ roomEpoch: 3 })
+  assert.equal(cancelledRoom, true)
+  assert.equal(events[events.length - 1]?.reason, "room_epoch_changed")
+
+  const staleRoomSeq = { ...liveSeq, room_epoch: 1, seq: 999 }
+  assert.equal(
+    shouldAcceptLiveSequence(staleRoomSeq, liveSeq, baseEpoch + 1000).reason,
+    "stale_room_epoch"
+  )
+  const newerRoomSeq = { ...liveSeq, room_epoch: 3, speaker_epoch: 1, seq: 1 }
+  assert.equal(
+    shouldAcceptLiveSequence(newerRoomSeq, liveSeq, baseEpoch + 1000).accept,
+    true
+  )
 })

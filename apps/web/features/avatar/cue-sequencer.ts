@@ -21,6 +21,7 @@ import {
 
 export const DEFAULT_NEUTRAL_FADE_MS = 120
 export const DIRECT_JOIN_GAP_TOLERANCE_MS = 1
+export const LIVE_SEGMENT_MAX_START_AGE_MS = 8000
 export const ISSUE_27_TRANSITION_PRESETS = [0, 120, 160, 200] as const
 
 export type QuaternionTuple = [number, number, number, number]
@@ -38,6 +39,7 @@ export interface LiveAnimationPlanInput {
   rig_version: string
   starts_at?: string | null
   expires_at?: string | null
+  spoken_end_at?: string | null
   cues: readonly LivePlanCueInput[]
 }
 
@@ -74,12 +76,28 @@ export interface AvatarCueSequence {
   library_version?: string
   total_duration_ms: number
   cues: SequencedCueItem[]
+  room_epoch?: number
   speaker_epoch?: number
   seq?: number
+  starts_at_ms?: number | null
+  spoken_end_at_ms?: number | null
   expires_at_ms?: number | null
+  /** Tenggat mulai efektif: min(expires_at, spoken_end_at + 8000 ms) sesuai live-v1.md. */
+  start_deadline_ms?: number | null
 }
 
 export type CueSequenceClipsMap = Readonly<Record<string, CanonicalClipData>>
+
+export type LiveCancellationReason =
+  | "speaker_changed"
+  | "room_epoch_changed"
+  | "session_ended"
+
+export interface LiveContextGuard {
+  roomEpoch?: number | null
+  speakerEpoch?: number | null
+  sessionActive?: boolean
+}
 
 export type CueBlendInstruction =
   | { kind: "none" }
@@ -102,6 +120,7 @@ export type CueEvaluationResult =
         | "expired"
         | "gap"
         | "completed"
+        | LiveCancellationReason
       activeCueIndex: null
       activeClipId: null
       effectiveTransitionMs: 0
@@ -122,8 +141,16 @@ export interface EvaluateCueSequenceOptions {
   transitionOverrideMs?: number | null
   /** Durasi fade masuk/keluar pose netral (bawaan 120 ms). */
   neutralFadeMs?: number
-  /** Waktu dinding (epoch ms) opsional untuk menolak Live plan yang sudah kedaluwarsa. */
-  nowMs?: number
+  /**
+   * Estimasi waktu server (epoch ms) saat slot pemutaran benar-benar tersedia untuk memulai
+   * rencana Live. Hanya menolak rencana yang belum sempat mulai pada atau sesudah tenggat;
+   * rencana yang mulai sebelum tenggat tidak dipotong di tengah isyarat.
+   */
+  startedAtServerMs?: number | null
+  /** Guard konteks Live untuk tetap membatalkan isyarat saat ganti pembicara atau sesi berakhir. */
+  activeRoomEpoch?: number | null
+  activeSpeakerEpoch?: number | null
+  sessionActive?: boolean
 }
 
 export function clamp01(value: number): number {
@@ -381,9 +408,85 @@ function sanitizeAndSortCues(
   return nonOverlapping
 }
 
+export function computeServerClockOffsetMs(
+  serverNowIso: string | null | undefined,
+  clientNowMs = Date.now()
+): number | null {
+  const serverMs = parseIsoMs(serverNowIso)
+  if (serverMs === null || !Number.isFinite(clientNowMs)) return null
+  return serverMs - clientNowMs
+}
+
+export function estimateServerNowMs(
+  serverClockOffsetMs = 0,
+  clientNowMs = Date.now()
+): number {
+  const safeOffset = Number.isFinite(serverClockOffsetMs) ? serverClockOffsetMs : 0
+  return clientNowMs + safeOffset
+}
+
+export function resolveLiveStartDeadlineMs(
+  sequence: Pick<
+    AvatarCueSequence,
+    "expires_at_ms" | "spoken_end_at_ms" | "start_deadline_ms"
+  >
+): number | null {
+  const candidates: number[] = []
+  if (
+    typeof sequence.expires_at_ms === "number" &&
+    Number.isFinite(sequence.expires_at_ms)
+  ) {
+    candidates.push(sequence.expires_at_ms)
+  }
+  if (
+    typeof sequence.spoken_end_at_ms === "number" &&
+    Number.isFinite(sequence.spoken_end_at_ms)
+  ) {
+    candidates.push(sequence.spoken_end_at_ms + LIVE_SEGMENT_MAX_START_AGE_MS)
+  }
+  if (
+    typeof sequence.start_deadline_ms === "number" &&
+    Number.isFinite(sequence.start_deadline_ms)
+  ) {
+    candidates.push(sequence.start_deadline_ms)
+  }
+  if (candidates.length === 0) return null
+  return Math.min(...candidates)
+}
+
+export function getLiveSequenceCancellationReason(
+  sequence: Pick<AvatarCueSequence, "source" | "room_epoch" | "speaker_epoch">,
+  context?: LiveContextGuard
+): LiveCancellationReason | null {
+  if (sequence.source !== "live" || !context) return null
+  if (context.sessionActive === false) {
+    return "session_ended"
+  }
+  if (
+    typeof context.roomEpoch === "number" &&
+    typeof sequence.room_epoch === "number" &&
+    context.roomEpoch !== sequence.room_epoch
+  ) {
+    return "room_epoch_changed"
+  }
+  if (
+    typeof context.speakerEpoch === "number" &&
+    typeof sequence.speaker_epoch === "number" &&
+    context.speakerEpoch !== sequence.speaker_epoch
+  ) {
+    return "speaker_changed"
+  }
+  return null
+}
+
 export function buildCueSequenceFromLivePlan(
   plan: LiveAnimationPlanInput,
-  meta?: { speaker_epoch?: number; seq?: number }
+  meta?: {
+    room_epoch?: number
+    speaker_epoch?: number
+    seq?: number
+    spoken_end_at?: string | null
+  }
 ): AvatarCueSequence {
   const cues = sanitizeAndSortCues(
     (plan.cues ?? []).map((cue) => ({
@@ -396,6 +499,13 @@ export function buildCueSequenceFromLivePlan(
   )
   const totalDurationMs =
     cues.length > 0 ? cues[cues.length - 1].end_ms : 0
+  const startsAtMs = parseIsoMs(plan.starts_at)
+  const expiresAtMs = parseIsoMs(plan.expires_at)
+  const spokenEndAtMs = parseIsoMs(meta?.spoken_end_at ?? plan.spoken_end_at)
+  const startDeadlineMs = resolveLiveStartDeadlineMs({
+    expires_at_ms: expiresAtMs,
+    spoken_end_at_ms: spokenEndAtMs,
+  })
 
   return {
     id: plan.segment_id,
@@ -404,9 +514,13 @@ export function buildCueSequenceFromLivePlan(
     library_version: plan.library_version,
     total_duration_ms: totalDurationMs,
     cues,
+    room_epoch: meta?.room_epoch,
     speaker_epoch: meta?.speaker_epoch,
     seq: meta?.seq,
-    expires_at_ms: parseIsoMs(plan.expires_at),
+    starts_at_ms: startsAtMs,
+    spoken_end_at_ms: spokenEndAtMs,
+    expires_at_ms: expiresAtMs,
+    start_deadline_ms: startDeadlineMs,
   }
 }
 
@@ -490,22 +604,36 @@ export function buildCueSequenceFromClips(
 export function shouldAcceptLiveSequence(
   incoming: AvatarCueSequence,
   current: AvatarCueSequence | null,
-  nowMs = Date.now()
+  serverNowMs = Date.now()
 ):
   | { accept: true }
   | {
       accept: false
-      reason: "rig_mismatch" | "expired" | "stale_speaker_epoch" | "stale_seq"
+      reason:
+        | "rig_mismatch"
+        | "expired"
+        | "stale_room_epoch"
+        | "stale_speaker_epoch"
+        | "stale_seq"
     } {
   if (incoming.rig_version !== SUPPORTED_RIG_VERSION) {
     return { accept: false, reason: "rig_mismatch" }
   }
-  if (
-    incoming.expires_at_ms !== undefined &&
-    incoming.expires_at_ms !== null &&
-    nowMs >= incoming.expires_at_ms
-  ) {
+  const startDeadlineMs = resolveLiveStartDeadlineMs(incoming)
+  if (startDeadlineMs !== null && serverNowMs >= startDeadlineMs) {
     return { accept: false, reason: "expired" }
+  }
+  if (
+    current &&
+    typeof incoming.room_epoch === "number" &&
+    typeof current.room_epoch === "number"
+  ) {
+    if (incoming.room_epoch < current.room_epoch) {
+      return { accept: false, reason: "stale_room_epoch" }
+    }
+    if (incoming.room_epoch > current.room_epoch) {
+      return { accept: true }
+    }
   }
   if (
     current &&
@@ -568,18 +696,38 @@ export function evaluateCueSequenceAt(
     }
   }
 
-  if (
-    options?.nowMs !== undefined &&
-    sequence.expires_at_ms !== undefined &&
-    sequence.expires_at_ms !== null &&
-    options.nowMs >= sequence.expires_at_ms
-  ) {
+  const cancelReason = getLiveSequenceCancellationReason(sequence, {
+    roomEpoch: options?.activeRoomEpoch,
+    speakerEpoch: options?.activeSpeakerEpoch,
+    sessionActive: options?.sessionActive,
+  })
+  if (cancelReason) {
     return {
       mode: "neutral",
-      reason: "expired",
+      reason: cancelReason,
       activeCueIndex: null,
       activeClipId: null,
       effectiveTransitionMs: 0,
+    }
+  }
+
+  if (
+    sequence.source === "live" &&
+    options?.startedAtServerMs !== undefined &&
+    options.startedAtServerMs !== null
+  ) {
+    const startDeadlineMs = resolveLiveStartDeadlineMs(sequence)
+    if (
+      startDeadlineMs !== null &&
+      options.startedAtServerMs >= startDeadlineMs
+    ) {
+      return {
+        mode: "neutral",
+        reason: "expired",
+        activeCueIndex: null,
+        activeClipId: null,
+        effectiveTransitionMs: 0,
+      }
     }
   }
 

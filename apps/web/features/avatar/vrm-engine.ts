@@ -22,9 +22,15 @@ import {
   type CanonicalExpressionTrack,
 } from "./contracts"
 import {
+  computeServerClockOffsetMs,
+  estimateServerNowMs,
   evaluateCueSequenceAt,
+  getLiveSequenceCancellationReason,
+  resolveLiveStartDeadlineMs,
   type AvatarCueSequence,
   type CueSequenceClipsMap,
+  type LiveCancellationReason,
+  type LiveContextGuard,
 } from "./cue-sequencer"
 import { NEUTRAL_POSE_ROTATIONS } from "./rig-diagnostic-clip"
 
@@ -184,6 +190,8 @@ export class VrmAvatarEngine {
   private sequenceTimeMs = 0
   private sequenceTransitionOverrideMs: number | null = null
   private sequenceExternalClock = false
+  private sequenceStartedAtServerMs: number | null = null
+  private serverClockOffsetMs = 0
   private lastSequenceSignalKey: string | null = null
 
   // Reusable math objects (zero per-frame allocations)
@@ -570,6 +578,7 @@ export class VrmAvatarEngine {
     this.sequenceClips = {}
     this.sequenceTimeMs = 0
     this.sequenceExternalClock = false
+    this.sequenceStartedAtServerMs = null
     this.lastSequenceSignalKey = null
 
     this.activeClip = clip
@@ -589,6 +598,54 @@ export class VrmAvatarEngine {
     this.callbacks.onClipProgress?.(this.clipTimeMs, clip.duration_ms)
   }
 
+  public setServerClockOffsetMs(offsetMs: number): void {
+    this.serverClockOffsetMs = Number.isFinite(offsetMs) ? offsetMs : 0
+  }
+
+  public syncServerClock(
+    serverNowIso: string | null | undefined,
+    clientNowMs = Date.now()
+  ): number | null {
+    const offset = computeServerClockOffsetMs(serverNowIso, clientNowMs)
+    if (offset !== null) {
+      this.serverClockOffsetMs = offset
+    }
+    return offset
+  }
+
+  private getEstimatedServerNowMs(): number {
+    return estimateServerNowMs(this.serverClockOffsetMs)
+  }
+
+  public cancelActiveLiveSequence(
+    reason: LiveCancellationReason = "speaker_changed"
+  ): boolean {
+    if (!this.activeSequence || this.activeSequence.source !== "live") {
+      return false
+    }
+    this.resetNeutral()
+    this.callbacks.onSequenceCueChange?.({
+      mode: "neutral",
+      activeCueIndex: null,
+      activeClipId: null,
+      reason,
+      effectiveTransitionMs: 0,
+    })
+    return true
+  }
+
+  public invalidateLiveContext(context: LiveContextGuard): boolean {
+    if (!this.activeSequence || this.activeSequence.source !== "live") {
+      return false
+    }
+    const reason = getLiveSequenceCancellationReason(
+      this.activeSequence,
+      context
+    )
+    if (!reason) return false
+    return this.cancelActiveLiveSequence(reason)
+  }
+
   public playSequence(
     sequence: AvatarCueSequence,
     clipsById: CueSequenceClipsMap,
@@ -598,6 +655,9 @@ export class VrmAvatarEngine {
       paused?: boolean
       transitionOverrideMs?: number | null
       externalClock?: boolean
+      /** Estimasi waktu server saat slot pemutaran tersedia (untuk cek tenggat mulai Live). */
+      serverNowMs?: number
+      liveContext?: LiveContextGuard
     }
   ): void {
     if (sequence.rig_version !== SUPPORTED_RIG_VERSION) {
@@ -612,6 +672,43 @@ export class VrmAvatarEngine {
       return
     }
 
+    let startedAtServerMs: number | null = null
+    if (sequence.source === "live") {
+      const cancelReason = getLiveSequenceCancellationReason(
+        sequence,
+        options?.liveContext
+      )
+      if (cancelReason) {
+        this.resetNeutral()
+        this.callbacks.onSequenceCueChange?.({
+          mode: "neutral",
+          activeCueIndex: null,
+          activeClipId: null,
+          reason: cancelReason,
+          effectiveTransitionMs: 0,
+        })
+        return
+      }
+
+      const slotServerNowMs =
+        options?.serverNowMs !== undefined && Number.isFinite(options.serverNowMs)
+          ? options.serverNowMs
+          : this.getEstimatedServerNowMs()
+      const startDeadlineMs = resolveLiveStartDeadlineMs(sequence)
+      if (startDeadlineMs !== null && slotServerNowMs >= startDeadlineMs) {
+        this.resetNeutral()
+        this.callbacks.onSequenceCueChange?.({
+          mode: "neutral",
+          activeCueIndex: null,
+          activeClipId: null,
+          reason: "expired",
+          effectiveTransitionMs: 0,
+        })
+        return
+      }
+      startedAtServerMs = slotServerNowMs
+    }
+
     this.activeClip = null
     this.clipTimeMs = 0
     this.activeSequence = sequence
@@ -624,6 +721,7 @@ export class VrmAvatarEngine {
     this.clipLoop = options?.loop ?? false
     this.sequenceTransitionOverrideMs = options?.transitionOverrideMs ?? null
     this.sequenceExternalClock = options?.externalClock ?? false
+    this.sequenceStartedAtServerMs = startedAtServerMs
     this.lastSequenceSignalKey = null
     this.lastProgressEmitMs = 0
 
@@ -712,6 +810,7 @@ export class VrmAvatarEngine {
     this.sequenceClips = {}
     this.sequenceTimeMs = 0
     this.sequenceExternalClock = false
+    this.sequenceStartedAtServerMs = null
     this.lastSequenceSignalKey = null
     this.clipPaused = false
     this.clipLoop = false
@@ -809,8 +908,10 @@ export class VrmAvatarEngine {
       {
         transitionOverrideMs: this.sequenceTransitionOverrideMs,
         neutralFadeMs: TRANSITION_MS,
-        nowMs:
-          this.activeSequence.source === "live" ? Date.now() : undefined,
+        startedAtServerMs:
+          this.activeSequence.source === "live"
+            ? this.sequenceStartedAtServerMs
+            : undefined,
       }
     )
 
@@ -1049,6 +1150,7 @@ export class VrmAvatarEngine {
           this.activeSequence = null
           this.sequenceClips = {}
           this.sequenceTimeMs = 0
+          this.sequenceStartedAtServerMs = null
           this.lastSequenceSignalKey = null
           this.clipPaused = false
           this.lastProgressEmitMs = nowMs

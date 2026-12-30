@@ -58,6 +58,10 @@ export interface AvatarPlayerProps {
   cueClipsById?: CueSequenceClipsMap
   externalTimeMs?: number | null
   transitionOverrideMs?: number | null
+  serverClockOffsetMs?: number
+  activeRoomEpoch?: number | null
+  activeSpeakerEpoch?: number | null
+  liveSessionActive?: boolean
   overrideVrmUrl?: string
   forceNoWebGL?: boolean
   onRetry3D?: () => void
@@ -92,6 +96,10 @@ export function AvatarPlayer({
   cueClipsById,
   externalTimeMs = null,
   transitionOverrideMs = null,
+  serverClockOffsetMs = 0,
+  activeRoomEpoch = null,
+  activeSpeakerEpoch = null,
+  liveSessionActive = true,
   overrideVrmUrl,
   forceNoWebGL = false,
   onRetry3D,
@@ -281,6 +289,10 @@ export function AvatarPlayer({
             cueClipsById={cueClipsById}
             externalTimeMs={externalTimeMs}
             transitionOverrideMs={transitionOverrideMs}
+            serverClockOffsetMs={serverClockOffsetMs}
+            activeRoomEpoch={activeRoomEpoch}
+            activeSpeakerEpoch={activeSpeakerEpoch}
+            liveSessionActive={liveSessionActive}
             overrideUrl={overrideVrmUrl}
             reloadNonce={reloadNonce}
             forceNoWebGL={forceNoWebGL}

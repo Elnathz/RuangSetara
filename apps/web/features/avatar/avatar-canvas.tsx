@@ -30,6 +30,10 @@ export interface AvatarCanvasProps {
   cueClipsById?: CueSequenceClipsMap
   externalTimeMs?: number | null
   transitionOverrideMs?: number | null
+  serverClockOffsetMs?: number
+  activeRoomEpoch?: number | null
+  activeSpeakerEpoch?: number | null
+  liveSessionActive?: boolean
   overrideUrl?: string
   reloadNonce?: number
   forceNoWebGL?: boolean
@@ -87,6 +91,10 @@ function AvatarCanvasInner({
   cueClipsById,
   externalTimeMs = null,
   transitionOverrideMs = null,
+  serverClockOffsetMs = 0,
+  activeRoomEpoch = null,
+  activeSpeakerEpoch = null,
+  liveSessionActive = true,
   overrideUrl,
   reloadNonce = 0,
   forceNoWebGL = false,
@@ -132,6 +140,10 @@ function AvatarCanvasInner({
     cueClipsById,
     externalTimeMs,
     transitionOverrideMs,
+    serverClockOffsetMs,
+    activeRoomEpoch,
+    activeSpeakerEpoch,
+    liveSessionActive,
     clipPaused,
     clipLoop,
   })
@@ -146,6 +158,10 @@ function AvatarCanvasInner({
       cueClipsById,
       externalTimeMs,
       transitionOverrideMs,
+      serverClockOffsetMs,
+      activeRoomEpoch,
+      activeSpeakerEpoch,
+      liveSessionActive,
       clipPaused,
       clipLoop,
     }
@@ -159,6 +175,10 @@ function AvatarCanvasInner({
     cueClipsById,
     externalTimeMs,
     transitionOverrideMs,
+    serverClockOffsetMs,
+    activeRoomEpoch,
+    activeSpeakerEpoch,
+    liveSessionActive,
     clipPaused,
     clipLoop,
   ])
@@ -203,6 +223,7 @@ function AvatarCanvasInner({
     const current = latestPropsRef.current
     engine.setScale(current.scale)
     engine.setHidden(current.hidden)
+    engine.setServerClockOffsetMs(current.serverClockOffsetMs)
     if (current.cueSequence) {
       engine.playSequence(current.cueSequence, current.cueClipsById ?? {}, {
         loop: current.clipLoop,
@@ -210,6 +231,11 @@ function AvatarCanvasInner({
         transitionOverrideMs: current.transitionOverrideMs,
         externalClock: current.externalTimeMs !== null,
         startOffsetMs: current.externalTimeMs ?? 0,
+        liveContext: {
+          roomEpoch: current.activeRoomEpoch,
+          speakerEpoch: current.activeSpeakerEpoch,
+          sessionActive: current.liveSessionActive,
+        },
       })
     } else if (current.clip) {
       engine.playClip(current.clip, {
@@ -263,12 +289,18 @@ function AvatarCanvasInner({
     const engine = engineRef.current
     if (!engine) return
     if (cueSequence) {
+      engine.setServerClockOffsetMs(latestPropsRef.current.serverClockOffsetMs)
       engine.playSequence(cueSequence, cueClipsById ?? {}, {
         loop: latestPropsRef.current.clipLoop,
         paused: latestPropsRef.current.clipPaused,
         transitionOverrideMs: latestPropsRef.current.transitionOverrideMs,
         externalClock: latestPropsRef.current.externalTimeMs !== null,
         startOffsetMs: latestPropsRef.current.externalTimeMs ?? 0,
+        liveContext: {
+          roomEpoch: latestPropsRef.current.activeRoomEpoch,
+          speakerEpoch: latestPropsRef.current.activeSpeakerEpoch,
+          sessionActive: latestPropsRef.current.liveSessionActive,
+        },
       })
       return
     }
@@ -286,6 +318,20 @@ function AvatarCanvasInner({
   useEffect(() => {
     engineRef.current?.setSequenceTransitionOverride(transitionOverrideMs)
   }, [transitionOverrideMs])
+
+  // Keep server clock offset in sync for Live start-deadline checks
+  useEffect(() => {
+    engineRef.current?.setServerClockOffsetMs(serverClockOffsetMs)
+  }, [serverClockOffsetMs])
+
+  // Cancel an active Live sequence immediately on speaker switch, room_epoch restart, or session end
+  useEffect(() => {
+    engineRef.current?.invalidateLiveContext({
+      roomEpoch: activeRoomEpoch,
+      speakerEpoch: activeSpeakerEpoch,
+      sessionActive: liveSessionActive,
+    })
+  }, [activeRoomEpoch, activeSpeakerEpoch, liveSessionActive])
 
   // Sync external media clock (Studio currentTime) when provided
   useEffect(() => {
