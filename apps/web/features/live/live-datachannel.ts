@@ -912,6 +912,15 @@ export function createLiveDataChannelSession(params: {
       return getState()
     }
 
+    // Ignore stale snapshot on same room_epoch from an older speaker_epoch
+    // (including when last_seq is equal or null due to out-of-order responses)
+    if (
+      snapshot.room_epoch === roomEpoch &&
+      snapshot.speaker_epoch < speakerEpoch
+    ) {
+      return getState()
+    }
+
     const offset = computeServerClockOffsetMs(snapshot.server_now, nowMs)
     if (offset !== null) {
       serverClockOffsetMs = offset

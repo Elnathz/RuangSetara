@@ -1288,3 +1288,90 @@ test("S2-12 PR #42 review #4: tick() dropping an unstarted queued plan at the 8s
   assert.equal(tickRes.state.captions[0].reason, "late_segment")
   assert.equal(tickRes.state.captions[0].closedByTimeout, true)
 })
+
+test("S2-12 PR #42 review #5: out-of-order snapshots with older speaker_epoch (equal or null last_seq) are ignored on same room_epoch while newer room_epoch still resets cleanly", () => {
+  const t0 = Date.parse("2027-01-03T02:00:00.000Z")
+  const session = createLiveDataChannelSession({ roomId: ROOM_ID, nowMs: t0 })
+
+  // Case A: Snapshot B (room_epoch 2, speaker_epoch 8, last_seq 41, listening) arrives before Snapshot A (speaker_epoch 7, last_seq 41, idle)
+  const snapB = session.applySnapshot(
+    {
+      room_id: ROOM_ID,
+      bot_identity: BOT_ID,
+      server_now: "2027-01-03T02:00:01.000Z",
+      room_epoch: 2,
+      speaker_epoch: 8,
+      last_seq: 41,
+      active_speaker_id: SPEAKER_B,
+      status: "listening",
+      reason: null,
+      recent_segments: [],
+    },
+    t0 + 1000
+  )
+  assert.equal(snapB.speakerEpoch, 8)
+  assert.equal(snapB.activeSpeakerId, SPEAKER_B)
+  assert.equal(snapB.status, "listening")
+
+  const staleSnapAEqualSeq = session.applySnapshot(
+    {
+      room_id: ROOM_ID,
+      bot_identity: BOT_ID,
+      server_now: "2027-01-03T02:00:00.500Z",
+      room_epoch: 2,
+      speaker_epoch: 7,
+      last_seq: 41,
+      active_speaker_id: SPEAKER_A,
+      status: "idle",
+      reason: null,
+      recent_segments: [],
+    },
+    t0 + 1100
+  )
+  assert.equal(staleSnapAEqualSeq.speakerEpoch, 8)
+  assert.equal(staleSnapAEqualSeq.activeSpeakerId, SPEAKER_B)
+  assert.equal(staleSnapAEqualSeq.status, "listening")
+  assert.equal(staleSnapAEqualSeq.reason, null)
+
+  // Case B: Out-of-order stale snapshot with last_seq: null must also be ignored
+  const staleSnapANullSeq = session.applySnapshot(
+    {
+      room_id: ROOM_ID,
+      bot_identity: BOT_ID,
+      server_now: "2027-01-03T02:00:00.200Z",
+      room_epoch: 2,
+      speaker_epoch: 7,
+      last_seq: null,
+      active_speaker_id: SPEAKER_A,
+      status: "disrupted",
+      reason: "bot_error",
+      recent_segments: [],
+    },
+    t0 + 1200
+  )
+  assert.equal(staleSnapANullSeq.speakerEpoch, 8)
+  assert.equal(staleSnapANullSeq.activeSpeakerId, SPEAKER_B)
+  assert.equal(staleSnapANullSeq.status, "listening")
+  assert.equal(staleSnapANullSeq.reason, null)
+
+  // Case C: Genuine room_epoch increase (2 -> 3) is still allowed to reset speaker_epoch to 0 and status to idle
+  const resetEpoch3 = session.applySnapshot(
+    {
+      room_id: ROOM_ID,
+      bot_identity: BOT_ID,
+      server_now: "2027-01-03T02:00:02.000Z",
+      room_epoch: 3,
+      speaker_epoch: 0,
+      last_seq: null,
+      active_speaker_id: null,
+      status: "idle",
+      reason: null,
+      recent_segments: [],
+    },
+    t0 + 2000
+  )
+  assert.equal(resetEpoch3.roomEpoch, 3)
+  assert.equal(resetEpoch3.speakerEpoch, 0)
+  assert.equal(resetEpoch3.activeSpeakerId, null)
+  assert.equal(resetEpoch3.status, "idle")
+})
