@@ -547,6 +547,73 @@ test("PR #35 review #1: pending getUserMedia and getDisplayMedia resolving after
   assert.equal(stoppedOnUnmount, 1)
 })
 
+test("PR #35 review #4: React Strict Mode setup -> cleanup -> setup invalidates pending permissions without permanently locking camera or screen share, while keeping eject lock intact", () => {
+  const guard = createMediaLifecycleGuard()
+
+  // Strict Mode mount #1: pending camera + screen permissions start before cleanup
+  guard.activate()
+  const staleCamToken = guard.beginCameraRequest()
+  const staleScreenToken = guard.beginScreenRequest()
+  assert.ok(staleCamToken)
+  assert.ok(staleScreenToken)
+
+  // Strict Mode cleanup #1 invalidates old tokens and disposes temporarily
+  guard.dispose()
+  assert.equal(guard.isLockedOrDisposed(), true)
+
+  // Strict Mode mount #2 re-activates the same ref guard
+  guard.activate()
+  assert.equal(guard.isLockedOrDisposed(), false)
+
+  // Late permissions from mount #1 must still be rejected and stopped
+  let staleCamStopped = 0
+  let staleScreenStopped = 0
+  assert.equal(
+    guard.commitCameraStream(staleCamToken, {
+      getTracks: () => [{ stop: () => { staleCamStopped += 1 } }],
+    }).accepted,
+    false
+  )
+  assert.equal(
+    guard.commitScreenStream(staleScreenToken, {
+      getTracks: () => [{ stop: () => { staleScreenStopped += 1 } }],
+    }).accepted,
+    false
+  )
+  assert.equal(staleCamStopped, 1)
+  assert.equal(staleScreenStopped, 1)
+
+  // Fresh camera and screen requests on mount #2 must succeed
+  const freshCamToken = guard.beginCameraRequest()
+  const freshScreenToken = guard.beginScreenRequest()
+  assert.ok(freshCamToken)
+  assert.ok(freshScreenToken)
+  let freshCamStopped = 0
+  let freshScreenStopped = 0
+  assert.equal(
+    guard.commitCameraStream(freshCamToken, {
+      getTracks: () => [{ stop: () => { freshCamStopped += 1 } }],
+    }).accepted,
+    true
+  )
+  assert.equal(
+    guard.commitScreenStream(freshScreenToken, {
+      getTracks: () => [{ stop: () => { freshScreenStopped += 1 } }],
+    }).accepted,
+    true
+  )
+  assert.equal(freshCamStopped, 0)
+  assert.equal(freshScreenStopped, 0)
+
+  // Ejection lock must NEVER be reopened by cleanup -> re-activate
+  guard.invalidateAll({ lock: true })
+  guard.dispose()
+  guard.activate()
+  assert.equal(guard.isLockedOrDisposed(), true)
+  assert.equal(guard.beginCameraRequest(), null)
+  assert.equal(guard.beginScreenRequest(), null)
+})
+
 test("PR #35 review #2: snapshot poll coordinator keeps exactly one timer alive across both poll/manual-refresh completion orders and stops only on terminal state", async () => {
   function makeSnapshotResult(speakerId) {
     return {

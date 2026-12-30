@@ -35,6 +35,7 @@ export interface MediaLifecycleGuard {
   invalidateCamera: () => void
   invalidateScreen: () => void
   invalidateAll: (options?: { lock?: boolean }) => void
+  activate: () => void
   dispose: () => void
   isLockedOrDisposed: () => boolean
 }
@@ -103,6 +104,9 @@ export function createMediaLifecycleGuard(): MediaLifecycleGuard {
       if (options?.lock) {
         locked = true
       }
+    },
+    activate() {
+      disposed = false
     },
     dispose() {
       disposed = true

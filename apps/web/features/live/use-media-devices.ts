@@ -447,6 +447,7 @@ export function useMediaDevices(initialSelection?: Partial<PrejoinMediaSelection
 
   useEffect(() => {
     const guard = lifecycleGuardRef.current
+    guard.activate()
     return () => {
       guard.dispose()
       stopStream(cameraStreamRef.current)
