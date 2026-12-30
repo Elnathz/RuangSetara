@@ -8,6 +8,7 @@ The VAD factory returns a fresh voice detector for each microphone. STT accepts
 import asyncio
 import json
 import logging
+from collections import deque
 from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
 from datetime import UTC, datetime, timedelta
 from uuid import UUID, uuid4
@@ -23,13 +24,17 @@ from translation.resolver import (
     validate_context,
 )
 
-from .segmenter import FRAME_MS, LiveSegmenter, Segment, Turn
+from .segmenter import (
+    END_SILENCE_MS, FRAME_BYTES, FRAME_MS, MAX_SEGMENT_BYTES, LiveSegmenter, Segment, Turn,
+)
 
 SWITCH_SECONDS = 0.4
 HEARTBEAT_SECONDS = 2.0
 STT_TIMEOUT = 8.0
 SEGMENT_TTL_SECONDS = 8.0
 MAX_PACKET = 12 * 1024
+STREAM_BUFFER_MS = 1200
+PRE_ROLL_MS = 200
 logger = logging.getLogger(__name__)
 
 
@@ -96,10 +101,14 @@ class LiveKitBridge:
         self._reader: asyncio.Task | None = None
         self._switch: asyncio.TimerHandle | None = None
         self._candidate: rtc.RemoteTrackPublication | None = None
+        self._host_controlled = False
+        self._invalidated = False
+        self._ready_turn: Turn | None = None
         self._jobs: asyncio.Queue[tuple[Segment, datetime]] = asyncio.Queue(maxsize=2)
         self._events = {
             "active_speakers_changed": self._speakers,
             "track_subscribed": self._subscribed,
+            "track_subscription_failed": self._subscription_failed,
             "track_unsubscribed": self._unsubscribed,
             "track_unpublished": self._unpublished,
             "track_muted": lambda participant, publication: self._unpublished(publication, participant),
@@ -134,8 +143,13 @@ class LiveKitBridge:
             self._heartbeat.cancel()
             self._heartbeat = None
 
+    def invalidate(self):
+        """End this assignment permanently, even if the SDK reconnects."""
+        self._invalidated = True
+        self._disconnect()
+
     def _start_heartbeat(self):
-        if self._heartbeat is None:
+        if not self._invalidated and self._heartbeat is None:
             self._heartbeat = asyncio.create_task(self._heartbeat_loop())
 
     async def _heartbeat_loop(self):
@@ -144,10 +158,12 @@ class LiveKitBridge:
             # A pending reliable packet takes priority over a periodic pulse.
             if self._sending.locked():
                 continue
+            if self._speaker and not self._authorized():
+                self._reset()
             turn = self.audio.turn if self._authorized() else None
             _, event = self._envelope(turn, "rs.heartbeat", {
                 "epoch": self.room_epoch,
-                "status": "listening" if turn and self._track else "idle",
+                "status": "listening" if self.audio_ready else "idle",
                 "active_speaker_id": turn.speaker_id if turn else None,
                 "last_seq": self._last_sent,
             })
@@ -159,9 +175,41 @@ class LiveKitBridge:
             self._switch = None
             self._candidate = None
 
+    @property
+    def audio_ready(self) -> bool:
+        """True only after a valid frame from the currently authorized turn."""
+        return self._ready_turn is not None and self._ready_turn is self.audio.turn and self._authorized()
+
+    def set_floor(self, identity: str | None) -> bool:
+        """Apply an authenticated server decision, never a participant data packet.
+
+        The first call disables automatic switching for this bridge. None revokes
+        the floor. Reissue after mute, reconnect or a missing publication.
+        True means subscription requested, not that audio has arrived.
+        """
+        if self._heartbeat is None:
+            return False
+        self._host_controlled = True
+        self._cancel_switch()
+        if identity is None or identity not in self.roster:
+            self._release_mic()
+            return False
+        speaker = self.room.remote_participants.get(identity)
+        if speaker is not None:
+            for mic in speaker.track_publications.values():
+                if mic.source != rtc.TrackSource.SOURCE_MICROPHONE or mic.muted:
+                    continue
+                if mic is not self._mic or not self._authorized():
+                    self._select(speaker, mic)
+                return self._mic is mic and self._authorized()
+        self._release_mic()
+        return False
+
     def _speakers(self, speakers):
         if self._speaker and not self._authorized():
             self._reset()
+        if self._host_controlled or self._invalidated:
+            return
         for speaker in speakers:
             if speaker.identity not in self.roster:
                 continue
@@ -219,9 +267,20 @@ class LiveKitBridge:
             self._track = track
             self._reader = asyncio.create_task(self._read(track, self.audio.turn))
 
+    def _subscription_failed(self, participant, track_sid, _error):
+        if (participant is self._speaker and self._mic is not None
+                and self._mic.sid == track_sid and self._track is None):
+            self._release_mic()
+
     def _unsubscribed(self, track, publication, participant):
-        if track is self._track:
-            self._unpublished(publication, participant)
+        if track is None or track is not self._track or publication is not self._mic:
+            return
+        # A delayed unsubscribe can follow a rapid A-B-A host selection.
+        # Keep the host decision, but invalidate any buffered or in-flight audio.
+        retry = self._host_controlled and self._authorized() and participant is self._speaker
+        self._release_mic()
+        if retry:
+            self._select(participant, publication)
 
     def _unpublished(self, publication, participant):
         if publication is self._mic:
@@ -238,7 +297,10 @@ class LiveKitBridge:
         self._release_mic()
 
     def _release_mic(self):
+        self._ready_turn = None
         # Keep the pending speaker's deadline if the previous microphone goes away.
+        while not self._jobs.empty():
+            self._jobs.get_nowait()
         self._speaker = None
         self.audio.select(None)
         self._track = None
@@ -254,10 +316,14 @@ class LiveKitBridge:
         stream = None
         try:
             stream = rtc.AudioStream(
-                track, sample_rate=16000, num_channels=1, frame_size_ms=FRAME_MS, capacity=50
+                track, sample_rate=16000, num_channels=1, frame_size_ms=FRAME_MS,
+                capacity=STREAM_BUFFER_MS // FRAME_MS,
             )
             detect = self.new_vad()
             spoken_end = None
+            # Only this reader owns the prefix. Never feed it back into VAD or the clock.
+            recent = deque(maxlen=PRE_ROLL_MS // FRAME_MS)
+            quiet_ms = 0
             async for event in stream:
                 if turn is not self.audio.turn or not self._authorized():
                     break
@@ -268,11 +334,28 @@ class LiveKitBridge:
                 speech = detect(pcm)
                 if speech:
                     spoken_end = self._clock()
+                    quiet_ms = 0
+                elif spoken_end is None:
+                    recent.append(pcm)
+                else:
+                    quiet_ms += FRAME_MS
                 segment = self.audio.push(turn, pcm, speech=speech)
+                self._ready_turn = turn
                 if segment and spoken_end is not None:
+                    headroom = MAX_SEGMENT_BYTES - len(segment.pcm)
+                    if recent and headroom > 0:
+                        lead = b"".join(recent)[-headroom:]
+                        segment = Segment(
+                            turn, segment.start_ms - len(lead) // FRAME_BYTES * FRAME_MS,
+                            segment.end_ms, lead + segment.pcm,
+                        )
                     if self._jobs.full():
                         self._jobs.get_nowait()
                     self._jobs.put_nowait((segment, spoken_end))
+                if segment or quiet_ms >= END_SILENCE_MS:
+                    recent.clear()
+                    spoken_end = None
+                    quiet_ms = 0
         except Exception:
             logger.warning("Live microphone stream interrupted")
         finally:

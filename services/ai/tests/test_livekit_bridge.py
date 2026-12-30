@@ -111,6 +111,50 @@ def setup_bridge(monkeypatch, transcribe, *, new_vad=synthetic_vad, translate=No
     return room, bridge
 
 
+def test_ready_only_after_valid_frame_and_clear_on_mute(monkeypatch):
+    async def scenario():
+        room, bridge = setup_bridge(monkeypatch, None)
+        async with bridge:
+            assert bridge.set_floor("A")
+            track = room.connect_mic("A")
+            assert not bridge.audio_ready
+            track.send(QUIET * 40)
+            await asyncio.wait_for(track.frames.join(), 1)
+            assert bridge.audio_ready
+            assert bridge._jobs.empty()
+            room.emit("track_muted", room.remote_participants["A"], room.mic("A"))
+            assert not bridge.audio_ready
+
+    asyncio.run(scenario())
+
+
+def test_live_preroll_is_bounded_and_private_to_turn(monkeypatch):
+    async def scenario():
+        received = asyncio.Queue()
+
+        async def capture(pcm):
+            received.put_nowait(pcm)
+            return None
+
+        room, bridge = setup_bridge(monkeypatch, capture, new_vad=lambda: lambda p: p == SOUND)
+        soft = b"\x02\x00" * 320
+        async with bridge:
+            bridge.set_floor("A")
+            old = room.connect_mic("A")
+            old.send(soft * 12)
+            await asyncio.wait_for(old.frames.join(), 1)
+            bridge.set_floor("B")
+            current = room.connect_mic("B")
+            current.send(SOUND * 15 + QUIET * 30)
+            assert await asyncio.wait_for(received.get(), 1) == SOUND * 15
+            current.send(soft * 12 + SOUND * 15 + QUIET * 30)
+            assert await asyncio.wait_for(received.get(), 1) == soft * 10 + SOUND * 15
+            current.send(soft * 10 + SOUND * 250)
+            assert await asyncio.wait_for(received.get(), 1) == SOUND * 250
+
+    asyncio.run(scenario())
+
+
 def test_heartbeat_tracks_turns_and_connection(monkeypatch):
     async def scenario():
         room, bridge = setup_bridge(monkeypatch, None)
@@ -132,7 +176,9 @@ def test_heartbeat_tracks_turns_and_connection(monkeypatch):
                 if name == "B":
                     room.emit("participant_disconnected", room.remote_participants["A"])
                 room.active(name)
-                room.connect_mic(name)
+                track = room.connect_mic(name)
+                assert (await beat())["data"]["status"] == "idle"
+                track.send(QUIET)
                 event = await beat()
                 assert event["speaker_epoch"] == epoch
                 assert event["data"]["active_speaker_id"] == str(ROSTER[name])
@@ -224,6 +270,129 @@ def test_heartbeat_does_not_release_old_caption_after_speaker_leaves(monkeypatch
             assert first["topic"] == second["topic"] == "rs.heartbeat"
             assert second["data"]["active_speaker_id"] == str(ROSTER["B"])
             assert second["data"]["last_seq"] == first["seq"]
+
+    asyncio.run(scenario())
+
+
+def test_host_floor_starts_without_speaker_event_and_blocks_overrides(monkeypatch):
+    async def scenario():
+        room, bridge = setup_bridge(monkeypatch, None)
+        async with bridge:
+            assert bridge.set_floor("A")
+            room.connect_mic("A")
+            room.active("B")
+            await asyncio.sleep(0.03)
+            assert bridge.set_floor("A")
+            assert room.mic("A").requests == [True]
+            assert room.mic("B").requests == []
+            assert bridge.set_floor("B")
+            assert room.mic("A").requests == [True, False]
+            assert not bridge.set_floor("unknown")
+            assert room.mic("B").requests == [True, False]
+            assert room.mic("unknown").requests == []
+            room.mic("B").muted = True
+            assert not bridge.set_floor("B")
+            room.mic("B").muted = False
+            room.mic("B").source = rtc.TrackSource.SOURCE_SCREENSHARE_AUDIO
+            assert not bridge.set_floor("B")
+            assert bridge.set_floor("A")
+            bridge.set_floor(None)
+            room.active("A")
+            assert bridge.audio.turn is None
+            assert room.mic("A").requests == [True, False, True, False]
+
+    asyncio.run(scenario())
+
+
+def test_host_floor_only_accepts_commands_in_connected_session(monkeypatch):
+    async def scenario():
+        room, bridge = setup_bridge(monkeypatch, None)
+        assert not bridge.set_floor("A")
+        async with bridge:
+            room.emit("reconnecting")
+            assert not bridge.set_floor("A")
+            room.emit("reconnected")
+            assert bridge.set_floor("A")
+        assert not bridge.set_floor("A")
+        assert room.mic("A").requests == [True, False]
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("loss", ["mute", "roster", "reconnect", "leave", "revoke"])
+def test_host_floor_discards_pending_work(monkeypatch, loss):
+    async def scenario():
+        started, resume = asyncio.Event(), asyncio.Event()
+
+        async def recognize(pcm):
+            started.set()
+            await resume.wait()
+            return "stale"
+
+        room, bridge = setup_bridge(monkeypatch, recognize)
+        async with bridge:
+            assert bridge.set_floor("A")
+            stream = room.connect_mic("A")
+            stream.send((SOUND * 15 + QUIET * 30) * 2)
+            await asyncio.wait_for(started.wait(), 2)
+            user = room.remote_participants["A"]
+            if loss == "mute":
+                room.emit("track_muted", user, room.mic("A"))
+            elif loss == "roster":
+                del bridge.roster["A"]
+                room.active("B")
+            elif loss == "reconnect":
+                room.emit("reconnecting")
+                room.emit("reconnected")
+            elif loss == "leave":
+                room.emit("participant_disconnected", user)
+            else:
+                bridge.set_floor(None)
+            assert bridge._jobs.empty()
+            resume.set()
+            room.active("A")
+            await asyncio.sleep(0.02)
+            assert bridge.audio.turn is None
+            assert stream.closed and room.packets.empty()
+
+    asyncio.run(scenario())
+
+
+def test_host_floor_retry_after_failed_subscription(monkeypatch):
+    async def scenario():
+        room, bridge = setup_bridge(monkeypatch, None)
+        async with bridge:
+            mic = room.mic("A")
+            mic.sid = "mic-A"
+            assert bridge.set_floor("A")
+            user = room.remote_participants["A"]
+            room.emit("track_subscription_failed", user, "other", "failed")
+            assert bridge.audio.turn is not None
+            room.emit("track_subscription_failed", user, mic.sid, "failed")
+            assert bridge.audio.turn is None
+            assert bridge.set_floor("A")
+            assert mic.requests == [True, False, True]
+
+    asyncio.run(scenario())
+
+
+def test_host_floor_rapid_reselection_survives_late_unsubscribe(monkeypatch):
+    async def scenario():
+        async def recognize(pcm):
+            return "current"
+
+        room, bridge = setup_bridge(monkeypatch, recognize)
+        async with bridge:
+            for name in "ABA":
+                assert bridge.set_floor(name)
+            first = room.connect_mic("A")
+            room.emit("track_unsubscribed", first, room.mic("A"), room.remote_participants["A"])
+            assert bridge.audio.turn is not None
+            current = room.connect_mic("A")
+            current.send(SOUND * 20 + QUIET * 30)
+            event = await asyncio.wait_for(room.packets.get(), 2)
+            assert event["data"]["speaker_id"] == str(ROSTER["A"])
+            assert event["data"]["text_id"] == "current"
 
     asyncio.run(scenario())
 
@@ -323,7 +492,7 @@ def test_filtered_noise_does_not_report_a_bot_failure(monkeypatch):
 def test_blank_and_stt_error_do_not_make_fake_captions(monkeypatch):
     async def scenario():
         async def recognize(pcm):
-            if len(pcm) == 640 * 15:
+            if pcm == QUIET * 10 + SOUND * 15:
                 raise TimeoutError()
             return "   "
 
