@@ -54,6 +54,9 @@ const {
   uploadStudioBinary,
   validateStudioMetadataInput,
 } = await import("../features/studio/studio-api.ts")
+const { createStudioFileSelectionController } = await import(
+  "../features/studio/file-selection-controller.ts"
+)
 
 function jsonResponse(body, status = 200, extraHeaders = {}) {
   return new Response(JSON.stringify(body), {
@@ -375,4 +378,120 @@ test("studio-api covers list, upload init (4 FR-13 contexts + errors), detail, p
   assert.equal(deleted.ok, true)
   assert.equal(deleted.status, 202)
   assert.equal(deleted.data.status, "deleting")
+})
+
+test("file-selection-controller ignores slow stale file A (both success and failure), revokes unused object URLs, and blocks submit while B is inspecting (PR #30 review)", async () => {
+  function createDeferred() {
+    let resolve
+    let reject
+    const promise = new Promise((res, rej) => {
+      resolve = res
+      reject = rej
+    })
+    return { promise, resolve, reject }
+  }
+
+  // Case 1: Pick A (slow), then pick B (fast). Resolve B first, then resolve A (valid) -> B MUST stay selected & A's URL revoked!
+  const deferredByUrl = new Map()
+  const createdUrls = []
+  const revokedUrls = []
+  let urlCounter = 0
+
+  const controller = createStudioFileSelectionController({
+    createObjectUrl(file) {
+      const url = `blob:test-${++urlCounter}-${file.name}`
+      createdUrls.push(url)
+      return url
+    },
+    revokeObjectUrl(url) {
+      revokedUrls.push(url)
+    },
+    readMediaDuration(url) {
+      const d = createDeferred()
+      deferredByUrl.set(url, d)
+      return d.promise
+    },
+  })
+
+  const fileA = { name: "rekaman-a.wav", size: 2_000_000, type: "audio/wav" }
+  const fileB = { name: "rekaman-b.wav", size: 1_500_000, type: "audio/wav" }
+
+  const pA = controller.inspectCandidateFile(fileA)
+  assert.equal(controller.getState().inspecting, true)
+  assert.equal(controller.getState().selectedFile, null)
+  assert.deepEqual(controller.getSubmissionCandidate(), {
+    ok: false,
+    reason: "inspecting",
+  })
+
+  const pB = controller.inspectCandidateFile(fileB)
+  // While B is still inspecting, submit MUST remain blocked and selectedFile MUST stay null!
+  assert.equal(controller.getState().inspecting, true)
+  assert.equal(controller.getState().selectedFile, null)
+  assert.deepEqual(controller.getSubmissionCandidate(), {
+    ok: false,
+    reason: "inspecting",
+  })
+
+  // Finish B first (fast)
+  deferredByUrl.get(createdUrls[1]).resolve(45)
+  await pB
+  assert.equal(controller.getState().inspecting, false)
+  assert.equal(controller.getState().selectedFile?.name, "rekaman-b.wav")
+  assert.equal(controller.getState().fileError, null)
+
+  // Now finish A late (slow) -> MUST be ignored and its object URL MUST be revoked!
+  deferredByUrl.get(createdUrls[0]).resolve(60)
+  await pA
+  assert.equal(controller.getState().selectedFile?.name, "rekaman-b.wav")
+  assert.equal(controller.getState().selectedFile?.objectUrl, createdUrls[1])
+  assert.ok(revokedUrls.includes(createdUrls[0]))
+  assert.equal(revokedUrls.includes(createdUrls[1]), false)
+
+  // Case 2: B is currently selected, user picks C (slow) -> old B is immediately cleared & revoked,
+  // and submit while C is inspecting MUST be blocked (cannot upload old B!).
+  const fileC = { name: "rekaman-c.wav", size: 1_000_000, type: "audio/wav" }
+  const pC = controller.inspectCandidateFile(fileC)
+  assert.equal(controller.getState().inspecting, true)
+  assert.equal(controller.getState().selectedFile, null)
+  assert.ok(revokedUrls.includes(createdUrls[1]))
+  assert.deepEqual(controller.getSubmissionCandidate(), {
+    ok: false,
+    reason: "inspecting",
+  })
+
+  // User switches to D (fast) while C is still pending, then C FAILS (rejected promise / duration overflow) ->
+  // C's failure MUST be ignored so D stays selected with zero error!
+  const fileD = { name: "rekaman-d.mp3", size: 1_200_000, type: "audio/mpeg" }
+  const pD = controller.inspectCandidateFile(fileD)
+  deferredByUrl.get(createdUrls[3]).resolve(30)
+  await pD
+  assert.equal(controller.getState().selectedFile?.name, "rekaman-d.mp3")
+  assert.equal(controller.getState().fileError, null)
+
+  // Now C rejects late (error path) -> ignored & C's URL revoked
+  deferredByUrl.get(createdUrls[2]).reject(new Error("decode error"))
+  await pC
+  assert.equal(controller.getState().selectedFile?.name, "rekaman-d.mp3")
+  assert.equal(controller.getState().fileError, null)
+  assert.ok(revokedUrls.includes(createdUrls[2]))
+
+  // Case 3: Stale A fails duration limit (> 600s) after valid B already completed -> B stays selected & no error!
+  const fileE = { name: "terlalu-panjang.mp4", size: 3_000_000, type: "video/mp4" }
+  const fileF = { name: "aman-f.mp4", size: 2_500_000, type: "video/mp4" }
+  const pE = controller.inspectCandidateFile(fileE)
+  const pF = controller.inspectCandidateFile(fileF)
+  deferredByUrl.get(createdUrls[5]).resolve(90)
+  await pF
+  assert.equal(controller.getState().selectedFile?.name, "aman-f.mp4")
+
+  deferredByUrl.get(createdUrls[4]).resolve(999) // exceeds 600s limit, but stale!
+  await pE
+  assert.equal(controller.getState().selectedFile?.name, "aman-f.mp4")
+  assert.equal(controller.getState().fileError, null)
+  assert.ok(revokedUrls.includes(createdUrls[4]))
+
+  // Dispose revokes currently active URL (aman-f.mp4)
+  controller.dispose()
+  assert.ok(revokedUrls.includes(createdUrls[5]))
 })

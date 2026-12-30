@@ -31,7 +31,6 @@ import {
   STUDIO_MAX_UPLOAD_BYTES,
   formatDurationHuman,
   formatFileSizeMb,
-  validateStudioUploadFile,
   type StudioMediaFormat,
 } from "./contracts"
 import {
@@ -41,15 +40,10 @@ import {
   validateStudioMetadataInput,
   type StudioUploadInitResponse,
 } from "./studio-api"
-
-interface SelectedFileState {
-  file: File
-  name: string
-  sizeBytes: number
-  format: StudioMediaFormat
-  durationSec: number | null
-  objectUrl: string
-}
+import {
+  createStudioFileSelectionController,
+  type SelectedStudioFileState,
+} from "./file-selection-controller"
 
 type UploadPhase =
   | "idle"
@@ -89,8 +83,9 @@ function readLocalMediaDuration(
 export function StudioUploadView() {
   const router = useRouter()
   const fileInputRef = useRef<HTMLInputElement>(null)
-  const objectUrlRef = useRef<string | null>(null)
   const uploadAbortRef = useRef<AbortController | null>(null)
+  const isUploadBusyRef = useRef(false)
+  const titleRef = useRef("")
 
   const prefs = useSyncExternalStore(
     subscribePreferences,
@@ -98,9 +93,9 @@ export function StudioUploadView() {
     getServerPreferencesSnapshot
   )
 
-  const [selectedFile, setSelectedFile] = useState<SelectedFileState | null>(
-    null
-  )
+  const [selectedFile, setSelectedFile] =
+    useState<SelectedStudioFileState<File> | null>(null)
+  const [isInspectingFile, setIsInspectingFile] = useState(false)
   const [dragActive, setDragActive] = useState(false)
   const [fileError, setFileError] = useState<{
     title: string
@@ -125,82 +120,60 @@ export function StudioUploadView() {
   }>({ loaded: 0, total: 0 })
   const [transferError, setTransferError] = useState<string | null>(null)
 
+  const isBusy = phase === "reserving" || phase === "uploading"
+  const isSubmitBlocked = isBusy || isInspectingFile
+
+  useEffect(() => {
+    isUploadBusyRef.current = isBusy
+  }, [isBusy])
+
+  useEffect(() => {
+    titleRef.current = title
+  }, [title])
+
+  const selectionControllerRef = useRef<ReturnType<
+    typeof createStudioFileSelectionController<File>
+  > | null>(null)
+
+  function getSelectionController() {
+    if (!selectionControllerRef.current) {
+      selectionControllerRef.current = createStudioFileSelectionController<File>({
+        createObjectUrl: (file) => URL.createObjectURL(file),
+        revokeObjectUrl: (url) => URL.revokeObjectURL(url),
+        readMediaDuration: readLocalMediaDuration,
+        isUploadBusy: () => isUploadBusyRef.current,
+        onStateChange: (snapshot) => {
+          setIsInspectingFile(snapshot.inspecting)
+          setSelectedFile(snapshot.selectedFile)
+          setFileError(snapshot.fileError)
+          if (
+            snapshot.selectedFile &&
+            snapshot.suggestedTitle &&
+            !titleRef.current.trim()
+          ) {
+            setTitle(snapshot.suggestedTitle)
+          }
+        },
+      })
+    }
+    return selectionControllerRef.current
+  }
+
   useEffect(() => {
     return () => {
       uploadAbortRef.current?.abort()
-      if (objectUrlRef.current) {
-        URL.revokeObjectURL(objectUrlRef.current)
-      }
+      selectionControllerRef.current?.dispose()
+      selectionControllerRef.current = null
     }
   }, [])
 
-  const isBusy = phase === "reserving" || phase === "uploading"
-
   async function inspectCandidateFile(file: File) {
-    if (isBusy) return
-    setFileError(null)
+    if (isUploadBusyRef.current) return
     setFormError(null)
     setTransferError(null)
     setReservedUpload(null)
     setPhase("idle")
-
-    const initialCheck = validateStudioUploadFile({
-      name: file.name,
-      sizeBytes: file.size,
-    })
-    if (!initialCheck.ok) {
-      setSelectedFile(null)
-      setFileError({
-        title: initialCheck.title,
-        description: initialCheck.description,
-      })
-      return
-    }
-
-    const objectUrl = URL.createObjectURL(file)
-    const detectedDuration = await readLocalMediaDuration(
-      objectUrl,
-      initialCheck.format
-    )
-
-    const fullCheck = validateStudioUploadFile({
-      name: file.name,
-      sizeBytes: file.size,
-      durationSec: detectedDuration,
-    })
-    if (!fullCheck.ok) {
-      URL.revokeObjectURL(objectUrl)
-      setSelectedFile(null)
-      setFileError({
-        title: fullCheck.title,
-        description: fullCheck.description,
-      })
-      return
-    }
-
-    if (objectUrlRef.current) {
-      URL.revokeObjectURL(objectUrlRef.current)
-    }
-    objectUrlRef.current = objectUrl
-
-    setSelectedFile({
-      file,
-      name: file.name,
-      sizeBytes: file.size,
-      format: fullCheck.format,
-      durationSec: detectedDuration,
-      objectUrl,
-    })
-
-    if (!title.trim()) {
-      const cleaned = file.name
-        .replace(/\.(mp4|mp3|wav)$/i, "")
-        .replace(/[-_]+/g, " ")
-        .trim()
-      if (cleaned) {
-        setTitle(cleaned.slice(0, 120))
-      }
-    }
+    await getSelectionController().inspectCandidateFile(file)
   }
 
   function handleFileInputChange(event: ChangeEvent<HTMLInputElement>) {
@@ -230,7 +203,7 @@ export function StudioUploadView() {
 
   async function runBinaryTransfer(
     reservation: StudioUploadInitResponse,
-    fileState: SelectedFileState
+    fileState: SelectedStudioFileState<File>
   ) {
     setPhase("uploading")
     setTransferError(null)
@@ -265,16 +238,26 @@ export function StudioUploadView() {
 
   async function handleSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
-    if (isBusy) return
-    setFormError(null)
-    setTransferError(null)
-
-    if (!selectedFile) {
+    const submission = getSelectionController().getSubmissionCandidate()
+    if (!submission.ok) {
+      if (submission.reason === "busy") {
+        return
+      }
+      if (submission.reason === "inspecting") {
+        setFormError(
+          "Berkas terbaru sedang diperiksa. Tunggu hingga pemeriksaan selesai sebelum mengunggah."
+        )
+        return
+      }
       setFormError(
         "Pilih file MP4, MP3, atau WAV terlebih dahulu sebelum memulai proses."
       )
       return
     }
+
+    const activeFile = submission.selectedFile
+    setFormError(null)
+    setTransferError(null)
 
     const validatedMeta = validateStudioMetadataInput({
       title,
@@ -286,18 +269,20 @@ export function StudioUploadView() {
       return
     }
 
+    isUploadBusyRef.current = true
     setPhase("reserving")
     const initRes = await initStudioUpload({
       title: validatedMeta.data.title,
       topic: validatedMeta.data.topic,
       description: validatedMeta.data.description,
       context_id: contextId,
-      original_name: selectedFile.name,
-      format: selectedFile.format.toLowerCase() as "mp4" | "mp3" | "wav",
-      bytes: selectedFile.sizeBytes,
+      original_name: activeFile.name,
+      format: activeFile.format.toLowerCase() as "mp4" | "mp3" | "wav",
+      bytes: activeFile.sizeBytes,
     })
 
     if (!initRes.ok) {
+      isUploadBusyRef.current = false
       setPhase("idle")
       if (initRes.status === 401 || initRes.code === "AUTH_REQUIRED") {
         router.replace(buildStudioLoginRedirectHref("/studio/upload"))
@@ -308,11 +293,13 @@ export function StudioUploadView() {
     }
 
     setReservedUpload(initRes.data)
-    await runBinaryTransfer(initRes.data, selectedFile)
+    await runBinaryTransfer(initRes.data, activeFile)
+    isUploadBusyRef.current = false
   }
 
   async function handleRetryBinaryUpload() {
-    if (!selectedFile || !reservedUpload || isBusy) return
+    const submission = getSelectionController().getSubmissionCandidate()
+    if (!submission.ok || !reservedUpload) return
     const expiresAtMs = Date.parse(reservedUpload.expires_at)
     if (Number.isFinite(expiresAtMs) && Date.now() >= expiresAtMs - 10_000) {
       setTransferError(
@@ -320,7 +307,9 @@ export function StudioUploadView() {
       )
       return
     }
-    await runBinaryTransfer(reservedUpload, selectedFile)
+    isUploadBusyRef.current = true
+    await runBinaryTransfer(reservedUpload, submission.selectedFile)
+    isUploadBusyRef.current = false
   }
 
   function handleCancelBinaryUpload() {
@@ -335,20 +324,25 @@ export function StudioUploadView() {
         )
       : 0
 
-  const limitStatus = fileError
+  const limitStatus = isInspectingFile
     ? {
-        badgeClass: "bg-[#fee2e2] text-[#b91c1c]",
-        label: "File tidak memenuhi batas",
+        badgeClass: "bg-[#f4f1f8] text-[#52525b]",
+        label: "Memeriksa berkas...",
       }
-    : selectedFile
+    : fileError
       ? {
-          badgeClass: "bg-[#dcfce7] text-[#15803d]",
-          label: "File memenuhi batas",
+          badgeClass: "bg-[#fee2e2] text-[#b91c1c]",
+          label: "File tidak memenuhi batas",
         }
-      : {
-          badgeClass: "bg-[#f4f1f8] text-[#52525b]",
-          label: "Menunggu pemilihan file",
-        }
+      : selectedFile
+        ? {
+            badgeClass: "bg-[#dcfce7] text-[#15803d]",
+            label: "File memenuhi batas",
+          }
+        : {
+            badgeClass: "bg-[#f4f1f8] text-[#52525b]",
+            label: "Menunggu pemilihan file",
+          }
 
   const fieldClass =
     "min-h-11 w-full rounded-[12px] border border-transparent bg-[#f4f1f8] px-3.5 text-[13px] text-[#1e1e24] placeholder:text-[#6b6b76] transition-colors focus:border-[#9312aa] focus:bg-white focus-visible:outline-[3px] focus-visible:outline-offset-2 focus-visible:outline-[#9312aa] disabled:opacity-60"
@@ -497,6 +491,17 @@ export function StudioUploadView() {
                 title={fileError.title}
                 description={fileError.description}
               />
+            ) : null}
+
+            {isInspectingFile ? (
+              <div
+                role="status"
+                aria-live="polite"
+                className="flex items-center gap-2.5 rounded-[12px] border border-[#e3dce7] bg-[#faf8fc] px-3.5 py-2.5 text-[12px] font-semibold text-[#52525b]"
+              >
+                <span className="h-4 w-4 animate-spin rounded-full border-2 border-[#9312aa] border-t-transparent" />
+                <span>Memeriksa metadata dan durasi berkas terbaru...</span>
+              </div>
             ) : null}
 
             {/* Selected File Banner matching Figma 498:1018 */}
@@ -673,14 +678,16 @@ export function StudioUploadView() {
 
             <button
               type="submit"
-              disabled={isBusy}
+              disabled={isSubmitBlocked}
               className="inline-flex min-h-12 w-full items-center justify-center rounded-full bg-[#9312aa] px-5 text-[14px] font-semibold text-white shadow-[0_2px_4px_0_rgba(147,18,170,0.08),0_6px_16px_-2px_rgba(147,18,170,0.16)] transition-colors hover:bg-[#7b0e8f] disabled:cursor-not-allowed disabled:opacity-60"
             >
-              {phase === "reserving"
-                ? "Menyiapkan ruang unggahan..."
-                : phase === "uploading"
-                  ? `Mengunggah berkas (${progressPct}%)...`
-                  : "Proses materi sekarang"}
+              {isInspectingFile
+                ? "Memeriksa berkas..."
+                : phase === "reserving"
+                  ? "Menyiapkan ruang unggahan..."
+                  : phase === "uploading"
+                    ? `Mengunggah berkas (${progressPct}%)...`
+                    : "Proses materi sekarang"}
             </button>
           </form>
 
