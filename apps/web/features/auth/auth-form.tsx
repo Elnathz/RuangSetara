@@ -163,15 +163,6 @@ export function AuthForm({ mode }: AuthFormProps) {
     }
   }
 
-  function handleGoogleSignInClick() {
-    setStatusMessage({
-      tone: "info",
-      title: "Masuk dengan Google belum tersedia",
-      description:
-        "Opsi masuk dengan akun Google sedang disiapkan pada layanan backend. Untuk saat ini, silakan masuk memakai email dan kata sandi.",
-    })
-  }
-
   const inputBaseClass =
     "w-full min-h-[46px] rounded-[14px] bg-[#f4f1f8] px-[16px] py-[13px] text-[13px] text-[#1e1e24] placeholder:text-[#6b6b76] border border-transparent transition-colors focus:border-[#9312aa] focus:bg-white focus-visible:outline-[3px] focus-visible:outline-offset-2 focus-visible:outline-[#9312aa]"
 
@@ -465,13 +456,14 @@ export function AuthForm({ mode }: AuthFormProps) {
         )}
       </p>
 
-      {/* Sign in with Google button matching Figma 621:1294 (Login) */}
+      {/* Sign in with Google button matching Figma 621:1294 (disabled upfront until backend OAuth is ready) */}
       {!isRegister ? (
-        <div className="flex justify-center">
+        <div className="flex flex-col items-center gap-2">
           <button
             type="button"
-            onClick={handleGoogleSignInClick}
-            className="inline-flex min-h-[44px] items-center justify-center gap-[10px] rounded-full border border-[#c1d5f6] bg-white px-[16px] py-[10px] text-[14px] font-medium leading-none text-[#1f1f1f] transition-colors hover:bg-[#f8faff] active:bg-[#eef4ff]"
+            disabled
+            aria-describedby="auth-google-unavailable-note"
+            className="inline-flex min-h-[44px] items-center justify-center gap-[10px] rounded-full border border-[#c1d5f6] bg-white px-[16px] py-[10px] text-[14px] font-medium leading-none text-[#1f1f1f] opacity-65"
           >
             {/* eslint-disable-next-line @next/next/no-img-element */}
             <img
@@ -484,6 +476,12 @@ export function AuthForm({ mode }: AuthFormProps) {
             />
             <span>Masuk dengan Google</span>
           </button>
+          <p
+            id="auth-google-unavailable-note"
+            className="text-center text-[11px] leading-normal text-[#6b6b76]"
+          >
+            Masuk dengan Google belum tersedia pada rilis awal ini.
+          </p>
         </div>
       ) : null}
     </section>

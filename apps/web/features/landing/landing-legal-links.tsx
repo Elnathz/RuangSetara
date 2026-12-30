@@ -50,7 +50,7 @@ export function LandingLegalLinks() {
             Pertemuan langsung pada RuangSetara Live tidak direkam otomatis dan transkrip ucapan tidak disimpan permanen setelah sesi selesai.
           </li>
           <li>
-            Berkas media (MP4, MP3, WAV) yang diunggah ke RuangSetara Studio disimpan secara pribadi untuk pemilik akun dan dapat dihapus permanen kapan saja.
+            Berkas media (MP4, MP3, WAV) yang diunggah ke RuangSetara Studio disimpan secara pribadi untuk pemilik akun. Saat dihapus, materi langsung dikeluarkan dari daftar dan aksesnya ditutup, kemudian pembersihan berkas fisik diproses bertahap di server.
           </li>
           <li>
             Preferensi aksesibilitas (ukuran subtitle, ukuran avatar, dan pilihan karakter) bersifat pribadi dan tidak mengubah tampilan peserta lain.
