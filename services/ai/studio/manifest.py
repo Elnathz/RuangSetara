@@ -31,9 +31,11 @@ async def build_manifest(
     library_version: str,
     rules: Sequence[Rule],
     clips: Mapping[str, Clip],
-    transcribe: Callable[[bytes], Awaitable[str | None]] | None = None,
+    transcribe: Callable[[bytes], Awaitable[str | None]],
 ) -> dict:
     """Return a versioned timeline from 16 kHz, mono, PCM16 WAV."""
+    if not callable(transcribe):
+        raise TypeError("transcribe must be an async callable")
     validate_context(context_id, allowed_contexts)
     if not isinstance(variant, str) or not variant.strip():
         raise ValueError("Expected a non-empty variant")
@@ -43,10 +45,9 @@ async def build_manifest(
         raise ValueError("Studio manifest versions must be non-empty")
 
     resolved: list[tuple[int, int, Resolution]] = []
-    recognize = local.transcribe if transcribe is None else transcribe
 
     async def translate(segment: Segment) -> None:
-        text = await recognize(segment.pcm)
+        text = await transcribe(segment.pcm)
         if text is None or not text.strip():
             return
         result = resolve(
