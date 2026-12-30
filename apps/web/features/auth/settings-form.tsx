@@ -1,39 +1,81 @@
 "use client"
 
 import Link from "next/link"
-import { useState, useSyncExternalStore, type FormEvent } from "react"
+import { useRouter } from "next/navigation"
+import { useEffect, useState, useSyncExternalStore, type FormEvent } from "react"
 import { AppShell } from "@/components/layout/app-shell"
-import { Alert, Button, Card, InputField } from "@/components/ui"
+import {
+  Alert,
+  Button,
+  Card,
+  ErrorState,
+  InputField,
+  LoadingState,
+} from "@/components/ui"
+import { buildLoginRedirectHref } from "@/features/api/client"
 import {
   DEFAULT_PREFERENCES,
   getPreferencesSnapshot,
   getServerPreferencesSnapshot,
-  saveLocalPreferences,
   subscribePreferences,
   type AccessibilityPreferences,
 } from "@/features/auth/accessibility-preferences"
+import {
+  getAccountSessionSnapshot,
+  getServerAccountSessionSnapshot,
+  isLogoutConfirmed,
+  logoutAccount,
+  patchMyProfile,
+  refreshAccountSession,
+  serverProfileToPreferences,
+  subscribeAccountSession,
+} from "@/features/auth/account-session"
 
 export function SettingsForm() {
+  const router = useRouter()
   const storedPrefs = useSyncExternalStore(
     subscribePreferences,
     getPreferencesSnapshot,
     getServerPreferencesSnapshot
   )
+  const session = useSyncExternalStore(
+    subscribeAccountSession,
+    getAccountSessionSnapshot,
+    getServerAccountSessionSnapshot
+  )
+
+  const serverPrefs = session.profile
+    ? serverProfileToPreferences(session.profile)
+    : storedPrefs
+
   const [draft, setDraft] = useState<AccessibilityPreferences | null>(null)
-  const prefs = draft ?? storedPrefs
+  const prefs = draft ?? serverPrefs
   const updatePrefs = (
     updater: (prev: AccessibilityPreferences) => AccessibilityPreferences
   ) => {
-    setDraft((current) => updater(current ?? storedPrefs))
+    setDraft((current) => updater(current ?? serverPrefs))
   }
   const [nameError, setNameError] = useState<string | undefined>()
+  const [saving, setSaving] = useState(false)
+  const [loggingOut, setLoggingOut] = useState(false)
   const [statusNotice, setStatusNotice] = useState<{
     tone: "success" | "error"
     title: string
     description: string
+    retryLogout?: boolean
   } | null>(null)
 
-  function handleSubmit(event: FormEvent<HTMLFormElement>) {
+  useEffect(() => {
+    void refreshAccountSession()
+  }, [])
+
+  useEffect(() => {
+    if (session.status === "unauthenticated") {
+      router.replace(buildLoginRedirectHref("/settings"))
+    }
+  }, [router, session.status])
+
+  async function handleSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
     setStatusNotice(null)
 
@@ -49,47 +91,147 @@ export function SettingsForm() {
 
     setNameError(undefined)
     const updated: AccessibilityPreferences = { ...prefs, displayName: trimmed }
-    const saved = saveLocalPreferences(updated)
-    if (!saved) {
-      setDraft(updated)
-      setStatusNotice({
-        tone: "error",
-        title: "Gagal menyimpan preferensi",
-        description:
-          "Penyimpanan lokal browser tidak tersedia atau penuh. Perubahan Anda tetap dipertahankan di formulir ini.",
-      })
-      return
-    }
+    setSaving(true)
+    try {
+      const result = await patchMyProfile(updated)
+      if (!result.ok) {
+        if (result.status === 401 || result.code === "AUTH_REQUIRED") {
+          router.replace(buildLoginRedirectHref("/settings"))
+          return
+        }
+        setDraft(updated)
+        setStatusNotice({
+          tone: "error",
+          title: "Gagal menyimpan preferensi ke server",
+          description: result.message,
+        })
+        return
+      }
 
-    setDraft(null)
-    setStatusNotice({
-      tone: "success",
-      title: "Pengaturan diperbarui",
-      description:
-        "Preferensi tersimpan di browser ini. Sinkronisasi ke akun server akan aktif setelah integrasi WBS S2-06.",
-    })
+      setDraft(null)
+      setStatusNotice({
+        tone: "success",
+        title: "Pengaturan diperbarui",
+        description:
+          "Profil dan preferensi aksesibilitas Anda berhasil disimpan ke akun RuangSetara.",
+      })
+    } finally {
+      setSaving(false)
+    }
   }
 
-  function handleReset() {
+  async function handleReset() {
     setStatusNotice(null)
-    const saved = saveLocalPreferences(DEFAULT_PREFERENCES)
-    if (!saved) {
-      setStatusNotice({
-        tone: "error",
-        title: "Gagal mengembalikan pengaturan bawaan",
-        description:
-          "Penyimpanan lokal browser tidak dapat diperbarui. Nilai formulir saat ini tetap dipertahankan.",
-      })
-      return
-    }
-
-    setDraft(null)
     setNameError(undefined)
-    setStatusNotice({
-      tone: "success",
-      title: "Pengaturan diperbarui",
-      description: "Preferensi dikembalikan ke pengaturan bawaan RuangSetara.",
-    })
+    const resetTarget: AccessibilityPreferences = {
+      ...DEFAULT_PREFERENCES,
+      displayName:
+        session.profile?.display_name?.trim() ||
+        prefs.displayName.trim() ||
+        DEFAULT_PREFERENCES.displayName,
+    }
+    setSaving(true)
+    try {
+      const result = await patchMyProfile(resetTarget)
+      if (!result.ok) {
+        if (result.status === 401 || result.code === "AUTH_REQUIRED") {
+          router.replace(buildLoginRedirectHref("/settings"))
+          return
+        }
+        setStatusNotice({
+          tone: "error",
+          title: "Gagal mengembalikan pengaturan bawaan",
+          description: result.message,
+        })
+        return
+      }
+
+      setDraft(null)
+      setStatusNotice({
+        tone: "success",
+        title: "Pengaturan diperbarui",
+        description:
+          "Preferensi tampilan dikembalikan ke pengaturan bawaan RuangSetara (nama akun dipertahankan).",
+      })
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  async function handleLogout() {
+    if (loggingOut) return
+    setLoggingOut(true)
+    setStatusNotice(null)
+    try {
+      const result = await logoutAccount()
+      if (!result.ok && !isLogoutConfirmed(result)) {
+        setStatusNotice({
+          tone: "error",
+          title: "Belum dapat keluar dari akun",
+          description:
+            result.message ||
+            "Server belum mengonfirmasi sesi Anda berakhir. Periksa koneksi lalu coba lagi.",
+          retryLogout: true,
+        })
+        return
+      }
+      router.replace("/login")
+      router.refresh()
+    } finally {
+      setLoggingOut(false)
+    }
+  }
+
+  if (session.status === "idle" || session.status === "loading") {
+    return (
+      <AppShell
+        title="Pengaturan dan Aksesibilitas"
+        subtitle="Atur tampilan avatar BISINDO, subtitle, dan profil pribadi Anda."
+      >
+        <LoadingState label="Memuat profil dan preferensi akun Anda..." rows={4} />
+      </AppShell>
+    )
+  }
+
+  if (session.status === "unauthenticated") {
+    return (
+      <AppShell
+        title="Pengaturan dan Aksesibilitas"
+        subtitle="Atur tampilan avatar BISINDO, subtitle, dan profil pribadi Anda."
+      >
+        <Alert
+          tone="info"
+          title="Mengalihkan ke halaman Masuk"
+          description="Anda perlu masuk terlebih dahulu untuk melihat dan menyimpan preferensi akun."
+          action={
+            <Link
+              href={buildLoginRedirectHref("/settings")}
+              className="inline-flex min-h-10 items-center rounded-full bg-[#9312aa] px-4 text-xs font-semibold text-white hover:bg-[#7b0e8f]"
+            >
+              Masuk sekarang
+            </Link>
+          }
+        />
+      </AppShell>
+    )
+  }
+
+  if (session.status === "error" && !session.profile) {
+    return (
+      <AppShell
+        title="Pengaturan dan Aksesibilitas"
+        subtitle="Atur tampilan avatar BISINDO, subtitle, dan profil pribadi Anda."
+      >
+        <ErrorState
+          title="Gagal memuat profil akun"
+          description={
+            session.errorMessage ??
+            "Server profil tidak dapat dihubungi saat ini. Silakan coba muat ulang."
+          }
+          onRetry={() => void refreshAccountSession({ force: true })}
+        />
+      </AppShell>
+    )
   }
 
   return (
@@ -103,6 +245,19 @@ export function SettingsForm() {
             tone={statusNotice.tone}
             title={statusNotice.title}
             description={statusNotice.description}
+            action={
+              statusNotice.retryLogout ? (
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  disabled={loggingOut}
+                  onClick={() => void handleLogout()}
+                >
+                  {loggingOut ? "Mencoba keluar..." : "Coba keluar lagi"}
+                </Button>
+              ) : undefined
+            }
           />
         ) : null}
 
@@ -115,6 +270,15 @@ export function SettingsForm() {
               RuangSetara tidak mewajibkan informasi status disabilitas atau asal institusi untuk mengaktifkan aksesibilitas.
             </p>
           </div>
+
+          {session.profile?.email ? (
+            <div className="space-y-1">
+              <p className="text-xs font-semibold text-[#595959]">Email akun</p>
+              <p className="rounded-xl border border-[#e3dce7] bg-[#f9f7fa] px-3.5 py-2.5 text-sm font-medium text-[#333333]">
+                {session.profile.email}
+              </p>
+            </div>
+          ) : null}
 
           <InputField
             id="settings-display-name"
@@ -343,11 +507,33 @@ export function SettingsForm() {
         </Card>
 
         <div className="flex flex-wrap items-center gap-3">
-          <Button type="submit" variant="primary" size="lg">
-            Simpan Preferensi
+          <Button
+            type="submit"
+            variant="primary"
+            size="lg"
+            disabled={saving}
+            aria-busy={saving || undefined}
+          >
+            {saving ? "Menyimpan..." : "Simpan Preferensi"}
           </Button>
-          <Button type="button" variant="outline" size="lg" onClick={handleReset}>
+          <Button
+            type="button"
+            variant="outline"
+            size="lg"
+            disabled={saving}
+            onClick={() => void handleReset()}
+          >
             Kembalikan Bawaan
+          </Button>
+          <Button
+            type="button"
+            variant="ghost"
+            size="lg"
+            disabled={loggingOut}
+            onClick={() => void handleLogout()}
+            className="ml-auto text-[#b91c1c] hover:bg-[#fee2e2]"
+          >
+            {loggingOut ? "Keluar..." : "Keluar dari akun"}
           </Button>
         </div>
       </form>

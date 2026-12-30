@@ -2,15 +2,35 @@
 
 import Link from "next/link"
 import { useRouter } from "next/navigation"
-import { useState, useSyncExternalStore, type FormEvent } from "react"
+import {
+  useCallback,
+  useEffect,
+  useState,
+  useSyncExternalStore,
+  type FormEvent,
+} from "react"
 import { AppShell } from "@/components/layout/app-shell"
-import { Alert, Button, Dialog, EmptyState, InputField } from "@/components/ui"
+import {
+  Alert,
+  Button,
+  Dialog,
+  EmptyState,
+  ErrorState,
+  InputField,
+  LoadingState,
+  TextareaField,
+} from "@/components/ui"
+import { buildLoginRedirectHref } from "@/features/api/client"
 import {
   getPreferencesSnapshot,
   getServerPreferencesSnapshot,
   subscribePreferences,
 } from "@/features/auth/accessibility-preferences"
-import { FIXTURE_STUDIO_ASSETS } from "@/features/fixtures/non-private-samples"
+import {
+  getAccountSessionSnapshot,
+  getServerAccountSessionSnapshot,
+  subscribeAccountSession,
+} from "@/features/auth/account-session"
 import {
   DEFAULT_LEARNING_CONTEXT,
   LEARNING_CONTEXT_OPTIONS,
@@ -20,26 +40,102 @@ import {
   type LearningContextId,
 } from "@/features/live/contracts"
 import {
-  createPreviewMeeting,
-  getPreviewMeetingsSnapshot,
-  getServerPreviewMeetingsSnapshot,
-  isPreviewStorageDegraded,
-  subscribePreviewMeetings,
-} from "@/features/live/preview-meetings-store"
+  createMeeting,
+  formatMeetingScheduleLabel,
+  isUpcomingMeetingStatus,
+  listMeetings,
+  listRecentStudioAssets,
+  mapServerMeetingStatusLabel,
+  normalizeLearningContextId,
+  parsePlannedMinutesInput,
+  type DashboardStudioAssetItem,
+  type ServerMeeting,
+} from "@/features/live/meetings-api"
+
+function getStudioAssetVisualMeta(status: string): {
+  label: string
+  iconBg: string
+  iconSrc: string
+  badgeClass: string
+} {
+  if (status === "ready") {
+    return {
+      label: "Siap diputar",
+      iconBg: "bg-[#dcfce7]",
+      iconSrc: "/images/app/icon-play.svg",
+      badgeClass: "bg-[#dcfce7] text-[#15803d]",
+    }
+  }
+  if (status === "failed") {
+    return {
+      label: "Gagal",
+      iconBg: "bg-[#fee2e2]",
+      iconSrc: "/images/app/icon-alert.svg",
+      badgeClass: "bg-[#fee2e2] text-[#b91c1c]",
+    }
+  }
+  if (status === "deleting") {
+    return {
+      label: "Menghapus",
+      iconBg: "bg-[#f4f1f8]",
+      iconSrc: "/images/app/icon-loading.svg",
+      badgeClass: "bg-[#f4f1f8] text-[#52525b]",
+    }
+  }
+  if (status === "uploading") {
+    return {
+      label: "Mengunggah",
+      iconBg: "bg-[#fdfb95]",
+      iconSrc: "/images/app/icon-loading.svg",
+      badgeClass: "bg-[#dbeafe] text-[#1d4ed8]",
+    }
+  }
+  return {
+    label: status === "queued" ? "Antre" : "Diproses",
+    iconBg: "bg-[#fdfb95]",
+    iconSrc: "/images/app/icon-loading.svg",
+    badgeClass: "bg-[#dbeafe] text-[#1d4ed8]",
+  }
+}
+
+function formatStudioAssetNote(asset: DashboardStudioAssetItem): string {
+  const parts: string[] = []
+  if (asset.topic && asset.topic.trim()) {
+    parts.push(asset.topic.trim())
+  } else {
+    const ctx = getLearningContextMeta(normalizeLearningContextId(asset.context_id))
+    parts.push(ctx.shortLabel)
+  }
+  if (typeof asset.duration_ms === "number" && asset.duration_ms > 0) {
+    const minutes = Math.max(1, Math.round(asset.duration_ms / 60000))
+    parts.push(`${minutes} menit`)
+  } else if (asset.source_format) {
+    parts.push(asset.source_format.toUpperCase())
+  }
+  return parts.join(" · ")
+}
 
 export function DashboardView() {
   const router = useRouter()
+  const session = useSyncExternalStore(
+    subscribeAccountSession,
+    getAccountSessionSnapshot,
+    getServerAccountSessionSnapshot
+  )
   const prefs = useSyncExternalStore(
     subscribePreferences,
     getPreferencesSnapshot,
     getServerPreferencesSnapshot
   )
 
-  const meetings = useSyncExternalStore(
-    subscribePreviewMeetings,
-    getPreviewMeetingsSnapshot,
-    getServerPreviewMeetingsSnapshot
-  )
+  const [meetings, setMeetings] = useState<ServerMeeting[]>([])
+  const [meetingsLoading, setMeetingsLoading] = useState(true)
+  const [meetingsError, setMeetingsError] = useState<string | null>(null)
+
+  const [studioAssets, setStudioAssets] = useState<DashboardStudioAssetItem[]>([])
+  const [assetsLoading, setAssetsLoading] = useState(true)
+  const [assetsError, setAssetsError] = useState<string | null>(null)
+
   const [joinCode, setJoinCode] = useState("")
   const [joinError, setJoinError] = useState<string | null>(null)
 
@@ -48,11 +144,86 @@ export function DashboardView() {
   const [newContextId, setNewContextId] = useState<LearningContextId>(
     DEFAULT_LEARNING_CONTEXT
   )
+  const [newMinutes, setNewMinutes] = useState("")
+  const [newDescription, setNewDescription] = useState("")
   const [titleError, setTitleError] = useState<string | undefined>()
-  const [storageWarning, setStorageWarning] = useState(false)
+  const [minutesError, setMinutesError] = useState<string | undefined>()
+  const [descriptionError, setDescriptionError] = useState<string | undefined>()
+  const [createError, setCreateError] = useState<string | null>(null)
+  const [creating, setCreating] = useState(false)
 
-  const firstName =
-    (prefs.displayName || "Pengguna").trim().split(/\s+/)[0] || "Pengguna"
+  const [createdMeeting, setCreatedMeeting] = useState<ServerMeeting | null>(null)
+  const [copiedCreatedCode, setCopiedCreatedCode] = useState(false)
+
+  const applyMeetingsResult = useCallback(
+    (res: Awaited<ReturnType<typeof listMeetings>>) => {
+      if (!res.ok) {
+        if (res.status === 401 || res.code === "AUTH_REQUIRED") {
+          router.replace(buildLoginRedirectHref("/dashboard"))
+          return
+        }
+        setMeetingsError(res.message)
+        setMeetingsLoading(false)
+        return
+      }
+      setMeetings(res.data)
+      setMeetingsLoading(false)
+    },
+    [router]
+  )
+
+  const applyStudioAssetsResult = useCallback(
+    (res: Awaited<ReturnType<typeof listRecentStudioAssets>>) => {
+      if (!res.ok) {
+        if (res.status === 401 || res.code === "AUTH_REQUIRED") {
+          router.replace(buildLoginRedirectHref("/dashboard"))
+          return
+        }
+        setAssetsError(res.message)
+        setAssetsLoading(false)
+        return
+      }
+      setStudioAssets(res.data)
+      setAssetsLoading(false)
+    },
+    [router]
+  )
+
+  const loadMeetings = useCallback(async () => {
+    setMeetingsLoading(true)
+    setMeetingsError(null)
+    const res = await listMeetings()
+    applyMeetingsResult(res)
+  }, [applyMeetingsResult])
+
+  const loadStudioAssets = useCallback(async () => {
+    setAssetsLoading(true)
+    setAssetsError(null)
+    const res = await listRecentStudioAssets()
+    applyStudioAssetsResult(res)
+  }, [applyStudioAssetsResult])
+
+  useEffect(() => {
+    let active = true
+    void listMeetings().then((res) => {
+      if (active) applyMeetingsResult(res)
+    })
+    void listRecentStudioAssets().then((res) => {
+      if (active) applyStudioAssetsResult(res)
+    })
+    return () => {
+      active = false
+    }
+  }, [applyMeetingsResult, applyStudioAssetsResult])
+
+  const displayNameSource =
+    session.profile?.display_name || prefs.displayName || "Pengguna"
+  const firstName = displayNameSource.trim().split(/\s+/)[0] || "Pengguna"
+
+  const prioritizedMeetings = [
+    ...meetings.filter((item) => isUpcomingMeetingStatus(item.status)),
+    ...meetings.filter((item) => !isUpcomingMeetingStatus(item.status)),
+  ].slice(0, 3)
 
   function handleJoinSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
@@ -72,8 +243,21 @@ export function DashboardView() {
     router.push(`/join/${encodeURIComponent(normalized)}`)
   }
 
-  function handleCreateDraftMeeting(event: FormEvent<HTMLFormElement>) {
+  function resetCreateModal() {
+    setCreateOpen(false)
+    setTitleError(undefined)
+    setMinutesError(undefined)
+    setDescriptionError(undefined)
+    setCreateError(null)
+  }
+
+  async function handleCreateMeetingSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
+    setTitleError(undefined)
+    setMinutesError(undefined)
+    setDescriptionError(undefined)
+    setCreateError(null)
+
     const trimmed = newTitle.trim()
     if (!trimmed) {
       setTitleError("Judul pertemuan wajib diisi agar peserta mengenali topik sesi.")
@@ -84,19 +268,56 @@ export function DashboardView() {
       return
     }
 
-    createPreviewMeeting({
+    const parsedMinutes = parsePlannedMinutesInput(newMinutes)
+    if (!parsedMinutes.ok) {
+      setMinutesError(parsedMinutes.message)
+      return
+    }
+
+    const trimmedDescription = newDescription.trim()
+    if (trimmedDescription.length > 500) {
+      setDescriptionError("Deskripsi pertemuan maksimal 500 karakter.")
+      return
+    }
+
+    setCreating(true)
+    const res = await createMeeting({
       title: trimmed,
-      contextId: newContextId,
-      scheduleLabel: "Baru dibuat · Hari ini",
-      role: "Host",
-      status: "Berlangsung",
-      participantNote: "1/10 peserta · Siap dibuka",
+      context_id: newContextId,
+      planned_minutes: parsedMinutes.value,
+      description: trimmedDescription || null,
+      scheduled_at: null,
     })
-    setStorageWarning(isPreviewStorageDegraded())
+    setCreating(false)
+
+    if (!res.ok) {
+      if (res.status === 401 || res.code === "AUTH_REQUIRED") {
+        router.replace(buildLoginRedirectHref("/dashboard"))
+        return
+      }
+      setCreateError(res.message)
+      return
+    }
+
+    setMeetings((prev) => [res.data, ...prev])
+    setMeetingsError(null)
+    setCreatedMeeting(res.data)
+    setCopiedCreatedCode(false)
     setNewTitle("")
     setNewContextId(DEFAULT_LEARNING_CONTEXT)
-    setTitleError(undefined)
-    setCreateOpen(false)
+    setNewMinutes("")
+    setNewDescription("")
+    resetCreateModal()
+  }
+
+  async function handleCopyCreatedCode(code: string) {
+    try {
+      await navigator.clipboard.writeText(code)
+      setCopiedCreatedCode(true)
+      window.setTimeout(() => setCopiedCreatedCode(false), 2000)
+    } catch {
+      setCopiedCreatedCode(false)
+    }
   }
 
   return (
@@ -108,7 +329,10 @@ export function DashboardView() {
       actions={
         <button
           type="button"
-          onClick={() => setCreateOpen(true)}
+          onClick={() => {
+            setCreateError(null)
+            setCreateOpen(true)
+          }}
           className="inline-flex min-h-10 items-center gap-2 rounded-full bg-[#9312aa] px-4 text-[12px] font-semibold text-white shadow-[0_2px_4px_0_rgba(147,18,170,0.08),0_6px_16px_-2px_rgba(147,18,170,0.16)] transition-colors hover:bg-[#7b0e8f]"
         >
           {/* eslint-disable-next-line @next/next/no-img-element */}
@@ -135,6 +359,41 @@ export function DashboardView() {
           </p>
         </header>
 
+        {createdMeeting ? (
+          <div
+            role="status"
+            className="flex flex-wrap items-center justify-between gap-3 rounded-[18px] border border-[#bbf7d0] bg-[#f0fdf4] px-4 py-3.5 text-[#14532d]"
+          >
+            <div className="min-w-0 space-y-0.5">
+              <p className="text-[13px] font-bold">
+                Pertemuan &ldquo;{createdMeeting.title}&rdquo; berhasil dibuat
+              </p>
+              <p className="text-[12px] text-[#166534]">
+                Kode sesi resmi:{" "}
+                <code className="rounded bg-white px-1.5 py-0.5 font-bold text-[#14532d]">
+                  {createdMeeting.code}
+                </code>{" "}
+                · Bagikan kode ini ke peserta atau buka ruang persiapan.
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={() => void handleCopyCreatedCode(createdMeeting.code)}
+                className="inline-flex min-h-9 items-center rounded-full border border-[#86efac] bg-white px-3.5 text-[12px] font-semibold text-[#166534] transition-colors hover:bg-[#dcfce7]"
+              >
+                {copiedCreatedCode ? "Kode disalin" : "Salin kode"}
+              </button>
+              <Link
+                href={`/join/${encodeURIComponent(createdMeeting.code)}`}
+                className="inline-flex min-h-9 items-center rounded-full bg-[#9312aa] px-4 text-[12px] font-semibold text-white transition-colors hover:bg-[#7b0e8f]"
+              >
+                Buka Persiapan
+              </Link>
+            </div>
+          </div>
+        ) : null}
+
         {/* Dual Mode Cards matching Figma 525:1262 */}
         <section
           aria-label="Dua layanan utama RuangSetara"
@@ -158,7 +417,10 @@ export function DashboardView() {
               <div className="flex flex-wrap items-center gap-2.5">
                 <button
                   type="button"
-                  onClick={() => setCreateOpen(true)}
+                  onClick={() => {
+                    setCreateError(null)
+                    setCreateOpen(true)
+                  }}
                   className="inline-flex min-h-11 items-center justify-center rounded-full bg-[#9312aa] px-5 text-[13px] font-semibold text-white transition-colors hover:bg-[#7b0e8f]"
                 >
                   Mulai pertemuan
@@ -278,7 +540,15 @@ export function DashboardView() {
               </Link>
             </div>
 
-            {meetings.length === 0 ? (
+            {meetingsLoading ? (
+              <LoadingState label="Memuat jadwal pertemuan..." rows={3} />
+            ) : meetingsError ? (
+              <ErrorState
+                title="Gagal memuat jadwal pertemuan"
+                description={meetingsError}
+                onRetry={() => void loadMeetings()}
+              />
+            ) : prioritizedMeetings.length === 0 ? (
               <EmptyState
                 title="Belum ada pertemuan"
                 description="Buat pertemuan baru atau masukkan kode undangan untuk bergabung."
@@ -286,7 +556,10 @@ export function DashboardView() {
                   <Button
                     variant="primary"
                     size="sm"
-                    onClick={() => setCreateOpen(true)}
+                    onClick={() => {
+                      setCreateError(null)
+                      setCreateOpen(true)
+                    }}
                   >
                     Buat Pertemuan
                   </Button>
@@ -294,10 +567,17 @@ export function DashboardView() {
               />
             ) : (
               <div className="space-y-3">
-                {meetings.slice(0, 3).map((meeting) => {
-                  const ctx = getLearningContextMeta(meeting.contextId)
-                  const isEnded = meeting.status === "Selesai"
-                  const isActive = meeting.status === "Berlangsung"
+                {prioritizedMeetings.map((meeting) => {
+                  const ctx = getLearningContextMeta(meeting.context_id)
+                  const isActive = meeting.status === "active"
+                  const isUpcoming = isUpcomingMeetingStatus(meeting.status)
+                  const roleLabel = meeting.role === "host" ? "Host" : "Peserta"
+                  const scheduleLabel = formatMeetingScheduleLabel(
+                    meeting.scheduled_at,
+                    meeting.planned_minutes,
+                    meeting.created_at
+                  )
+
                   return (
                     <div
                       key={meeting.id}
@@ -307,12 +587,12 @@ export function DashboardView() {
                         aria-hidden="true"
                         className={[
                           "flex h-[34px] w-[34px] shrink-0 items-center justify-center rounded-[10px] text-[12px] font-bold",
-                          isEnded
-                            ? "bg-white text-[#6b6b76]"
-                            : "bg-[#f8dcff] text-[#6f0d82]",
+                          isUpcoming
+                            ? "bg-[#f8dcff] text-[#6f0d82]"
+                            : "bg-white text-[#6b6b76]",
                         ].join(" ")}
                       >
-                        {isEnded ? "R" : "L"}
+                        {isUpcoming ? "L" : "R"}
                       </span>
 
                       <div className="min-w-0 flex-1">
@@ -320,7 +600,7 @@ export function DashboardView() {
                           {meeting.title}
                         </p>
                         <p className="truncate text-[11px] text-[#6b6b76]">
-                          {meeting.scheduleLabel} · {meeting.role} · {ctx.shortLabel}
+                          {scheduleLabel} · {roleLabel} · {ctx.shortLabel}
                         </p>
                       </div>
 
@@ -331,16 +611,16 @@ export function DashboardView() {
                         >
                           Gabung
                         </Link>
-                      ) : !isEnded ? (
+                      ) : isUpcoming ? (
                         <Link
                           href={`/join/${encodeURIComponent(meeting.code)}`}
-                          className="inline-flex min-h-9 shrink-0 items-center rounded-full bg-white px-3.5 text-[11px] font-semibold text-[#6b6b76] transition-colors hover:text-[#9312aa]"
+                          className="inline-flex min-h-9 shrink-0 items-center rounded-full bg-white px-3.5 text-[11px] font-semibold text-[#52525b] transition-colors hover:text-[#9312aa]"
                         >
                           Persiapan
                         </Link>
                       ) : (
-                        <span className="inline-flex items-center rounded-full bg-white px-3 py-1.5 text-[11px] font-semibold text-[#6b6b76]">
-                          Selesai
+                        <span className="inline-flex items-center rounded-full bg-white px-3 py-1.5 text-[11px] font-semibold text-[#52525b]">
+                          {mapServerMeetingStatusLabel(meeting.status)}
                         </span>
                       )}
                     </div>
@@ -364,89 +644,79 @@ export function DashboardView() {
               </Link>
             </div>
 
-            <div className="space-y-3">
-              {FIXTURE_STUDIO_ASSETS.map((asset) => {
-                const isReady = asset.status === "Siap diputar"
-                const isFailed = asset.status === "Gagal"
-                const iconBg = isReady
-                  ? "bg-[#dcfce7]"
-                  : isFailed
-                    ? "bg-[#fee2e2]"
-                    : "bg-[#fdfb95]"
-                const iconSrc = isReady
-                  ? "/images/app/icon-play.svg"
-                  : isFailed
-                    ? "/images/app/icon-alert.svg"
-                    : "/images/app/icon-loading.svg"
-                const badgeClass = isReady
-                  ? "bg-[#dcfce7] text-[#15803d]"
-                  : isFailed
-                    ? "bg-[#fee2e2] text-[#b91c1c]"
-                    : "bg-[#dbeafe] text-[#1d4ed8]"
-
-                return (
+            {assetsLoading ? (
+              <LoadingState label="Memuat koleksi Studio..." rows={3} />
+            ) : assetsError ? (
+              <ErrorState
+                title="Gagal memuat materi terbaru"
+                description={assetsError}
+                onRetry={() => void loadStudioAssets()}
+              />
+            ) : studioAssets.length === 0 ? (
+              <EmptyState
+                title="Belum ada materi Studio"
+                description="Unggah video atau audio pembelajaran untuk membuat subtitle dan visual BISINDO pribadi."
+                action={
                   <Link
-                    key={asset.id}
                     href="/studio"
-                    className="flex items-center gap-3 rounded-[14px] bg-[#f7f7fa] px-3.5 py-3 transition-colors hover:bg-[#f2edf7]"
+                    className="inline-flex min-h-10 items-center justify-center rounded-full bg-[#9312aa] px-4 text-xs font-semibold text-white transition-colors hover:bg-[#7b0e8f]"
                   >
-                    <span
-                      aria-hidden="true"
-                      className={`flex h-[34px] w-[34px] shrink-0 items-center justify-center rounded-[10px] ${iconBg}`}
-                    >
-                      {/* eslint-disable-next-line @next/next/no-img-element */}
-                      <img
-                        src={iconSrc}
-                        alt=""
-                        width={16}
-                        height={16}
-                        className="h-4 w-4"
-                      />
-                    </span>
-
-                    <div className="min-w-0 flex-1">
-                      <p className="truncate text-[13px] font-semibold text-[#1e1e24]">
-                        {asset.title}
-                      </p>
-                      <p className="truncate text-[11px] text-[#6b6b76]">
-                        {asset.note}
-                      </p>
-                    </div>
-
-                    <span
-                      className={`inline-flex shrink-0 items-center rounded-full px-2.5 py-1 text-[11px] font-semibold ${badgeClass}`}
-                    >
-                      {asset.status === "Sedang diproses" ? "Diproses" : asset.status}
-                    </span>
+                    Buka Studio
                   </Link>
-                )
-              })}
-            </div>
+                }
+              />
+            ) : (
+              <div className="space-y-3">
+                {studioAssets.slice(0, 3).map((asset) => {
+                  const visual = getStudioAssetVisualMeta(asset.status)
+
+                  return (
+                    <Link
+                      key={asset.asset_id}
+                      href="/studio"
+                      className="flex items-center gap-3 rounded-[14px] bg-[#f7f7fa] px-3.5 py-3 transition-colors hover:bg-[#f2edf7]"
+                    >
+                      <span
+                        aria-hidden="true"
+                        className={`flex h-[34px] w-[34px] shrink-0 items-center justify-center rounded-[10px] ${visual.iconBg}`}
+                      >
+                        {/* eslint-disable-next-line @next/next/no-img-element */}
+                        <img
+                          src={visual.iconSrc}
+                          alt=""
+                          width={16}
+                          height={16}
+                          className="h-4 w-4"
+                        />
+                      </span>
+
+                      <div className="min-w-0 flex-1">
+                        <p className="truncate text-[13px] font-semibold text-[#1e1e24]">
+                          {asset.title}
+                        </p>
+                        <p className="truncate text-[11px] text-[#6b6b76]">
+                          {formatStudioAssetNote(asset)}
+                        </p>
+                      </div>
+
+                      <span
+                        className={`inline-flex shrink-0 items-center rounded-full px-2.5 py-1 text-[11px] font-semibold ${visual.badgeClass}`}
+                      >
+                        {visual.label}
+                      </span>
+                    </Link>
+                  )
+                })}
+              </div>
+            )}
           </div>
         </section>
-
-        {storageWarning ? (
-          <Alert
-            tone="warning"
-            title="Penyimpanan lokal browser penuh"
-            description="Sesi yang baru dibuat tetap tersimpan di tab ini selama halaman terbuka, tetapi belum tersimpan permanen ke localStorage browser."
-          />
-        ) : null}
-
-        <Alert
-          tone="info"
-          title="Mode pratinjau beranda"
-          description="Daftar jadwal dan materi di atas masih memakai data contoh sampai sinkronisasi server diaktifkan."
-        />
       </div>
 
-      {/* Create meeting modal with FR-13 context_id selector */}
+      {/* Create meeting modal wired to POST /api/v1/meetings */}
       <Dialog
         open={createOpen}
-        onClose={() => {
-          setCreateOpen(false)
-          setTitleError(undefined)
-        }}
+        onClose={resetCreateModal}
         title="Buat pertemuan baru"
         description="Pilih judul dan konteks materi sebelum sesi dimulai. Kapasitas maksimal 10 peserta termasuk host."
         footer={
@@ -454,10 +724,8 @@ export function DashboardView() {
             <Button
               variant="ghost"
               size="sm"
-              onClick={() => {
-                setCreateOpen(false)
-                setTitleError(undefined)
-              }}
+              disabled={creating}
+              onClick={resetCreateModal}
             >
               Batal
             </Button>
@@ -466,18 +734,27 @@ export function DashboardView() {
               form="form-buat-pertemuan-dashboard"
               variant="primary"
               size="sm"
+              disabled={creating}
             >
-              Simpan sesi
+              {creating ? "Menyimpan..." : "Simpan sesi"}
             </Button>
           </>
         }
       >
         <form
           id="form-buat-pertemuan-dashboard"
-          onSubmit={handleCreateDraftMeeting}
+          onSubmit={(event) => void handleCreateMeetingSubmit(event)}
           noValidate
           className="space-y-4"
         >
+          {createError ? (
+            <Alert
+              tone="error"
+              title="Gagal membuat pertemuan"
+              description={createError}
+            />
+          ) : null}
+
           <InputField
             id="modal-meeting-title"
             label="Judul pertemuan"
@@ -516,6 +793,35 @@ export function DashboardView() {
               Konteks bawaan adalah Umum dan tidak dapat diubah setelah sesi dimulai.
             </p>
           </div>
+
+          <InputField
+            id="modal-meeting-minutes"
+            label="Estimasi durasi (menit, opsional)"
+            type="number"
+            min={5}
+            max={240}
+            placeholder="Contoh: 45"
+            value={newMinutes}
+            onChange={(event) => {
+              setNewMinutes(event.target.value)
+              if (minutesError) setMinutesError(undefined)
+            }}
+            error={minutesError}
+            hint="Rentang 5 sampai 240 menit."
+          />
+
+          <TextareaField
+            id="modal-meeting-description"
+            label="Deskripsi singkat (opsional)"
+            placeholder="Catatan topik atau tujuan diskusi untuk peserta."
+            rows={2}
+            value={newDescription}
+            onChange={(event) => {
+              setNewDescription(event.target.value)
+              if (descriptionError) setDescriptionError(undefined)
+            }}
+            error={descriptionError}
+          />
         </form>
       </Dialog>
     </AppShell>
