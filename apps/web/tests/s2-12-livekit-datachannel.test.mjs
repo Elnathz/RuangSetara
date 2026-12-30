@@ -758,3 +758,533 @@ test("S2-12 LiveKitRoomController validates URLs, relays verified DataChannel pa
   assert.equal(lateConnectResult, false)
   assert.equal(pendingRoom.getStats().disconnectedCount >= 1, true)
 })
+
+test("S2-12 PR #42 review #1: holds old room_epoch packets and playback while needsSnapshotResync is active until snapshot satisfies newer epoch", () => {
+  const t0 = Date.parse("2027-01-03T02:00:00.000Z")
+  const session = createLiveDataChannelSession({ roomId: ROOM_ID, nowMs: t0 })
+
+  // Start on room_epoch 2
+  session.applySnapshot(
+    {
+      room_id: ROOM_ID,
+      bot_identity: BOT_ID,
+      server_now: "2027-01-03T02:00:00.000Z",
+      room_epoch: 2,
+      speaker_epoch: 5,
+      last_seq: 40,
+      active_speaker_id: SPEAKER_A,
+      status: "listening",
+      reason: null,
+      recent_segments: [],
+    },
+    t0
+  )
+
+  // Verified packet arrives with room_epoch 3 -> clears queues and activates needsSnapshotResync
+  const epoch3Signal = session.ingestPacket(
+    encodePacket({
+      schema_version: 1,
+      event_id: nextEventId(),
+      room_id: ROOM_ID,
+      room_epoch: 3,
+      speaker_epoch: 0,
+      seq: 1,
+      topic: "rs.heartbeat",
+      sent_at: "2027-01-03T02:00:01.000Z",
+      data: {
+        epoch: 3,
+        status: "idle",
+        active_speaker_id: null,
+        last_seq: null,
+      },
+    }),
+    BOT_ID,
+    t0 + 1000
+  )
+  assert.equal(epoch3Signal.accepted, false)
+  assert.equal(epoch3Signal.reason, "newer_room_epoch")
+  assert.equal(epoch3Signal.needsSnapshotResync, true)
+
+  // Before snapshot 3 arrives, old room_epoch 2 caption 41 and plan 42 arrive -> MUST be rejected
+  const staleCap41 = session.ingestPacket(
+    encodePacket({
+      schema_version: 1,
+      event_id: nextEventId(),
+      room_id: ROOM_ID,
+      room_epoch: 2,
+      speaker_epoch: 5,
+      seq: 41,
+      topic: "rs.caption.final",
+      sent_at: "2027-01-03T02:00:01.200Z",
+      data: {
+        segment_id: SEG_1,
+        seq: 41,
+        text_id: "Segmen lama epoch 2",
+        spoken_end_at: "2027-01-03T02:00:01.000Z",
+        speaker_id: SPEAKER_A,
+        speaker_epoch: 5,
+        mode: null,
+      },
+    }),
+    BOT_ID,
+    t0 + 1200
+  )
+  assert.equal(staleCap41.accepted, false)
+  assert.equal(staleCap41.reason, "awaiting_snapshot_resync")
+  assert.equal(staleCap41.needsSnapshotResync, true)
+
+  const stalePlan42 = session.ingestPacket(
+    encodePacket({
+      schema_version: 1,
+      event_id: nextEventId(),
+      room_id: ROOM_ID,
+      room_epoch: 2,
+      speaker_epoch: 5,
+      seq: 42,
+      topic: "rs.animation.plan",
+      sent_at: "2027-01-03T02:00:01.400Z",
+      data: {
+        segment_id: SEG_1,
+        rig_version: "rs-humanoid-v1",
+        library_version: "rs-lib-1",
+        starts_at: "2027-01-03T02:00:01.500Z",
+        expires_at: "2027-01-03T02:00:09.000Z",
+        cues: [
+          {
+            clip_id: "bisindo_halo",
+            at_ms: 0,
+            duration_ms: 900,
+            transition_ms: 0,
+          },
+        ],
+      },
+    }),
+    BOT_ID,
+    t0 + 1400
+  )
+  assert.equal(stalePlan42.accepted, false)
+  assert.equal(stalePlan42.reason, "awaiting_snapshot_resync")
+  assert.equal(session.getState().visualQueue.length, 0)
+  assert.equal(session.consumeNextQueuedSequence(t0 + 1500), null)
+
+  // Stale snapshot still at room_epoch 2 must NOT satisfy resync
+  const staleSnap = session.applySnapshot(
+    {
+      room_id: ROOM_ID,
+      bot_identity: BOT_ID,
+      server_now: "2027-01-03T02:00:01.600Z",
+      room_epoch: 2,
+      speaker_epoch: 5,
+      last_seq: 42,
+      active_speaker_id: SPEAKER_A,
+      status: "signing",
+      reason: null,
+      recent_segments: [],
+    },
+    t0 + 1600
+  )
+  assert.equal(staleSnap.needsSnapshotResync, true)
+  assert.equal(staleSnap.roomEpoch, 2)
+
+  // Fresh snapshot for room_epoch 3 satisfies resync and restores playback readiness
+  const freshSnap = session.applySnapshot(
+    {
+      room_id: ROOM_ID,
+      bot_identity: BOT_ID,
+      server_now: "2027-01-03T02:00:02.000Z",
+      room_epoch: 3,
+      speaker_epoch: 1,
+      last_seq: 1,
+      active_speaker_id: SPEAKER_B,
+      status: "listening",
+      reason: null,
+      recent_segments: [],
+    },
+    t0 + 2000
+  )
+  assert.equal(freshSnap.needsSnapshotResync, false)
+  assert.equal(freshSnap.roomEpoch, 3)
+  assert.equal(freshSnap.speakerEpoch, 1)
+  assert.equal(freshSnap.activeSpeakerId, SPEAKER_B)
+})
+
+test("S2-12 PR #42 review #2: speaker switch via snapshot (even with empty recent_segments) clears queue/activeSequence/activeSegmentId, prevents old caption timeout from clobbering new speaker, and filters historical plans", () => {
+  const t0 = Date.parse("2027-01-03T02:00:00.000Z")
+  const session = createLiveDataChannelSession({ roomId: ROOM_ID, nowMs: t0 })
+
+  session.applySnapshot(
+    {
+      room_id: ROOM_ID,
+      bot_identity: BOT_ID,
+      server_now: "2027-01-03T02:00:00.000Z",
+      room_epoch: 2,
+      speaker_epoch: 7,
+      last_seq: 10,
+      active_speaker_id: SPEAKER_A,
+      status: "listening",
+      reason: null,
+      recent_segments: [],
+    },
+    t0
+  )
+
+  // Speaker A (epoch 7) emits caption + queued visual cue AND a second pending (mode: null) caption
+  session.ingestPacket(
+    encodePacket({
+      schema_version: 1,
+      event_id: nextEventId(),
+      room_id: ROOM_ID,
+      room_epoch: 2,
+      speaker_epoch: 7,
+      seq: 11,
+      topic: "rs.caption.final",
+      sent_at: "2027-01-03T02:00:01.000Z",
+      data: {
+        segment_id: SEG_1,
+        seq: 11,
+        text_id: "Kalimat pertama pembicara A",
+        spoken_end_at: "2027-01-03T02:00:01.000Z",
+        speaker_id: SPEAKER_A,
+        speaker_epoch: 7,
+        mode: null,
+      },
+    }),
+    BOT_ID,
+    t0 + 1000
+  )
+  session.ingestPacket(
+    encodePacket({
+      schema_version: 1,
+      event_id: nextEventId(),
+      room_id: ROOM_ID,
+      room_epoch: 2,
+      speaker_epoch: 7,
+      seq: 12,
+      topic: "rs.animation.plan",
+      sent_at: "2027-01-03T02:00:01.200Z",
+      data: {
+        segment_id: SEG_1,
+        rig_version: "rs-humanoid-v1",
+        library_version: "rs-lib-1",
+        starts_at: "2027-01-03T02:00:01.500Z",
+        expires_at: "2027-01-03T02:00:09.000Z",
+        cues: [
+          {
+            clip_id: "bisindo_halo",
+            at_ms: 0,
+            duration_ms: 900,
+            transition_ms: 0,
+          },
+        ],
+      },
+    }),
+    BOT_ID,
+    t0 + 1200
+  )
+  session.ingestPacket(
+    encodePacket({
+      schema_version: 1,
+      event_id: nextEventId(),
+      room_id: ROOM_ID,
+      room_epoch: 2,
+      speaker_epoch: 7,
+      seq: 13,
+      topic: "rs.caption.final",
+      sent_at: "2027-01-03T02:00:01.500Z",
+      data: {
+        segment_id: SEG_2,
+        seq: 13,
+        text_id: "Kalimat kedua pembicara A menunggu isyarat",
+        spoken_end_at: "2027-01-03T02:00:01.500Z",
+        speaker_id: SPEAKER_A,
+        speaker_epoch: 7,
+        mode: null,
+      },
+    }),
+    BOT_ID,
+    t0 + 1500
+  )
+  assert.equal(session.getState().visualQueue.length, 1)
+
+  // Snapshot advances to Speaker B (speaker_epoch 8) with empty recent_segments
+  const switched = session.applySnapshot(
+    {
+      room_id: ROOM_ID,
+      bot_identity: BOT_ID,
+      server_now: "2027-01-03T02:00:02.000Z",
+      room_epoch: 2,
+      speaker_epoch: 8,
+      last_seq: 14,
+      active_speaker_id: SPEAKER_B,
+      status: "listening",
+      reason: null,
+      recent_segments: [],
+    },
+    t0 + 2000
+  )
+  assert.equal(switched.speakerEpoch, 8)
+  assert.equal(switched.visualQueue.length, 0)
+  assert.equal(switched.activeSequence, null)
+  assert.equal(switched.activeSegmentId, null)
+  assert.equal(session.consumeNextQueuedSequence(t0 + 2100), null)
+
+  // Keep bot alive with valid speaker_epoch 8 heartbeat before 8s timeout of Speaker A's SEG_2
+  session.ingestPacket(
+    encodePacket({
+      schema_version: 1,
+      event_id: nextEventId(),
+      room_id: ROOM_ID,
+      room_epoch: 2,
+      speaker_epoch: 8,
+      seq: 15,
+      topic: "rs.heartbeat",
+      sent_at: "2027-01-03T02:00:07.000Z",
+      data: {
+        epoch: 2,
+        status: "listening",
+        active_speaker_id: SPEAKER_B,
+        last_seq: 14,
+      },
+    }),
+    BOT_ID,
+    t0 + 7000
+  )
+
+  // At t0 + 10000ms (> 8s after SEG_2 spoken_end_at), tick() closes old SEG_2 WITHOUT changing Speaker B's listening status
+  const afterTick = session.tick(t0 + 10000)
+  assert.equal(afterTick.timedOutSegmentIds.includes(SEG_2), true)
+  assert.equal(afterTick.state.status, "listening")
+  assert.equal(afterTick.state.reason, null)
+  assert.equal(afterTick.state.activeSpeakerId, SPEAKER_B)
+
+  // Also test snapshot with historical recent_segments from older speaker_epoch 7 while current is speaker_epoch 9
+  const withHistorical = session.applySnapshot(
+    {
+      room_id: ROOM_ID,
+      bot_identity: BOT_ID,
+      server_now: "2027-01-03T02:00:11.000Z",
+      room_epoch: 2,
+      speaker_epoch: 9,
+      last_seq: 20,
+      active_speaker_id: SPEAKER_B,
+      status: "listening",
+      reason: null,
+      recent_segments: [
+        {
+          segment_id: SEG_3,
+          seq: 18,
+          text_id: "Segmen historis pembicara lama",
+          spoken_end_at: "2027-01-03T02:00:10.500Z",
+          speaker_id: SPEAKER_A,
+          speaker_epoch: 7,
+          mode: "supported",
+          animation_plan: {
+            segment_id: SEG_3,
+            rig_version: "rs-humanoid-v1",
+            library_version: "rs-lib-1",
+            starts_at: "2027-01-03T02:00:10.700Z",
+            expires_at: "2027-01-03T02:00:18.500Z",
+            cues: [
+              {
+                clip_id: "bisindo_halo",
+                at_ms: 0,
+                duration_ms: 900,
+                transition_ms: 0,
+              },
+            ],
+          },
+        },
+      ],
+    },
+    t0 + 11000
+  )
+  assert.equal(withHistorical.visualQueue.length, 0)
+  assert.equal(withHistorical.activeSegmentId, null)
+  assert.equal(session.consumeNextQueuedSequence(t0 + 11100), null)
+})
+
+test("S2-12 PR #42 review #3: rejects stale speaker_epoch across all topics including rs.heartbeat with higher seq", () => {
+  const t0 = Date.parse("2027-01-03T02:00:00.000Z")
+  const session = createLiveDataChannelSession({ roomId: ROOM_ID, nowMs: t0 })
+
+  session.applySnapshot(
+    {
+      room_id: ROOM_ID,
+      bot_identity: BOT_ID,
+      server_now: "2027-01-03T02:00:00.000Z",
+      room_epoch: 2,
+      speaker_epoch: 8,
+      last_seq: 20,
+      active_speaker_id: SPEAKER_B,
+      status: "listening",
+      reason: null,
+      recent_segments: [],
+    },
+    t0
+  )
+
+  // Stale heartbeat from speaker_epoch 7 with HIGHER seq 21 must be rejected and NEVER replace SPEAKER_B
+  const staleHb = session.ingestPacket(
+    encodePacket({
+      schema_version: 1,
+      event_id: nextEventId(),
+      room_id: ROOM_ID,
+      room_epoch: 2,
+      speaker_epoch: 7,
+      seq: 21,
+      topic: "rs.heartbeat",
+      sent_at: "2027-01-03T02:00:02.000Z",
+      data: {
+        epoch: 2,
+        status: "listening",
+        active_speaker_id: SPEAKER_A,
+        last_seq: 20,
+      },
+    }),
+    BOT_ID,
+    t0 + 2000
+  )
+  assert.equal(staleHb.accepted, false)
+  assert.equal(staleHb.reason, "stale_speaker_epoch")
+  assert.equal(staleHb.state.speakerEpoch, 8)
+  assert.equal(staleHb.state.activeSpeakerId, SPEAKER_B)
+  assert.equal(staleHb.state.lastSeq, 20)
+
+  // Stale rs.status from speaker_epoch 7 with higher seq 22 must also be rejected
+  const staleStatus = session.ingestPacket(
+    encodePacket({
+      schema_version: 1,
+      event_id: nextEventId(),
+      room_id: ROOM_ID,
+      room_epoch: 2,
+      speaker_epoch: 7,
+      seq: 22,
+      topic: "rs.status",
+      sent_at: "2027-01-03T02:00:02.500Z",
+      data: {
+        epoch: 2,
+        status: "text_only",
+        reason: "no_supported_sign",
+        segment_id: null,
+        speaker_id: SPEAKER_A,
+      },
+    }),
+    BOT_ID,
+    t0 + 2500
+  )
+  assert.equal(staleStatus.accepted, false)
+  assert.equal(staleStatus.reason, "stale_speaker_epoch")
+  assert.equal(staleStatus.state.status, "listening")
+  assert.equal(staleStatus.state.activeSpeakerId, SPEAKER_B)
+})
+
+test("S2-12 PR #42 review #4: tick() dropping an unstarted queued plan at the 8s deadline transitions status to text_only/late_segment matching consume()", () => {
+  const t0 = Date.parse("2027-01-03T02:00:00.000Z")
+  const session = createLiveDataChannelSession({ roomId: ROOM_ID, nowMs: t0 })
+
+  session.applySnapshot(
+    {
+      room_id: ROOM_ID,
+      bot_identity: BOT_ID,
+      server_now: "2027-01-03T02:00:00.000Z",
+      room_epoch: 2,
+      speaker_epoch: 3,
+      last_seq: 1,
+      active_speaker_id: SPEAKER_A,
+      status: "listening",
+      reason: null,
+      recent_segments: [],
+    },
+    t0
+  )
+
+  session.ingestPacket(
+    encodePacket({
+      schema_version: 1,
+      event_id: nextEventId(),
+      room_id: ROOM_ID,
+      room_epoch: 2,
+      speaker_epoch: 3,
+      seq: 2,
+      topic: "rs.caption.final",
+      sent_at: "2027-01-03T02:00:00.500Z",
+      data: {
+        segment_id: SEG_1,
+        seq: 2,
+        text_id: "Perhatikan proses menyublim",
+        spoken_end_at: "2027-01-03T02:00:00.000Z",
+        speaker_id: SPEAKER_A,
+        speaker_epoch: 3,
+        mode: null,
+      },
+    }),
+    BOT_ID,
+    t0 + 500
+  )
+  const planRes = session.ingestPacket(
+    encodePacket({
+      schema_version: 1,
+      event_id: nextEventId(),
+      room_id: ROOM_ID,
+      room_epoch: 2,
+      speaker_epoch: 3,
+      seq: 3,
+      topic: "rs.animation.plan",
+      sent_at: "2027-01-03T02:00:01.000Z",
+      data: {
+        segment_id: SEG_1,
+        rig_version: "rs-humanoid-v1",
+        library_version: "rs-lib-1",
+        starts_at: "2027-01-03T02:00:01.100Z",
+        expires_at: "2027-01-03T02:00:08.000Z",
+        cues: [
+          {
+            clip_id: "bisindo_halo",
+            at_ms: 0,
+            duration_ms: 1500,
+            transition_ms: 0,
+          },
+        ],
+      },
+    }),
+    BOT_ID,
+    t0 + 1000
+  )
+  assert.equal(planRes.accepted, true)
+  assert.equal(planRes.state.status, "signing")
+  assert.equal(planRes.state.visualQueue.length, 1)
+  assert.equal(planRes.state.activeSequence, null)
+
+  // Keep bot alive at t0 + 5000ms so watchdog does not interfere
+  session.ingestPacket(
+    encodePacket({
+      schema_version: 1,
+      event_id: nextEventId(),
+      room_id: ROOM_ID,
+      room_epoch: 2,
+      speaker_epoch: 3,
+      seq: 4,
+      topic: "rs.heartbeat",
+      sent_at: "2027-01-03T02:00:05.000Z",
+      data: {
+        epoch: 2,
+        status: "listening",
+        active_speaker_id: SPEAKER_A,
+        last_seq: 3,
+      },
+    }),
+    BOT_ID,
+    t0 + 5000
+  )
+
+  // At exact 8s deadline (t0 + 8000ms), tick() drops the unstarted queued plan AND transitions status to text_only/late_segment
+  const tickRes = session.tick(t0 + 8000)
+  assert.equal(tickRes.changed, true)
+  assert.equal(tickRes.timedOutSegmentIds.includes(SEG_1), true)
+  assert.equal(tickRes.state.visualQueue.length, 0)
+  assert.equal(tickRes.state.status, "text_only")
+  assert.equal(tickRes.state.reason, "late_segment")
+  assert.equal(tickRes.state.captions[0].mode, "text_only")
+  assert.equal(tickRes.state.captions[0].reason, "late_segment")
+  assert.equal(tickRes.state.captions[0].closedByTimeout, true)
+})

@@ -232,6 +232,7 @@ export interface LiveIngestResult {
     | "room_mismatch"
     | "older_room_epoch"
     | "newer_room_epoch"
+    | "awaiting_snapshot_resync"
     | "duplicate_event"
     | "stale_seq"
     | "stale_speaker_epoch"
@@ -698,6 +699,7 @@ export function createLiveDataChannelSession(params: {
   let botHasRespondedOnEpoch = false
   let watchdogExpired = false
   let needsSnapshotResync = false
+  let pendingResyncRoomEpoch: number | null = null
   let epochStartedAtMs = params.nowMs ?? Date.now()
   let lastBotPacketAtMs: number | null = null
 
@@ -743,9 +745,40 @@ export function createLiveDataChannelSession(params: {
   function cancelVisualsForSpeakerSwitch(): void {
     visualQueue = []
     activeSequence = null
+    activeSegmentId = null
   }
 
-  function upsertCaption(record: LiveCaptionRecord): void {
+  function markSegmentLateTextOnly(segmentId: string): boolean {
+    const seg = captionsById.get(segmentId)
+    if (!seg) return false
+    const wasAlreadyLate =
+      seg.mode === "text_only" &&
+      seg.reason === "late_segment" &&
+      seg.closedByTimeout
+    seg.mode = "text_only"
+    seg.reason = "late_segment"
+    seg.closedByTimeout = true
+    closedByTimeoutIds.add(segmentId)
+
+    let transitionedStatus = false
+    if (seg.speakerEpoch === speakerEpoch && activeSegmentId === segmentId) {
+      if (status !== "text_only" || reason !== "late_segment") {
+        status = "text_only"
+        reason = "late_segment"
+        transitionedStatus = true
+      }
+      if (activeSequence?.id === segmentId) {
+        activeSequence = null
+        transitionedStatus = true
+      }
+    }
+    return !wasAlreadyLate || transitionedStatus
+  }
+
+  function upsertCaption(
+    record: LiveCaptionRecord,
+    setAsActive = record.speakerEpoch >= speakerEpoch
+  ): void {
     const existingIdx = captions.findIndex(
       (item) => item.segmentId === record.segmentId
     )
@@ -762,7 +795,9 @@ export function createLiveDataChannelSession(params: {
       }
     }
     captionsById.set(record.segmentId, record)
-    activeSegmentId = record.segmentId
+    if (setAsActive) {
+      activeSegmentId = record.segmentId
+    }
   }
 
   function enqueueVisualPlan(
@@ -858,8 +893,12 @@ export function createLiveDataChannelSession(params: {
       return getState()
     }
 
-    // Ignore stale snapshot from older room_epoch
-    if (snapshot.room_epoch < roomEpoch) {
+    // Ignore stale snapshot from older room_epoch (including while waiting for a newer resync epoch)
+    const minRequiredRoomEpoch =
+      pendingResyncRoomEpoch !== null
+        ? Math.max(roomEpoch, pendingResyncRoomEpoch)
+        : roomEpoch
+    if (snapshot.room_epoch < minRequiredRoomEpoch) {
       return getState()
     }
 
@@ -885,10 +924,16 @@ export function createLiveDataChannelSession(params: {
     }
 
     botIdentity = snapshot.bot_identity ? snapshot.bot_identity.trim() : null
-    speakerEpoch = Math.max(
+    const nextSpeakerEpoch = Math.max(
       epochChanged ? 0 : speakerEpoch,
       snapshot.speaker_epoch
     )
+    const speakerEpochAdvanced =
+      !epochChanged && nextSpeakerEpoch > speakerEpoch
+    if (speakerEpochAdvanced) {
+      cancelVisualsForSpeakerSwitch()
+    }
+    speakerEpoch = nextSpeakerEpoch
     if (snapshot.last_seq !== null) {
       lastSeq =
         lastSeq === null
@@ -899,6 +944,7 @@ export function createLiveDataChannelSession(params: {
     status = snapshot.status
     reason = normalizeReason(snapshot.reason)
     needsSnapshotResync = false
+    pendingResyncRoomEpoch = null
 
     if (!botIdentity) {
       botHasRespondedOnEpoch = false
@@ -918,6 +964,7 @@ export function createLiveDataChannelSession(params: {
         ? spokenMs
         : estimatedServerNow
       const waitDeadlineMs = safeSpokenMs + LIVE_CAPTION_WAIT_TIMEOUT_MS
+      const isCurrentSpeakerEpoch = seg.speaker_epoch >= speakerEpoch
       const alreadyTimedOut =
         seg.mode === null && estimatedServerNow >= waitDeadlineMs
 
@@ -935,17 +982,18 @@ export function createLiveDataChannelSession(params: {
         reason: alreadyTimedOut ? "late_segment" : null,
         closedByTimeout: alreadyTimedOut,
       }
-      upsertCaption(record)
+      upsertCaption(record, isCurrentSpeakerEpoch)
       if (alreadyTimedOut) {
         closedByTimeoutIds.add(record.segmentId)
-        if (activeSegmentId === record.segmentId) {
+        if (isCurrentSpeakerEpoch && activeSegmentId === record.segmentId) {
           status = "text_only"
           reason = "late_segment"
         }
         continue
       }
 
-      if (seg.animation_plan) {
+      // Filter historical visual plans: never enqueue animation plans from older speaker_epoch
+      if (seg.animation_plan && isCurrentSpeakerEpoch) {
         const queued = enqueueVisualPlan(
           seg.animation_plan,
           {
@@ -962,7 +1010,7 @@ export function createLiveDataChannelSession(params: {
             queued.reason === "expired_plan"
               ? "late_segment"
               : "no_supported_sign"
-          upsertCaption(record)
+          upsertCaption(record, true)
           status = "text_only"
           reason = record.reason
         }
@@ -1036,13 +1084,29 @@ export function createLiveDataChannelSession(params: {
       }
     }
 
-    // Newer room_epoch from verified bot: clear old queue and trigger snapshot resync first
+    // Newer room_epoch from verified bot: clear old queue and hold playback until snapshot satisfies the latest epoch
     if (packet.room_epoch > roomEpoch) {
       clearEpochQueues(nowMs)
       needsSnapshotResync = true
+      pendingResyncRoomEpoch = Math.max(
+        pendingResyncRoomEpoch ?? 0,
+        packet.room_epoch
+      )
       return {
         accepted: false,
         reason: "newer_room_epoch",
+        needsSnapshotResync: true,
+        speakerSwitched: false,
+        watchdogReset: false,
+        state: getState(),
+      }
+    }
+
+    // Hold old-epoch packets while waiting for snapshot resync to reach pendingResyncRoomEpoch
+    if (needsSnapshotResync) {
+      return {
+        accepted: false,
+        reason: "awaiting_snapshot_resync",
         needsSnapshotResync: true,
         speakerSwitched: false,
         watchdogReset: false,
@@ -1079,21 +1143,16 @@ export function createLiveDataChannelSession(params: {
       }
     }
 
-    // Advance speaker_epoch if packet introduces a newer speaker on same room_epoch
+    // Reject stale speaker_epoch across ALL topics (including rs.heartbeat and rs.status) per live-v1
     let speakerSwitched = false
     if (packet.speaker_epoch < speakerEpoch) {
-      if (
-        packet.topic === "rs.caption.final" ||
-        packet.topic === "rs.animation.plan"
-      ) {
-        return {
-          accepted: false,
-          reason: "stale_speaker_epoch",
-          needsSnapshotResync,
-          speakerSwitched: false,
-          watchdogReset: true,
-          state: getState(),
-        }
+      return {
+        accepted: false,
+        reason: "stale_speaker_epoch",
+        needsSnapshotResync,
+        speakerSwitched: false,
+        watchdogReset: true,
+        state: getState(),
       }
     } else if (packet.speaker_epoch > speakerEpoch) {
       speakerEpoch = packet.speaker_epoch
@@ -1311,31 +1370,36 @@ export function createLiveDataChannelSession(params: {
         !seg.closedByTimeout &&
         estimatedServerNow >= seg.waitDeadlineMs
       ) {
-        seg.mode = "text_only"
-        seg.reason = "late_segment"
-        seg.closedByTimeout = true
-        closedByTimeoutIds.add(seg.segmentId)
+        markSegmentLateTextOnly(seg.segmentId)
         timedOutSegmentIds.push(seg.segmentId)
         changed = true
-
-        if (activeSegmentId === seg.segmentId) {
-          status = "text_only"
-          reason = "late_segment"
-          if (activeSequence?.id === seg.segmentId) {
-            activeSequence = null
-          }
-        }
       }
     }
 
-    // 2. Drop unstarted queued plans whose start deadline has already passed
-    const prevQueueLen = visualQueue.length
-    visualQueue = visualQueue.filter((item) => {
+    // 2. Drop unstarted queued plans whose start deadline has already passed, matching consume() text_only/late_segment transition
+    const survivingQueue: LiveQueuedVisualPlan[] = []
+    for (const item of visualQueue) {
       const deadline = resolveLiveStartDeadlineMs(item.sequence)
-      return deadline === null || estimatedServerNow < deadline
-    })
-    if (visualQueue.length !== prevQueueLen) {
-      changed = true
+      if (deadline !== null && estimatedServerNow >= deadline) {
+        markSegmentLateTextOnly(item.segmentId)
+        if (!timedOutSegmentIds.includes(item.segmentId)) {
+          timedOutSegmentIds.push(item.segmentId)
+        }
+        changed = true
+      } else {
+        survivingQueue.push(item)
+      }
+    }
+    visualQueue = survivingQueue
+
+    if (
+      changed &&
+      status === "signing" &&
+      activeSequence === null &&
+      visualQueue.length === 0
+    ) {
+      status = "text_only"
+      reason = "late_segment"
     }
 
     // 3. Check 6-second bot heartbeat watchdog (after first verified packet)
@@ -1374,22 +1438,22 @@ export function createLiveDataChannelSession(params: {
   function consumeNextQueuedSequence(
     nowMs = Date.now()
   ): LiveQueuedVisualPlan | null {
+    // Hold playback until snapshot resync satisfies the latest room_epoch
+    if (needsSnapshotResync) {
+      return null
+    }
     const estimatedServerNow = estimateServerNowMs(serverClockOffsetMs, nowMs)
     while (visualQueue.length > 0) {
       const next = visualQueue.shift()!
+      if (
+        typeof next.sequence.speaker_epoch === "number" &&
+        next.sequence.speaker_epoch < speakerEpoch
+      ) {
+        continue
+      }
       const deadline = resolveLiveStartDeadlineMs(next.sequence)
       if (deadline !== null && estimatedServerNow >= deadline) {
-        const seg = captionsById.get(next.segmentId)
-        if (seg) {
-          seg.mode = "text_only"
-          seg.reason = "late_segment"
-          seg.closedByTimeout = true
-          closedByTimeoutIds.add(seg.segmentId)
-          if (activeSegmentId === seg.segmentId) {
-            status = "text_only"
-            reason = "late_segment"
-          }
-        }
+        markSegmentLateTextOnly(next.segmentId)
         continue
       }
       activeSequence = next.sequence
