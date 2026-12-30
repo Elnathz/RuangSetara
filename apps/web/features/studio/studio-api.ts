@@ -19,6 +19,7 @@ import {
   type StudioManifest,
   type StudioMediaFormat,
 } from "./contracts"
+import { normalizeStudioManifest } from "./studio-player-sync"
 
 export type StudioApiErrorCode =
   | "AUTH_REQUIRED"
@@ -871,14 +872,23 @@ export async function retryStudioAsset(
 
 export async function fetchStudioManifest(
   id: string,
-  options?: { signal?: AbortSignal; fetchImpl?: typeof fetch }
+  options?: { signal?: AbortSignal; fetchImpl?: typeof fetch; version?: number }
 ): Promise<StudioApiResult<StudioManifest>> {
-  return studioApiRequest<StudioManifest>(
-    `/api/v1/studio/assets/${encodeURIComponent(id)}/manifest`,
+  const versionSuffix =
+    typeof options?.version === "number" && Number.isInteger(options.version) && options.version > 0
+      ? `?version=${options.version}`
+      : ""
+  const res = await studioApiRequest<StudioManifest>(
+    `/api/v1/studio/assets/${encodeURIComponent(id)}/manifest${versionSuffix}`,
     {
       method: "GET",
       signal: options?.signal,
       fetchImpl: options?.fetchImpl,
     }
   )
+  if (!res.ok) return res
+  return {
+    ...res,
+    data: normalizeStudioManifest(res.data),
+  }
 }
