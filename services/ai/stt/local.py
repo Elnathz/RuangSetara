@@ -15,6 +15,7 @@ import webrtcvad
 from livekit import rtc
 
 from live.segmenter import FRAME_BYTES, MAX_SEGMENT_BYTES, LiveSegmenter, Segment
+from stt.persistent import PersistentWhisper
 
 ROOT = Path(__file__).resolve().parent.parent.parent.parent
 
@@ -63,12 +64,34 @@ class SpeechWorker:
     def __init__(self):
         self._slot = asyncio.Lock()
         self._studio_slot = asyncio.Lock()
+        self._session: PersistentWhisper | None = None
 
     @asynccontextmanager
     async def live_session(self):
         """Finish any current Studio segment, then reserve the room until exit."""
         async with self._studio_slot:
-            yield self.live
+            executable = os.getenv("RS_WHISPER_WORKER")
+            if not executable:
+                yield self.live
+                return
+            session = PersistentWhisper(executable, WHISPER / "ggml-small-id-q8_0.bin")
+            try:
+                async with self._slot:
+                    await session.start()
+                    self._session = session
+
+                async def recognize(pcm: bytes) -> str | None:
+                    async with self._slot:
+                        if self._session is not session:
+                            raise RuntimeError("Live session ended")
+                        if not await asyncio.to_thread(has_speech, pcm):
+                            return None
+                        return await session.transcribe(pcm)
+
+                yield recognize
+            finally:
+                self._session = None
+                await session.close()
 
     async def live(self, pcm: bytes) -> str | None:
         return await self._recognize(pcm, WEIGHTS)
@@ -79,6 +102,8 @@ class SpeechWorker:
 
     async def _recognize(self, pcm: bytes, weights: Path) -> str | None:
         async with self._slot:
+            if self._session is not None:
+                raise RuntimeError("Use the active Live session callback")
             if not await asyncio.to_thread(has_speech, pcm):
                 return None
             return await transcribe(pcm, weights=weights)
