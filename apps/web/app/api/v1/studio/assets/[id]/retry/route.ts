@@ -9,6 +9,7 @@ import { mutationRateLimiter } from "@/lib/server/rate-limit"
 import {
   mapStudioRetryRpcError,
   parseRetryIdempotencyKey,
+  verifyStudioSourceOnDisk,
 } from "@/lib/server/studio-queue"
 import {
   SupabaseConfigError,
@@ -83,6 +84,47 @@ export async function POST(
     }
 
     await ensureUserProfile(supabase, user)
+
+    // Verify actual source file availability on the private media volume before
+    // accepting retry (packages/contracts/studio-v1.md:18).
+    const { data: assetRow, error: assetLookupError } = await supabase
+      .from("studio_assets")
+      .select("id, source_key, status, source_verified_at")
+      .eq("id", id)
+      .eq("owner_id", user.id)
+      .is("deleted_at", null)
+      .maybeSingle<{
+        id: string
+        source_key: string | null
+        status: string
+        source_verified_at: string | null
+      }>()
+
+    if (assetLookupError) {
+      return apiError(
+        "INTERNAL_ERROR",
+        "Gagal memeriksa ketersediaan sumber materi Studio.",
+        { status: 500, retryable: true, requestId }
+      )
+    }
+
+    if (!assetRow || assetRow.status === "deleting") {
+      return apiError("RESOURCE_NOT_FOUND", "Materi Studio tidak ditemukan.", {
+        status: 404,
+        requestId,
+      })
+    }
+
+    if (assetRow.status === "failed" && assetRow.source_verified_at !== null) {
+      const sourceCheck = await verifyStudioSourceOnDisk(assetRow.source_key)
+      if (!sourceCheck.ok) {
+        return apiError(
+          "CONFLICT",
+          "Berkas sumber materi sudah tidak tersedia di penyimpanan. Unggah ulang berkas baru.",
+          { status: 409, retryable: false, requestId }
+        )
+      }
+    }
 
     const { data: rows, error: rpcError } = await supabase
       .rpc("retry_studio_asset", {

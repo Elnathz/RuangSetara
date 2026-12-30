@@ -14,6 +14,24 @@
 ALTER TABLE public.studio_assets
   ADD COLUMN IF NOT EXISTS capacity_released_at timestamptz;
 
+ALTER TABLE public.studio_jobs
+  ADD COLUMN IF NOT EXISTS claim_token uuid;
+
+-- Upgrade backfill for pre-000006 rows whose disk reservation was already released
+-- by 20261229000004 (expired unverified uploads or uploading assets soft-deleted before 000006).
+-- Because 000004 soft_delete_studio_asset clears source_verified_at even for previously verified assets,
+-- restrict backfill to assets that were never verified/enqueued (no duration_ms, no result, no jobs).
+UPDATE public.studio_assets a
+SET capacity_released_at = coalesce(a.deleted_at, a.updated_at, now())
+WHERE a.capacity_released_at IS NULL
+  AND a.source_verified_at IS NULL
+  AND a.status IN ('failed', 'deleting')
+  AND a.duration_ms IS NULL
+  AND a.current_result_id IS NULL
+  AND NOT EXISTS (
+    SELECT 1 FROM public.studio_jobs j WHERE j.asset_id = a.id
+  );
+
 -- Partial index for fast worker claim (paused first, then queued FIFO) and lease recovery.
 CREATE INDEX IF NOT EXISTS idx_studio_jobs_claimable
   ON public.studio_jobs (status, created_at)
@@ -381,11 +399,14 @@ GRANT EXECUTE ON FUNCTION public.retry_studio_asset(uuid, text) TO authenticated
 -- 1 active running/paused job per owner. Resumes paused jobs ahead of queued.
 -- ---------------------------------------------------------------------------
 
+DROP FUNCTION IF EXISTS public.claim_next_studio_job(integer);
+
 CREATE OR REPLACE FUNCTION public.claim_next_studio_job(
   p_lease_seconds integer DEFAULT 60
 )
 RETURNS TABLE (
   job_id uuid,
+  claim_token uuid,
   asset_id uuid,
   owner_id uuid,
   context_id text,
@@ -406,6 +427,7 @@ DECLARE
   v_cand RECORD;
   v_job public.studio_jobs%ROWTYPE;
   v_asset public.studio_assets%ROWTYPE;
+  v_claim_token uuid;
 BEGIN
   SELECT *
   INTO v_capacity
@@ -504,9 +526,12 @@ BEGIN
       CONTINUE;
     END IF;
 
+    v_claim_token := gen_random_uuid();
+
     UPDATE public.studio_jobs j
     SET
       status = 'running',
+      claim_token = v_claim_token,
       stage = coalesce(j.stage, 'validating'),
       lease_until = now() + make_interval(secs => v_lease_secs),
       heartbeat_at = now(),
@@ -521,6 +546,7 @@ BEGIN
     RETURN QUERY
     SELECT
       v_job.id,
+      v_job.claim_token,
       v_asset.id,
       v_job.owner_id,
       v_asset.context_id,
@@ -544,8 +570,11 @@ GRANT EXECUTE ON FUNCTION public.claim_next_studio_job(integer)
 -- 5. Heartbeat & progress update with Live-pause signal (service_role ONLY)
 -- ---------------------------------------------------------------------------
 
+DROP FUNCTION IF EXISTS public.heartbeat_studio_job(uuid, text, smallint, text, integer);
+
 CREATE OR REPLACE FUNCTION public.heartbeat_studio_job(
   p_job_id uuid,
+  p_claim_token uuid,
   p_stage text DEFAULT NULL,
   p_progress smallint DEFAULT NULL,
   p_checkpoint_key text DEFAULT NULL,
@@ -568,7 +597,7 @@ DECLARE
   v_job public.studio_jobs%ROWTYPE;
   v_asset public.studio_assets%ROWTYPE;
 BEGIN
-  IF p_job_id IS NULL THEN
+  IF p_job_id IS NULL OR p_claim_token IS NULL THEN
     RAISE EXCEPTION 'INVALID_INPUT' USING ERRCODE = '22023';
   END IF;
 
@@ -599,6 +628,11 @@ BEGIN
     RETURN;
   END IF;
 
+  IF v_job.claim_token IS DISTINCT FROM p_claim_token THEN
+    RETURN QUERY SELECT false, false, 'stale_claim'::text;
+    RETURN;
+  END IF;
+
   IF v_job.lease_until IS NOT NULL AND v_job.lease_until < now() THEN
     RETURN QUERY SELECT false, false, 'lease_expired'::text;
     RETURN;
@@ -613,6 +647,7 @@ BEGIN
     UPDATE public.studio_jobs j
     SET
       status = 'cancelled',
+      claim_token = NULL,
       lease_until = NULL,
       heartbeat_at = NULL,
       finished_at = coalesce(j.finished_at, now())
@@ -638,17 +673,20 @@ BEGIN
 END;
 $$;
 
-REVOKE EXECUTE ON FUNCTION public.heartbeat_studio_job(uuid, text, smallint, text, integer)
+REVOKE EXECUTE ON FUNCTION public.heartbeat_studio_job(uuid, uuid, text, smallint, text, integer)
   FROM PUBLIC, anon, authenticated;
-GRANT EXECUTE ON FUNCTION public.heartbeat_studio_job(uuid, text, smallint, text, integer)
+GRANT EXECUTE ON FUNCTION public.heartbeat_studio_job(uuid, uuid, text, smallint, text, integer)
   TO service_role;
 
 -- ---------------------------------------------------------------------------
 -- 6. Pause running Studio job for Live priority (service_role ONLY)
 -- ---------------------------------------------------------------------------
 
+DROP FUNCTION IF EXISTS public.pause_studio_job_for_live(uuid, text, smallint);
+
 CREATE OR REPLACE FUNCTION public.pause_studio_job_for_live(
   p_job_id uuid,
+  p_claim_token uuid,
   p_checkpoint_key text DEFAULT NULL,
   p_progress smallint DEFAULT NULL
 )
@@ -664,7 +702,7 @@ DECLARE
   v_checkpoint text := nullif(btrim(coalesce(p_checkpoint_key, '')), '');
   v_job public.studio_jobs%ROWTYPE;
 BEGIN
-  IF p_job_id IS NULL THEN
+  IF p_job_id IS NULL OR p_claim_token IS NULL THEN
     RAISE EXCEPTION 'INVALID_INPUT' USING ERRCODE = '22023';
   END IF;
 
@@ -683,9 +721,14 @@ BEGIN
     RETURN;
   END IF;
 
+  IF v_job.claim_token IS DISTINCT FROM p_claim_token THEN
+    RAISE EXCEPTION 'STALE_CLAIM' USING ERRCODE = 'P0001';
+  END IF;
+
   UPDATE public.studio_jobs j
   SET
     status = 'paused',
+    claim_token = NULL,
     lease_until = NULL,
     heartbeat_at = now(),
     checkpoint_key = coalesce(v_checkpoint, j.checkpoint_key),
@@ -700,9 +743,9 @@ BEGIN
 END;
 $$;
 
-REVOKE EXECUTE ON FUNCTION public.pause_studio_job_for_live(uuid, text, smallint)
+REVOKE EXECUTE ON FUNCTION public.pause_studio_job_for_live(uuid, uuid, text, smallint)
   FROM PUBLIC, anon, authenticated;
-GRANT EXECUTE ON FUNCTION public.pause_studio_job_for_live(uuid, text, smallint)
+GRANT EXECUTE ON FUNCTION public.pause_studio_job_for_live(uuid, uuid, text, smallint)
   TO service_role;
 
 -- ---------------------------------------------------------------------------
@@ -767,6 +810,7 @@ BEGIN
       UPDATE public.studio_jobs j
       SET
         status = 'cancelled',
+        claim_token = NULL,
         lease_until = NULL,
         heartbeat_at = NULL,
         finished_at = coalesce(j.finished_at, now())
@@ -781,6 +825,7 @@ BEGIN
       UPDATE public.studio_jobs j
       SET
         status = 'queued',
+        claim_token = NULL,
         attempt = (j.attempt + 1)::smallint,
         lease_until = NULL,
         heartbeat_at = NULL
@@ -799,6 +844,7 @@ BEGIN
       UPDATE public.studio_jobs j
       SET
         status = 'failed',
+        claim_token = NULL,
         error_code = 'WORKER_RESTART',
         lease_until = NULL,
         heartbeat_at = NULL,
@@ -829,8 +875,11 @@ GRANT EXECUTE ON FUNCTION public.recover_expired_studio_jobs(smallint)
 -- Refuses to commit if job was cancelled or asset is deleting/deleted.
 -- ---------------------------------------------------------------------------
 
+DROP FUNCTION IF EXISTS public.commit_studio_job_result(uuid, text, text, text, text, text, text, integer, jsonb);
+
 CREATE OR REPLACE FUNCTION public.commit_studio_job_result(
   p_job_id uuid,
+  p_claim_token uuid,
   p_engine_version text,
   p_glossary_version text,
   p_library_version text,
@@ -855,13 +904,20 @@ DECLARE
   v_next_version integer;
   v_result_id uuid;
   v_seg jsonb;
+  v_cue jsonb;
   v_seq integer;
   v_start_ms integer;
   v_end_ms integer;
+  v_prev_seg_end_ms integer := 0;
+  v_cue_start_ms integer;
+  v_cue_end_ms integer;
+  v_cue_transition_ms integer;
+  v_prev_cue_end_ms integer;
   v_mode text;
   v_cues jsonb;
 BEGIN
   IF p_job_id IS NULL
+    OR p_claim_token IS NULL
     OR btrim(coalesce(p_engine_version, '')) = ''
     OR btrim(coalesce(p_glossary_version, '')) = ''
     OR btrim(coalesce(p_library_version, '')) = ''
@@ -903,6 +959,10 @@ BEGIN
     RAISE EXCEPTION 'JOB_NOT_RUNNING' USING ERRCODE = 'P0001';
   END IF;
 
+  IF v_job.claim_token IS DISTINCT FROM p_claim_token THEN
+    RAISE EXCEPTION 'STALE_CLAIM' USING ERRCODE = 'P0001';
+  END IF;
+
   IF v_job.lease_until IS NOT NULL AND v_job.lease_until < now() THEN
     RAISE EXCEPTION 'LEASE_EXPIRED' USING ERRCODE = 'P0001';
   END IF;
@@ -937,6 +997,7 @@ BEGIN
   RETURNING id INTO v_result_id;
 
   v_seq := 0;
+  v_prev_seg_end_ms := 0;
   FOR v_seg IN SELECT * FROM jsonb_array_elements(p_segments)
   LOOP
     v_seq := v_seq + 1;
@@ -945,9 +1006,15 @@ BEGIN
     v_mode := btrim(coalesce(v_seg->>'mode', ''));
     v_cues := coalesce(v_seg->'cues', v_seg->'timeline_json', '[]'::jsonb);
 
-    IF v_start_ms IS NULL OR v_end_ms IS NULL OR v_start_ms < 0 OR v_end_ms <= v_start_ms THEN
+    IF v_start_ms IS NULL OR v_end_ms IS NULL OR v_start_ms < 0 OR v_end_ms <= v_start_ms OR v_end_ms > p_duration_ms THEN
       RAISE EXCEPTION 'INVALID_SEGMENT_TIMING' USING ERRCODE = '22023';
     END IF;
+
+    -- studio-v1.md:134: half-open [start_ms, end_ms), ordered and non-overlapping (touching allowed).
+    IF v_start_ms < v_prev_seg_end_ms THEN
+      RAISE EXCEPTION 'OVERLAPPING_SEGMENTS' USING ERRCODE = '22023';
+    END IF;
+    v_prev_seg_end_ms := v_end_ms;
 
     IF v_mode NOT IN ('supported', 'partial', 'text_only', 'unrecognized') THEN
       RAISE EXCEPTION 'INVALID_SEGMENT_MODE' USING ERRCODE = '22023';
@@ -956,6 +1023,29 @@ BEGIN
     IF jsonb_typeof(v_cues) <> 'array' THEN
       RAISE EXCEPTION 'INVALID_SEGMENT_CUES' USING ERRCODE = '22023';
     END IF;
+
+    -- studio-v1.md:134: every cue must stay inside [v_start_ms, v_end_ms), ordered, non-overlapping.
+    v_prev_cue_end_ms := v_start_ms;
+    FOR v_cue IN SELECT * FROM jsonb_array_elements(v_cues)
+    LOOP
+      IF jsonb_typeof(v_cue) <> 'object' OR btrim(coalesce(v_cue->>'clip_id', '')) = '' THEN
+        RAISE EXCEPTION 'INVALID_CUE_TIMING' USING ERRCODE = '22023';
+      END IF;
+      v_cue_start_ms := (v_cue->>'t_start_ms')::integer;
+      v_cue_end_ms := (v_cue->>'t_end_ms')::integer;
+      v_cue_transition_ms := coalesce((v_cue->>'transition_ms')::integer, 0);
+
+      IF v_cue_start_ms IS NULL
+        OR v_cue_end_ms IS NULL
+        OR v_cue_start_ms < v_start_ms
+        OR v_cue_end_ms > v_end_ms
+        OR v_cue_end_ms <= v_cue_start_ms
+        OR v_cue_start_ms < v_prev_cue_end_ms
+        OR v_cue_transition_ms < 0 THEN
+        RAISE EXCEPTION 'INVALID_CUE_TIMING' USING ERRCODE = '22023';
+      END IF;
+      v_prev_cue_end_ms := v_cue_end_ms;
+    END LOOP;
 
     INSERT INTO public.studio_segments (
       result_id,
@@ -987,6 +1077,7 @@ BEGIN
   UPDATE public.studio_jobs j
   SET
     status = 'ready',
+    claim_token = NULL,
     stage = 'saving_manifest',
     progress = 100,
     lease_until = NULL,
@@ -998,17 +1089,20 @@ BEGIN
 END;
 $$;
 
-REVOKE EXECUTE ON FUNCTION public.commit_studio_job_result(uuid, text, text, text, text, text, text, integer, jsonb)
+REVOKE EXECUTE ON FUNCTION public.commit_studio_job_result(uuid, uuid, text, text, text, text, text, text, integer, jsonb)
   FROM PUBLIC, anon, authenticated;
-GRANT EXECUTE ON FUNCTION public.commit_studio_job_result(uuid, text, text, text, text, text, text, integer, jsonb)
+GRANT EXECUTE ON FUNCTION public.commit_studio_job_result(uuid, uuid, text, text, text, text, text, text, integer, jsonb)
   TO service_role;
 
 -- ---------------------------------------------------------------------------
 -- 9. Fail Studio job (auto-requeue transient errors up to max attempts, never permanent)
 -- ---------------------------------------------------------------------------
 
+DROP FUNCTION IF EXISTS public.fail_studio_job(uuid, text, boolean, smallint);
+
 CREATE OR REPLACE FUNCTION public.fail_studio_job(
   p_job_id uuid,
+  p_claim_token uuid,
   p_error_code text,
   p_is_transient boolean DEFAULT false,
   p_max_auto_attempts smallint DEFAULT 2
@@ -1030,7 +1124,7 @@ DECLARE
   v_job public.studio_jobs%ROWTYPE;
   v_asset public.studio_assets%ROWTYPE;
 BEGIN
-  IF p_job_id IS NULL OR v_code = '' OR char_length(v_code) > 64 THEN
+  IF p_job_id IS NULL OR p_claim_token IS NULL OR v_code = '' OR char_length(v_code) > 64 THEN
     RAISE EXCEPTION 'INVALID_INPUT' USING ERRCODE = '22023';
   END IF;
 
@@ -1055,15 +1149,20 @@ BEGIN
   WHERE j.id = p_job_id
   FOR UPDATE;
 
-  IF v_job.status NOT IN ('running', 'paused') THEN
+  IF v_job.status <> 'running' THEN
     RETURN QUERY SELECT v_job.id, v_job.asset_id, v_job.status, v_job.attempt;
     RETURN;
+  END IF;
+
+  IF v_job.claim_token IS DISTINCT FROM p_claim_token THEN
+    RAISE EXCEPTION 'STALE_CLAIM' USING ERRCODE = 'P0001';
   END IF;
 
   IF v_asset.deleted_at IS NOT NULL OR v_asset.status = 'deleting' THEN
     UPDATE public.studio_jobs j
     SET
       status = 'cancelled',
+      claim_token = NULL,
       lease_until = NULL,
       heartbeat_at = NULL,
       finished_at = coalesce(j.finished_at, now())
@@ -1084,6 +1183,7 @@ BEGIN
     UPDATE public.studio_jobs j
     SET
       status = 'queued',
+      claim_token = NULL,
       attempt = (j.attempt + 1)::smallint,
       lease_until = NULL,
       heartbeat_at = NULL
@@ -1097,6 +1197,7 @@ BEGIN
     UPDATE public.studio_jobs j
     SET
       status = 'failed',
+      claim_token = NULL,
       error_code = v_code,
       lease_until = NULL,
       heartbeat_at = NULL,
@@ -1113,9 +1214,9 @@ BEGIN
 END;
 $$;
 
-REVOKE EXECUTE ON FUNCTION public.fail_studio_job(uuid, text, boolean, smallint)
+REVOKE EXECUTE ON FUNCTION public.fail_studio_job(uuid, uuid, text, boolean, smallint)
   FROM PUBLIC, anon, authenticated;
-GRANT EXECUTE ON FUNCTION public.fail_studio_job(uuid, text, boolean, smallint)
+GRANT EXECUTE ON FUNCTION public.fail_studio_job(uuid, uuid, text, boolean, smallint)
   TO service_role;
 
 -- ---------------------------------------------------------------------------
@@ -1378,6 +1479,7 @@ BEGIN
   UPDATE public.studio_jobs j
   SET
     status = 'cancelled',
+    claim_token = NULL,
     lease_until = NULL,
     heartbeat_at = NULL,
     finished_at = coalesce(j.finished_at, now())

@@ -1,6 +1,8 @@
 import assert from "node:assert/strict"
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { readFileSync } from "node:fs"
-import { resolve } from "node:path"
+import { tmpdir } from "node:os"
+import { join, resolve } from "node:path"
 import test from "node:test"
 
 import {
@@ -8,6 +10,7 @@ import {
   mapStudioRetryRpcError,
   parseManifestVersionParam,
   parseRetryIdempotencyKey,
+  verifyStudioSourceOnDisk,
 } from "../lib/server/studio-queue.ts"
 
 const MIGRATION_PATH = resolve(
@@ -19,6 +22,10 @@ test("S2-11 SQL migration defines all 10 queue/recovery RPCs with SKIP LOCKED, L
   const sql = readFileSync(MIGRATION_PATH, "utf8")
 
   assert.match(sql, /ADD COLUMN IF NOT EXISTS capacity_released_at timestamptz/)
+  assert.match(sql, /ADD COLUMN IF NOT EXISTS claim_token uuid/)
+  assert.match(sql, /STALE_CLAIM/)
+  assert.match(sql, /OVERLAPPING_SEGMENTS/)
+  assert.match(sql, /INVALID_CUE_TIMING/)
   assert.match(sql, /idx_studio_jobs_claimable/)
   assert.match(sql, /idx_studio_jobs_running_lease/)
 
@@ -167,4 +174,26 @@ test("mapStudioRetryRpcError maps all DB exceptions to accurate HTTP statuses", 
   assert.equal(mapStudioRetryRpcError("RETRY_NOT_ALLOWED").status, 409)
   assert.equal(mapStudioRetryRpcError("INVALID_INPUT").status, 400)
   assert.equal(mapStudioRetryRpcError("unexpected").status, 500)
+})
+
+test("verifyStudioSourceOnDisk confirms existing non-empty file and rejects missing file or traversal", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "rs-s211-src-"))
+  try {
+    const filePath = join(dir, "asset.mp4")
+    writeFileSync(filePath, Buffer.from("synthetic-media-bytes"))
+
+    const okRes = await verifyStudioSourceOnDisk("asset.mp4", dir)
+    assert.equal(okRes.ok, true)
+
+    // Missing/deleted file after upload -> fail closed
+    const missingRes = await verifyStudioSourceOnDisk("deleted.mp4", dir)
+    assert.equal(missingRes.ok, false)
+
+    // Path traversal & absolute paths rejected
+    assert.equal((await verifyStudioSourceOnDisk("../etc/passwd", dir)).ok, false)
+    assert.equal((await verifyStudioSourceOnDisk("/etc/passwd", dir)).ok, false)
+    assert.equal((await verifyStudioSourceOnDisk("", dir)).ok, false)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
 })

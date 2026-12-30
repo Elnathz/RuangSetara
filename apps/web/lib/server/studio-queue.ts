@@ -1,4 +1,6 @@
 import { randomUUID } from "node:crypto"
+import { stat } from "node:fs/promises"
+import { isAbsolute, relative, resolve } from "node:path"
 import type { ApiErrorCode } from "./api-response.ts"
 
 export interface StudioManifestCue {
@@ -151,6 +153,31 @@ export function buildStudioManifestPayload(params: {
       mode: normalizeSegmentMode(seg.mode),
       cues: normalizeCues(seg.timeline_json),
     })),
+  }
+}
+
+export async function verifyStudioSourceOnDisk(
+  sourceKey: string | null | undefined,
+  mediaRoot = process.env.MEDIA_ROOT || "/data/media"
+): Promise<{ ok: true; size: number } | { ok: false; reason: string }> {
+  const key = (sourceKey ?? "").trim()
+  if (!key || key.includes("\0") || isAbsolute(key)) {
+    return { ok: false, reason: "invalid_source_key" }
+  }
+  const rootDir = resolve(/*turbopackIgnore: true*/ mediaRoot)
+  const fullPath = resolve(/*turbopackIgnore: true*/ rootDir, key)
+  const rel = relative(rootDir, fullPath)
+  if (!rel || rel.startsWith("..") || isAbsolute(rel)) {
+    return { ok: false, reason: "path_traversal" }
+  }
+  try {
+    const info = await stat(/*turbopackIgnore: true*/ fullPath)
+    if (!info.isFile() || info.size <= 0) {
+      return { ok: false, reason: "not_a_file" }
+    }
+    return { ok: true, size: info.size }
+  } catch {
+    return { ok: false, reason: "source_missing" }
   }
 }
 
