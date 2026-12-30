@@ -446,21 +446,31 @@ class LiveBotManager:
     @staticmethod
     def _sync_from_bridge(record: ActiveLiveBot) -> None:
         session = record.session
-        if session is None or session.invalidated.is_set():
+        if session is None:
             record.status = "disrupted"
             record.reason = "bot_error"
             return
 
         bridge = getattr(session, "bridge", None)
+        if bridge is not None:
+            bridge_epoch = getattr(bridge, "_speaker_epoch", None)
+            if isinstance(bridge_epoch, int) and bridge_epoch >= 0:
+                record.speaker_epoch = max(record.speaker_epoch, bridge_epoch)
+
+            last_sent = getattr(bridge, "_last_sent", None)
+            if isinstance(last_sent, int) and last_sent > 0:
+                record.last_seq = max(record.last_seq or 0, last_sent)
+
+        if session.invalidated.is_set():
+            record.status = "disrupted"
+            record.reason = "bot_error"
+            return
+
         if bridge is None:
             # Connected stub session without a LiveKitBridge: wait for speech (idle, never ready).
             record.status = "idle"
             record.reason = None
             return
-
-        bridge_epoch = getattr(bridge, "_speaker_epoch", None)
-        if isinstance(bridge_epoch, int) and bridge_epoch >= 0:
-            record.speaker_epoch = bridge_epoch
 
         audio = getattr(bridge, "audio", None)
         turn = getattr(audio, "turn", None)
@@ -479,7 +489,7 @@ class LiveBotManager:
             if isinstance(snap, Mapping):
                 last_seq = snap.get("last_seq")
                 if isinstance(last_seq, int) and last_seq > 0:
-                    record.last_seq = last_seq
+                    record.last_seq = max(record.last_seq or 0, last_seq)
                 recent = snap.get("recent_segments")
                 if isinstance(recent, list):
                     record.recent_segments = recent
@@ -497,9 +507,6 @@ class LiveBotManager:
                     return
 
         # Fallback for mock bridges without snapshot_state():
-        last_sent = getattr(bridge, "_last_sent", None)
-        if isinstance(last_sent, int) and last_sent > 0:
-            record.last_seq = last_sent
         audio_ready = bool(getattr(bridge, "audio_ready", False))
         record.status = "listening" if audio_ready else "idle"
         record.reason = None

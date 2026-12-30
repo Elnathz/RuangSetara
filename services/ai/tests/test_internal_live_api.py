@@ -420,22 +420,26 @@ def test_stop_during_previous_session_cleanup_cancels_pending_start():
     asyncio.run(scenario())
 
 
-def test_restart_same_epoch_preserves_monotonic_initial_seq():
+def test_restart_same_epoch_preserves_monotonic_seq_and_speaker_epoch_after_disconnect():
     async def scenario():
         room_id = uuid4()
-        seen_initial_seqs: list[int] = []
+        seen_watermarks: list[tuple[int, int]] = []
+        created: list[tuple[_FakeSession, _FakeBridge]] = []
 
         @asynccontextmanager
         async def seq_tracking_session(**kwargs):
             init_seq = kwargs.get("initial_seq", 0)
-            seen_initial_seqs.append(init_seq)
-            bridge = _FakeBridge(initial_seq=init_seq + 12, audio_ready=False)
+            init_sp = kwargs.get("initial_speaker_epoch", 0)
+            seen_watermarks.append((init_seq, init_sp))
+            bridge = _FakeBridge(initial_seq=init_seq, audio_ready=False)
+            bridge._speaker_epoch = init_sp
             sess = _FakeSession(
                 kwargs["room_id"],
                 kwargs["room_epoch"],
                 initial_seq=init_seq,
                 bridge=bridge,
             )
+            created.append((sess, bridge))
             try:
                 yield sess
             finally:
@@ -446,7 +450,7 @@ def test_restart_same_epoch_preserves_monotonic_initial_seq():
             catalog_loader=lambda: ((), {}, "v1"),
         )
 
-        first = await manager.start_session(
+        await manager.start_session(
             room_id=room_id,
             room_epoch=1,
             livekit_url="wss://livekit.example.invalid",
@@ -454,8 +458,13 @@ def test_restart_same_epoch_preserves_monotonic_initial_seq():
             participants=[],
             context_id="general",
         )
-        assert first["last_seq"] == 12
-        await manager.stop_session(room_id=room_id, room_epoch=1)
+
+        # Advance bridge seq & speaker_epoch without polling get_status, then trigger unexpected disconnect.
+        first_sess, first_bridge = created[0]
+        first_bridge._last_sent = 15
+        first_bridge._speaker_epoch = 4
+        first_sess.invalidate()
+        await asyncio.sleep(0.05)
 
         second = await manager.start_session(
             room_id=room_id,
@@ -465,8 +474,9 @@ def test_restart_same_epoch_preserves_monotonic_initial_seq():
             participants=[],
             context_id="general",
         )
-        assert seen_initial_seqs == [0, 12]
-        assert second["last_seq"] == 24
+        assert seen_watermarks == [(0, 0), (15, 4)]
+        assert second["last_seq"] == 15
+        assert second["speaker_epoch"] == 4
         await manager.shutdown()
 
     asyncio.run(scenario())
