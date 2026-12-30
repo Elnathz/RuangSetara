@@ -53,7 +53,7 @@ class LiveSegmenter:
         # Identity also distinguishes separate rooms, even at the same epoch.
         return segment.turn is self.turn
 
-    def push(self, turn: Turn | None, pcm: bytes, *, speech: bool) -> Segment | None:
+    def push(self, turn: Turn | None, pcm: bytes, *, speech: bool, live: bool = False) -> Segment | None:
         if turn is None or turn is not self.turn:
             return None
         if len(pcm) != FRAME_BYTES:
@@ -70,7 +70,8 @@ class LiveSegmenter:
         else:
             self._quiet_ms += FRAME_MS
 
-        if self._quiet_ms >= END_SILENCE_MS:
+        endpoint = 500 if live and self._speech_ms >= 3000 else END_SILENCE_MS
+        if self._quiet_ms >= endpoint:
             return self.flush()
         if len(self._pcm) >= MAX_SEGMENT_BYTES:
             segment = self.flush()
@@ -79,8 +80,8 @@ class LiveSegmenter:
             return segment
         return None
 
-    def flush(self) -> Segment | None:
-        """Keep internal pauses but trim trailing silence from audio and timestamps."""
+    def snapshot(self) -> Segment | None:
+        """Copy the voiced interval without committing a Live endpoint."""
         segment = None
         if self.turn is not None and self._pcm and (
             self._speech_ms >= MIN_SPEECH_MS or self._continuation
@@ -89,7 +90,10 @@ class LiveSegmenter:
             end_ms = self._clock_ms - self._quiet_ms
             size = (end_ms - start_ms) // FRAME_MS * FRAME_BYTES
             segment = Segment(self.turn, start_ms, end_ms, bytes(memoryview(self._pcm)[:size]))
+        return segment
 
+    def flush(self) -> Segment | None:
+        segment = self.snapshot()
         self._pcm.clear()
         self._speech_ms = 0
         self._quiet_ms = 0

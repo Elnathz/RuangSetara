@@ -121,7 +121,8 @@ async def bot_session(
                 room_id=room_id,
                 room_epoch=room_epoch,
                 roster=roster,
-                new_vad=new_vad,
+                # Limit long background activations without changing Studio.
+                new_vad=lambda: new_vad(mode=2),
                 transcribe=recognize,
                 translate=translate,
             ) as bridge:
