@@ -364,3 +364,35 @@ test("HandRaiseStore normalizes UUID casing, prevents casing-variant eviction Do
   store.clearRoom(roomLower)
   assert.deepEqual(store.listRaisedHands(roomUpper, t0 + 4_500), [])
 })
+
+test("GET /api/v1/meetings/[id]/snapshot exposes active-roster filtered raised_hands for passive host", () => {
+  const snapshotPath = resolve(
+    import.meta.dirname,
+    "../app/api/v1/meetings/[id]/snapshot/route.ts"
+  )
+  const routeSrc = readFileSync(snapshotPath, "utf8")
+  assert.match(routeSrc, /handRaiseStore\s*\.listRaisedHands\(meeting\.id\)/)
+  assert.match(routeSrc, /raised_hands:\s*raisedHands/)
+
+  const store = new HandRaiseStore()
+  const roomId = "00000000-0000-4000-8000-abcdef000501"
+  const participantId = "00000000-0000-4000-8000-abcdef000502"
+  const t0 = 1_700_000_000_000
+
+  // Participant raises hand -> passive host reads shared list without posting /hand
+  store.setHand(
+    { roomId, userId: participantId, displayName: "Peserta A", raised: true },
+    t0
+  )
+  const raised = store.listRaisedHands(roomId, t0 + 1_000)
+  assert.equal(raised.length, 1)
+  assert.equal(raised[0].user_id, participantId)
+  assert.equal(raised[0].raised, true)
+
+  // Participant lowers hand -> passive host sees empty list on next snapshot
+  store.setHand(
+    { roomId, userId: participantId, displayName: "Peserta A", raised: false },
+    t0 + 2_000
+  )
+  assert.deepEqual(store.listRaisedHands(roomId, t0 + 3_000), [])
+})

@@ -3,6 +3,7 @@ import {
   apiSuccess,
   createRequestId,
 } from "@/lib/server/api-response"
+import { handRaiseStore } from "@/lib/server/hand-raise-store"
 import { getAuthorizedMeetingMember } from "@/lib/server/meeting-access"
 import { isValidUuid } from "@/lib/server/meeting-validation"
 import { mutationRateLimiter } from "@/lib/server/rate-limit"
@@ -101,6 +102,12 @@ export async function GET(
     }
 
     const participants = Array.isArray(rosterRows) ? rosterRows : []
+    const activeParticipantIds = new Set(
+      participants.map((p) => p.id.toLowerCase())
+    )
+    const raisedHands = handRaiseStore
+      .listRaisedHands(meeting.id)
+      .filter((entry) => activeParticipantIds.has(entry.user_id.toLowerCase()))
 
     // Graceful fallback snapshot while AI worker bridge (S3-01) is not attached:
     // bot_identity is null, so status honestly reports "disrupted" with "bot_error".
@@ -117,6 +124,7 @@ export async function GET(
         status: "disrupted",
         reason: "bot_error",
         participants,
+        raised_hands: raisedHands,
         recent_segments: [],
         repeat: repeatState,
       },
