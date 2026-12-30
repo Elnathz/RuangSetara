@@ -27,6 +27,11 @@ RUN curl -fsSL "https://github.com/ggml-org/whisper.cpp/archive/refs/tags/${WHIS
     && find build -type f -name '*.so*' -exec cp -P {} /opt/whisper/lib/ \; \
     && chmod 755 /opt/whisper/bin/whisper-cli
 
+COPY services/ai/stt/whisper_worker.cpp /worker.cpp
+RUN g++ -O2 -std=c++17 -Iinclude -Iggml/include /worker.cpp \
+    -Lbuild/bin -lwhisper -lggml -Wl,-rpath-link,build/bin \
+    -o /opt/whisper/bin/rs-whisper
+
 FROM python:3.11-slim-bookworm
 WORKDIR /app
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -34,6 +39,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/* \
     && pip install --no-cache-dir uv==0.13.15
 COPY --from=whisper-builder /opt/whisper/bin/whisper-cli /opt/whisper/whisper-cli
+COPY --from=whisper-builder /opt/whisper/bin/rs-whisper /opt/whisper/rs-whisper
 COPY --from=whisper-builder /opt/whisper/lib/ /opt/whisper/
 RUN ln -s /opt/whisper/whisper-cli /usr/local/bin/whisper-cli \
     && echo "/opt/whisper" > /etc/ld.so.conf.d/whisper.conf \
