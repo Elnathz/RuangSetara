@@ -33,3 +33,44 @@ default adalah `raw-datasets/stt-benchmark`, dengan CLI di
 untuk mengganti jalur tersebut di proses worker. Paket Python tidak memasang
 CLI atau bobot GGML. Image AI perlu memuat modul worker dan mendapat akses
 baca ke bobot sebelum pengujian VPS.
+
+## Small ID persisten untuk Live di Linux
+
+Atur `RS_WHISPER_WORKER=/opt/whisper/rs-whisper` pada proses bot untuk
+mengaktifkan Small ID di `live_session()`. Siapkan
+`ggml-small-id-q8_0.bin` di `RS_MODEL_DIR` (default `/data/models`).
+Tanpa variabel worker, sesi tetap memakai Base ID per segmen.
+Pemanggilan langsung `worker.live()` di luar sesi juga tetap memakai Base ID.
+Selama sesi persisten gunakan callback dari `live_session()` saja.
+
+`infrastructure/Dockerfile.ai` mengompilasi worker bersama whisper.cpp
+v1.9.6 dan menaruhnya di samping backend CPU dalam `/opt/whisper`.
+Aktivasi bersifat opsional. Setelah bobot dipasang di volume AI, periksa
+pemuatan dan penutupan worker dari root proyek tanpa membuka room.
+
+```sh
+docker compose --env-file .env -f infrastructure/compose.yml exec -T --interactive=false \
+  -e RS_WHISPER_WORKER=/opt/whisper/rs-whisper ai /app/.venv/bin/python -c '
+import asyncio
+from stt.local import SpeechWorker
+async def check():
+    async with SpeechWorker().live_session():
+        print("Small ID siap")
+asyncio.run(check())'
+```
+
+Jalankan pemeriksaan ini saat tidak ada inferensi lain. Perintah hanya
+mengatur variabel pada proses uji. Untuk kembali ke Base ID, hapus
+`RS_WHISPER_WORKER` dari konfigurasi proses bot sebelum membuka sesi baru.
+Jangan menyimpan bobot model atau executable dalam Git.
+
+Satu proses anak memuat bobot saat masuk sesi, memakai dua thread, beam 5,
+bahasa Indonesia dan konteks audio 256. Tunggu proses siap sebelum
+menghubungkan callback. Status mikrofon siap tetap menunggu frame pertama.
+Setiap segmen diproses tanpa riwayat teks. Protokol stdin/stdout lokal memakai
+penanda kesiapan `RS01`, lalu panjang uint32 little-endian diikuti PCM16
+mono 16 kHz (maksimal 5 detik) atau balasan UTF-8 (maksimal 16 KiB).
+Saat startup gagal, sesi gagal dibuka. Saat inferensi macet, dibatalkan
+atau balasan rusak, worker dihentikan. Ucapan berikutnya memulai proses baru.
+Keluar dari bridge sebelum keluar dari sesi agar tugas aktif ikut dibatalkan.
+Mode ini tidak mengunduh model, membuka port, atau memulai bot secara otomatis.
