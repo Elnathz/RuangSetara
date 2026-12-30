@@ -23,13 +23,72 @@ import {
   type CanonicalClipData,
 } from "./contracts"
 import {
+  buildCueSequenceFromClips,
+  estimateBoundaryPoseDistanceDeg,
+  type AvatarCueSequence,
+  type CueSequenceClipsMap,
+} from "./cue-sequencer"
+import {
   INVALID_RIG_SAMPLE_CLIP,
   RIG_DIAGNOSTIC_CLIP,
 } from "./rig-diagnostic-clip"
 import { parseGlbAnimationClip } from "./glb-clip-loader"
+import type { SequenceCueChangeEvent } from "./vrm-engine"
 
 const DEFAULT_SUBTITLE =
   "Perubahan benda padat menjadi cair disebut mencair. Contoh ini menampilkan posisi netral avatar bersama subtitle bahasa Indonesia."
+
+const DIAGNOSTIC_STEP_B_CLIP: CanonicalClipData = {
+  clip_id: "diag_s2_12_pose_b",
+  rig_version: SUPPORTED_RIG_VERSION,
+  duration_ms: 1400,
+  label: "Uji Rig Pose B (Teknis)",
+  review_status: "diagnostic",
+  tracks: [
+    {
+      bone: "leftUpperArm",
+      t_ms: [0, 350, 1050, 1400],
+      q_xyzw: [
+        [0.08, 0.14, -0.58, 0.798],
+        [0.14, 0.22, -0.34, 0.903],
+        [0.14, 0.22, -0.34, 0.903],
+        [0.08, 0.14, -0.58, 0.798],
+      ],
+    },
+    {
+      bone: "leftLowerArm",
+      t_ms: [0, 350, 1050, 1400],
+      q_xyzw: [
+        [0.02, 0.18, -0.14, 0.973],
+        [0.08, 0.42, -0.26, 0.865],
+        [0.08, 0.42, -0.26, 0.865],
+        [0.02, 0.18, -0.14, 0.973],
+      ],
+    },
+    {
+      bone: "rightUpperArm",
+      t_ms: [0, 350, 1050, 1400],
+      q_xyzw: [
+        [0.05, -0.08, 0.62, 0.779],
+        [0.04, -0.06, 0.56, 0.825],
+        [0.04, -0.06, 0.56, 0.825],
+        [0.05, -0.08, 0.62, 0.779],
+      ],
+    },
+  ],
+  expression_tracks: [],
+}
+
+const TRANSITION_TEST_OPTIONS: ReadonlyArray<{
+  value: number | null
+  label: string
+}> = [
+  { value: null, label: "Ikuti cue" },
+  { value: 0, label: "0 ms" },
+  { value: 120, label: "120 ms" },
+  { value: 160, label: "160 ms" },
+  { value: 200, label: "200 ms" },
+]
 
 export function AvatarPreviewView() {
   const prefs = useSyncExternalStore(
@@ -51,6 +110,21 @@ export function AvatarPreviewView() {
   const captionSize = localCaptionSize ?? prefs.captionSize
 
   const [activeClip, setActiveClip] = useState<CanonicalClipData | null>(null)
+  const [activeSequence, setActiveSequence] = useState<AvatarCueSequence | null>(
+    null
+  )
+  const [sequenceClipsById, setSequenceClipsById] =
+    useState<CueSequenceClipsMap>({})
+  const [sequenceQueue, setSequenceQueue] = useState<CanonicalClipData[]>([
+    RIG_DIAGNOSTIC_CLIP,
+    DIAGNOSTIC_STEP_B_CLIP,
+  ])
+  const [transitionOverrideMs, setTransitionOverrideMs] = useState<
+    number | null
+  >(120)
+  const [sequenceCueInfo, setSequenceCueInfo] =
+    useState<SequenceCueChangeEvent | null>(null)
+
   const [clipRunId, setClipRunId] = useState(0)
   const [clipPaused, setClipPaused] = useState(false)
   const [clipLoop, setClipLoop] = useState(false)
@@ -106,6 +180,8 @@ export function AvatarPreviewView() {
       description:
         "Gerakan ini hanya untuk memeriksa ruang gerak lengan, pergelangan, jari, dan ekspresi wajah pada kedua file VRM.",
     })
+    setActiveSequence(null)
+    setSequenceCueInfo(null)
     setClipPaused(false)
     setActiveClip(RIG_DIAGNOSTIC_CLIP)
     setClipRunId((id) => id + 1)
@@ -117,6 +193,8 @@ export function AvatarPreviewView() {
 
   const handleResetNeutral = () => {
     setActiveClip(null)
+    setActiveSequence(null)
+    setSequenceCueInfo(null)
     setClipPaused(false)
     setClipProgress({ currentMs: 0, durationMs: 0 })
     setTranslationStatus("idle")
@@ -124,10 +202,136 @@ export function AvatarPreviewView() {
     setClipNotice(null)
   }
 
+  const handlePlayMultiCueSequence = () => {
+    if (sequenceQueue.length === 0) return
+    const clipsMap: Record<string, CanonicalClipData> = {}
+    for (const item of sequenceQueue) {
+      clipsMap[item.clip_id] = item
+    }
+    const seq = buildCueSequenceFromClips(sequenceQueue, {
+      id: "uji-transisi-issue-27",
+      transitionMs: 0,
+    })
+    setActiveClip(null)
+    setSequenceClipsById(clipsMap)
+    setActiveSequence(seq)
+    setSequenceCueInfo(null)
+    setClipPaused(false)
+    setClipRunId((id) => id + 1)
+    setTranslationStatus("signing")
+    setSubtitleText(
+      `Uji urutan multi-cue Issue #27 (${seq.cues.length} cue, total ${seq.total_duration_ms} ms): bandingkan sambungan langsung 0 / 120 / 160 / 200 ms tanpa fade netral ganda.`
+    )
+    setClipNotice({
+      tone: "info",
+      title: `Memutar urutan ${seq.cues.length} klip berurutan (Issue #27)`,
+      description:
+        "Ganti tombol 0 / 120 / 160 / 200 ms atau geser scrubber untuk mengamati sambungan langsung antar-klip tanpa turun ke pose netral dua kali.",
+    })
+  }
+
+  const handleTestMissingSequenceClip = () => {
+    const firstClip = sequenceQueue[0] ?? RIG_DIAGNOSTIC_CLIP
+    const seq: AvatarCueSequence = {
+      id: "uji-klip-hilang-s2-12",
+      source: "preview",
+      rig_version: SUPPORTED_RIG_VERSION,
+      total_duration_ms: firstClip.duration_ms + 1200,
+      cues: [
+        {
+          clip_id: firstClip.clip_id,
+          start_ms: 0,
+          end_ms: firstClip.duration_ms,
+          duration_ms: firstClip.duration_ms,
+          transition_ms: 0,
+        },
+        {
+          clip_id: "clip_tidak_ditemukan_404",
+          start_ms: firstClip.duration_ms,
+          end_ms: firstClip.duration_ms + 1200,
+          duration_ms: 1200,
+          transition_ms: 120,
+        },
+      ],
+    }
+    setActiveClip(null)
+    setSequenceClipsById({ [firstClip.clip_id]: firstClip })
+    setActiveSequence(seq)
+    setSequenceCueInfo(null)
+    setClipPaused(false)
+    setClipRunId((id) => id + 1)
+    setTranslationStatus("signing")
+    setSubtitleText(
+      "Simulasi klip kedua hilang (404): setelah cue pertama selesai, avatar harus kembali netral secara aman sementara subtitle tetap terbaca."
+    )
+    setClipNotice({
+      tone: "warning",
+      title: "Uji fallback klip hilang pada cue ke-2",
+      description:
+        "Cue ke-2 merujuk clip_id yang tidak ada. Saat masuk cue ke-2, pemutar otomatis kembali ke posisi netral (text_only) tanpa error.",
+    })
+  }
+
+  const handleUploadSequenceClips = async (
+    event: ChangeEvent<HTMLInputElement>
+  ) => {
+    const files = Array.from(event.target.files ?? [])
+    event.target.value = ""
+    if (files.length === 0) return
+
+    const parsedClips: CanonicalClipData[] = []
+    for (const file of files) {
+      const lower = file.name.toLowerCase()
+      try {
+        if (lower.endsWith(".glb")) {
+          const buf = await file.arrayBuffer()
+          const res = parseGlbAnimationClip(buf, file.name)
+          if (!res.ok) {
+            setClipNotice({
+              tone: "error",
+              title: `Gagal memuat ${file.name} ke antrean`,
+              description: res.message,
+            })
+            return
+          }
+          parsedClips.push(res.clip)
+        } else {
+          const text = await file.text()
+          const check = validateCanonicalClip(JSON.parse(text))
+          if (!check.ok) {
+            setClipNotice({
+              tone: check.reason === "rig_mismatch" ? "warning" : "error",
+              title: `Klip ${file.name} ditolak`,
+              description: check.message,
+            })
+            return
+          }
+          parsedClips.push(check.clip)
+        }
+      } catch {
+        setClipNotice({
+          tone: "error",
+          title: `Gagal membaca berkas ${file.name}`,
+          description: "Pastikan seluruh berkas berformat .json canonical atau .glb valid.",
+        })
+        return
+      }
+    }
+
+    setSequenceQueue(parsedClips)
+    setClipNotice({
+      tone: "success",
+      title: `${parsedClips.length} klip siap di antrean uji multi-cue`,
+      description: `Klik Putar Urutan Multi-Cue untuk menguji sambungan antar-klip dengan opsi 0 / 120 / 160 / 200 ms.`,
+    })
+  }
+
   const handleTestRigMismatch = () => {
     const check = validateCanonicalClip(INVALID_RIG_SAMPLE_CLIP)
     if (!check.ok) {
       setActiveClip(null)
+      setActiveSequence(null)
+      setSequenceCueInfo(null)
       setClipPaused(false)
       setClipProgress({ currentMs: 0, durationMs: 0 })
       setTranslationStatus("text_only")
@@ -163,6 +367,8 @@ export function AvatarPreviewView() {
           return
         }
 
+        setActiveSequence(null)
+        setSequenceCueInfo(null)
         setClipPaused(false)
         setClipLoop(true)
         setActiveClip(result.clip)
@@ -209,6 +415,8 @@ export function AvatarPreviewView() {
         return
       }
 
+      setActiveSequence(null)
+      setSequenceCueInfo(null)
       setClipPaused(false)
       setClipLoop(true)
       setActiveClip(check.clip)
@@ -240,9 +448,23 @@ export function AvatarPreviewView() {
 
   const handleClipComplete = useCallback(() => {
     setActiveClip(null)
+    setActiveSequence(null)
+    setSequenceCueInfo(null)
     setClipPaused(false)
     setTranslationStatus("idle")
   }, [])
+
+  const handleSequenceCueChange = useCallback(
+    (evt: SequenceCueChangeEvent) => {
+      setSequenceCueInfo(evt)
+      if (evt.mode === "neutral" && evt.reason === "missing_clip") {
+        setTranslationStatus("text_only")
+      } else if (evt.mode === "active") {
+        setTranslationStatus("signing")
+      }
+    },
+    []
+  )
 
   const handleRetry3D = () => {
     setForceNoWebGL(false)
@@ -250,6 +472,13 @@ export function AvatarPreviewView() {
   }
 
   const spec = AVATAR_CATALOG[avatarId]
+  const activeTimelineDurationMs = activeSequence
+    ? activeSequence.total_duration_ms
+    : (activeClip?.duration_ms ?? 0)
+  const boundaryPoseDeltaDeg =
+    sequenceQueue.length >= 2
+      ? estimateBoundaryPoseDistanceDeg(sequenceQueue[0], sequenceQueue[1])
+      : 0
 
   return (
     <AppShell
@@ -295,6 +524,9 @@ export function AvatarPreviewView() {
               speakerLabel="Pratinjau S1-16"
               translationStatus={translationStatus}
               activeClip={activeClip}
+              cueSequence={activeSequence}
+              cueClipsById={sequenceClipsById}
+              transitionOverrideMs={transitionOverrideMs}
               clipRunId={clipRunId}
               clipPaused={clipPaused}
               clipLoop={clipLoop}
@@ -309,19 +541,27 @@ export function AvatarPreviewView() {
               onEngineStateChange={(state) => setEngineState(state)}
               onClipProgress={handleClipProgress}
               onClipComplete={handleClipComplete}
+              onSequenceCueChange={handleSequenceCueChange}
             />
 
-            {/* Studio-ready timeline scrub bar when a clip is loaded */}
-            {activeClip ? (
+            {/* Studio-ready timeline scrub bar when a clip or sequence is loaded */}
+            {activeClip || activeSequence ? (
               <Card padding="md" className="space-y-3">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div>
                     <p className="text-sm font-semibold text-[#333333]">
-                      Kontrol pemutaran klip aktif
+                      {activeSequence
+                        ? "Kontrol urutan multi-cue aktif"
+                        : "Kontrol pemutaran klip aktif"}
                     </p>
                     <p className="text-xs text-[#595959]">
                       {Math.round(clipProgress.currentMs)} ms /{" "}
-                      {Math.round(activeClip.duration_ms)} ms
+                      {Math.round(activeTimelineDurationMs)} ms
+                      {activeSequence && sequenceCueInfo
+                        ? sequenceCueInfo.mode === "active"
+                          ? ` · Cue #${(sequenceCueInfo.activeCueIndex ?? 0) + 1} (${sequenceCueInfo.activeClipId}) · transisi ${sequenceCueInfo.effectiveTransitionMs} ms`
+                          : ` · Netral (${sequenceCueInfo.reason ?? "idle"})`
+                        : ""}
                     </p>
                   </div>
                   <div className="flex flex-wrap items-center gap-2">
@@ -346,19 +586,22 @@ export function AvatarPreviewView() {
 
                 <label className="block space-y-1">
                   <span className="text-xs font-semibold text-[#595959]">
-                    Geser waktu klip (uji seek pemutar)
+                    Geser waktu (uji seek pemutar)
                   </span>
                   <input
                     type="range"
                     min={0}
-                    max={activeClip.duration_ms}
+                    max={activeTimelineDurationMs}
                     step={20}
-                    value={Math.min(activeClip.duration_ms, Math.round(clipProgress.currentMs))}
+                    value={Math.min(
+                      activeTimelineDurationMs,
+                      Math.round(clipProgress.currentMs)
+                    )}
                     onChange={(event) => {
                       const nextMs = Number(event.target.value)
                       setClipProgress({
                         currentMs: nextMs,
-                        durationMs: activeClip.duration_ms,
+                        durationMs: activeTimelineDurationMs,
                       })
                       setSeekTargetMs(nextMs)
                       setSeekNonce((n) => n + 1)
@@ -478,6 +721,103 @@ export function AvatarPreviewView() {
                       </button>
                     )
                   })}
+                </div>
+              </div>
+            </Card>
+
+            <Card padding="md" className="space-y-4">
+              <div className="space-y-1">
+                <h2 className="font-display text-xl font-semibold text-[#333333]">
+                  Uji Urutan Multi-Cue &amp; Transisi (Issue #27)
+                </h2>
+                <p className="text-xs leading-relaxed text-[#595959]">
+                  Bandingkan sambungan langsung antar-klip (tanpa fade netral ganda) pada 0 / 120 / 160 / 200 ms di desktop dan HP.
+                </p>
+              </div>
+
+              <div className="space-y-1.5 rounded-xl bg-[#f9f7fa] p-3 text-xs">
+                <p className="font-semibold text-[#333333]">
+                  Antrean saat ini ({sequenceQueue.length} klip):
+                </p>
+                <p className="text-[#595959]">
+                  {sequenceQueue
+                    .map((item) => item.label ?? item.clip_id)
+                    .join(" → ")}
+                </p>
+                {sequenceQueue.length >= 2 ? (
+                  <p className="text-[#6f0d82]">
+                    Jarak rotasi batas klip 1 ke 2:{" "}
+                    <strong>{boundaryPoseDeltaDeg.toFixed(1)}°</strong>
+                  </p>
+                ) : null}
+              </div>
+
+              <div className="space-y-2">
+                <p className="text-xs font-semibold text-[#333333]">
+                  Durasi blend sambungan langsung
+                </p>
+                <div
+                  role="group"
+                  aria-label="Pilih durasi transisi multi-cue"
+                  className="flex flex-wrap gap-1.5"
+                >
+                  {TRANSITION_TEST_OPTIONS.map((opt) => {
+                    const selected = transitionOverrideMs === opt.value
+                    return (
+                      <button
+                        key={opt.label}
+                        type="button"
+                        aria-pressed={selected}
+                        onClick={() => setTransitionOverrideMs(opt.value)}
+                        className={[
+                          "min-h-11 cursor-pointer rounded-full border px-3 text-xs font-semibold transition-colors focus-visible:outline focus-visible:outline-[3px] focus-visible:outline-offset-2 focus-visible:outline-[#9317a8]",
+                          selected
+                            ? "border-[#9317a8] bg-[#f8d3ff] text-[#333333]"
+                            : "border-[#c7c7c7] bg-white text-[#333333] hover:bg-[#fdf4ff]",
+                        ].join(" ")}
+                      >
+                        {opt.label}
+                      </button>
+                    )
+                  })}
+                </div>
+              </div>
+
+              <div className="flex flex-wrap gap-2">
+                <Button
+                  type="button"
+                  variant="primary"
+                  size="sm"
+                  onClick={handlePlayMultiCueSequence}
+                >
+                  Putar Urutan Multi-Cue
+                </Button>
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  onClick={handleTestMissingSequenceClip}
+                >
+                  Uji Klip Hilang
+                </Button>
+              </div>
+
+              <div className="space-y-1.5 border-t border-[#ece6ef] pt-3">
+                <div className="relative">
+                  <input
+                    id="avatar-multi-cue-files-input"
+                    type="file"
+                    multiple
+                    accept="application/json,.json,.glb,model/gltf-binary"
+                    onChange={handleUploadSequenceClips}
+                    className="peer sr-only"
+                  />
+                  <label
+                    htmlFor="avatar-multi-cue-files-input"
+                    className="inline-flex min-h-11 w-full cursor-pointer items-center justify-center rounded-xl border border-dashed border-[#b69ec2] bg-[#fdfaff] px-4 py-2 text-center text-xs font-semibold text-[#7b128e] hover:bg-[#f8e7ff] peer-focus-visible:outline peer-focus-visible:outline-[3px] peer-focus-visible:outline-offset-2 peer-focus-visible:outline-[#9317a8]"
+                  >
+                    Pilih 2+ klip lokal (.json / .glb) untuk antrean
+                  </label>
                 </div>
               </div>
             </Card>

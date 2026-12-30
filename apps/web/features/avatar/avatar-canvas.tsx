@@ -10,7 +10,11 @@ import type {
   AvatarRigDiagnostics,
   CanonicalClipData,
 } from "./contracts"
-import { VrmAvatarEngine } from "./vrm-engine"
+import type {
+  AvatarCueSequence,
+  CueSequenceClipsMap,
+} from "./cue-sequencer"
+import { VrmAvatarEngine, type SequenceCueChangeEvent } from "./vrm-engine"
 
 export interface AvatarCanvasProps {
   avatarId: AvatarCharacterOption
@@ -22,6 +26,10 @@ export interface AvatarCanvasProps {
   clipLoop?: boolean
   seekTargetMs?: number | null
   seekNonce?: number
+  cueSequence?: AvatarCueSequence | null
+  cueClipsById?: CueSequenceClipsMap
+  externalTimeMs?: number | null
+  transitionOverrideMs?: number | null
   overrideUrl?: string
   reloadNonce?: number
   forceNoWebGL?: boolean
@@ -29,6 +37,7 @@ export interface AvatarCanvasProps {
   onDiagnostics?: (diagnostics: AvatarRigDiagnostics) => void
   onClipProgress?: (currentMs: number, durationMs: number) => void
   onClipComplete?: (clipId: string) => void
+  onSequenceCueChange?: (event: SequenceCueChangeEvent) => void
 }
 
 interface CanvasErrorBoundaryProps {
@@ -74,6 +83,10 @@ function AvatarCanvasInner({
   clipLoop = false,
   seekTargetMs = null,
   seekNonce = 0,
+  cueSequence = null,
+  cueClipsById,
+  externalTimeMs = null,
+  transitionOverrideMs = null,
   overrideUrl,
   reloadNonce = 0,
   forceNoWebGL = false,
@@ -81,6 +94,7 @@ function AvatarCanvasInner({
   onDiagnostics,
   onClipProgress,
   onClipComplete,
+  onSequenceCueChange,
 }: AvatarCanvasProps) {
   const containerRef = useRef<HTMLDivElement | null>(null)
   const engineRef = useRef<VrmAvatarEngine | null>(null)
@@ -90,6 +104,7 @@ function AvatarCanvasInner({
     onDiagnostics,
     onClipProgress,
     onClipComplete,
+    onSequenceCueChange,
   })
   useEffect(() => {
     callbacksRef.current = {
@@ -97,8 +112,15 @@ function AvatarCanvasInner({
       onDiagnostics,
       onClipProgress,
       onClipComplete,
+      onSequenceCueChange,
     }
-  }, [onStateChange, onDiagnostics, onClipProgress, onClipComplete])
+  }, [
+    onStateChange,
+    onDiagnostics,
+    onClipProgress,
+    onClipComplete,
+    onSequenceCueChange,
+  ])
 
   const latestPropsRef = useRef({
     avatarId,
@@ -106,6 +128,10 @@ function AvatarCanvasInner({
     hidden,
     overrideUrl,
     clip,
+    cueSequence,
+    cueClipsById,
+    externalTimeMs,
+    transitionOverrideMs,
     clipPaused,
     clipLoop,
   })
@@ -116,10 +142,26 @@ function AvatarCanvasInner({
       hidden,
       overrideUrl,
       clip,
+      cueSequence,
+      cueClipsById,
+      externalTimeMs,
+      transitionOverrideMs,
       clipPaused,
       clipLoop,
     }
-  }, [avatarId, scale, hidden, overrideUrl, clip, clipPaused, clipLoop])
+  }, [
+    avatarId,
+    scale,
+    hidden,
+    overrideUrl,
+    clip,
+    cueSequence,
+    cueClipsById,
+    externalTimeMs,
+    transitionOverrideMs,
+    clipPaused,
+    clipLoop,
+  ])
 
   const lastLoadedRef = useRef<{
     avatarId: AvatarCharacterOption
@@ -146,6 +188,8 @@ function AvatarCanvasInner({
       onClipProgress: (cur, dur) =>
         callbacksRef.current.onClipProgress?.(cur, dur),
       onClipComplete: (id) => callbacksRef.current.onClipComplete?.(id),
+      onSequenceCueChange: (evt) =>
+        callbacksRef.current.onSequenceCueChange?.(evt),
     })
 
     const ready = engine.init()
@@ -159,7 +203,15 @@ function AvatarCanvasInner({
     const current = latestPropsRef.current
     engine.setScale(current.scale)
     engine.setHidden(current.hidden)
-    if (current.clip) {
+    if (current.cueSequence) {
+      engine.playSequence(current.cueSequence, current.cueClipsById ?? {}, {
+        loop: current.clipLoop,
+        paused: current.clipPaused,
+        transitionOverrideMs: current.transitionOverrideMs,
+        externalClock: current.externalTimeMs !== null,
+        startOffsetMs: current.externalTimeMs ?? 0,
+      })
+    } else if (current.clip) {
       engine.playClip(current.clip, {
         loop: current.clipLoop,
         paused: current.clipPaused,
@@ -206,10 +258,20 @@ function AvatarCanvasInner({
     engineRef.current?.setHidden(hidden)
   }, [hidden])
 
-  // Play or reset clip whenever clip or clipRunId changes (never restart on clipLoop toggle)
+  // Play or reset clip/sequence whenever source or clipRunId changes
   useEffect(() => {
     const engine = engineRef.current
     if (!engine) return
+    if (cueSequence) {
+      engine.playSequence(cueSequence, cueClipsById ?? {}, {
+        loop: latestPropsRef.current.clipLoop,
+        paused: latestPropsRef.current.clipPaused,
+        transitionOverrideMs: latestPropsRef.current.transitionOverrideMs,
+        externalClock: latestPropsRef.current.externalTimeMs !== null,
+        startOffsetMs: latestPropsRef.current.externalTimeMs ?? 0,
+      })
+      return
+    }
     if (!clip) {
       engine.resetNeutral()
       return
@@ -218,7 +280,18 @@ function AvatarCanvasInner({
       loop: latestPropsRef.current.clipLoop,
       paused: latestPropsRef.current.clipPaused,
     })
-  }, [clip, clipRunId])
+  }, [clip, cueSequence, cueClipsById, clipRunId])
+
+  // Update transition override live without restarting sequence
+  useEffect(() => {
+    engineRef.current?.setSequenceTransitionOverride(transitionOverrideMs)
+  }, [transitionOverrideMs])
+
+  // Sync external media clock (Studio currentTime) when provided
+  useEffect(() => {
+    if (externalTimeMs === null) return
+    engineRef.current?.setExternalSequenceTime(externalTimeMs)
+  }, [externalTimeMs])
 
   // Update loop mode without resetting clip playback position or pause state
   useEffect(() => {

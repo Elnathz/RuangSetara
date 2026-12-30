@@ -21,6 +21,11 @@ import {
   type CanonicalClipData,
   type CanonicalExpressionTrack,
 } from "./contracts"
+import {
+  evaluateCueSequenceAt,
+  type AvatarCueSequence,
+  type CueSequenceClipsMap,
+} from "./cue-sequencer"
 import { NEUTRAL_POSE_ROTATIONS } from "./rig-diagnostic-clip"
 
 const MAX_DPR = 1.5
@@ -130,11 +135,20 @@ function sampleExpressionTrack(
   return values[lo] + (values[lo + 1] - values[lo]) * alpha
 }
 
+export interface SequenceCueChangeEvent {
+  mode: "active" | "neutral"
+  activeCueIndex: number | null
+  activeClipId: string | null
+  reason?: string
+  effectiveTransitionMs: number
+}
+
 export interface VrmEngineCallbacks {
   onStateChange: (state: AvatarEngineState, errorMessage?: string) => void
   onDiagnostics?: (diagnostics: AvatarRigDiagnostics) => void
   onClipProgress?: (currentMs: number, durationMs: number) => void
   onClipComplete?: (clipId: string) => void
+  onSequenceCueChange?: (event: SequenceCueChangeEvent) => void
 }
 
 export class VrmAvatarEngine {
@@ -164,12 +178,21 @@ export class VrmAvatarEngine {
   private contextLost = false
   private readonly controlledExpressions = new Set<string>()
 
+  // Active multi-cue sequence state (S2-12 / S2-13 / Issue #27)
+  private activeSequence: AvatarCueSequence | null = null
+  private sequenceClips: CueSequenceClipsMap = {}
+  private sequenceTimeMs = 0
+  private sequenceTransitionOverrideMs: number | null = null
+  private sequenceExternalClock = false
+  private lastSequenceSignalKey: string | null = null
+
   // Reusable math objects (zero per-frame allocations)
   private readonly identityQuat = new THREE.Quaternion()
   private readonly neutralQuats = new Map<string, THREE.Quaternion>()
   private readonly scratchQuatA = new THREE.Quaternion()
   private readonly scratchQuatB = new THREE.Quaternion()
   private readonly scratchQuatOut = new THREE.Quaternion()
+  private readonly scratchQuatFrom = new THREE.Quaternion()
   private readonly scratchVec = new THREE.Vector3()
   private readonly xAxis = new THREE.Vector3(1, 0, 0)
 
@@ -275,7 +298,9 @@ export class VrmAvatarEngine {
   private handleContextRestored = (): void => {
     if (this.disposed) return
     this.contextLost = false
-    this.callbacks.onStateChange(this.activeClip ? "playing" : "ready")
+    this.callbacks.onStateChange(
+      this.activeClip || this.activeSequence ? "playing" : "ready"
+    )
     this.syncViewportSize()
     this.frameCamera()
     this.renderOnce()
@@ -377,7 +402,9 @@ export class VrmAvatarEngine {
 
       const diagnostics = this.collectDiagnostics(avatarId, nextVrm)
       this.callbacks.onDiagnostics?.(diagnostics)
-      this.callbacks.onStateChange(this.activeClip ? "playing" : "ready")
+      this.callbacks.onStateChange(
+        this.activeClip || this.activeSequence ? "playing" : "ready"
+      )
 
       if (!this.hidden) {
         this.lastTimestamp = performance.now()
@@ -539,6 +566,12 @@ export class VrmAvatarEngine {
       this.resetNeutral()
       return
     }
+    this.activeSequence = null
+    this.sequenceClips = {}
+    this.sequenceTimeMs = 0
+    this.sequenceExternalClock = false
+    this.lastSequenceSignalKey = null
+
     this.activeClip = clip
     this.clipTimeMs = Math.min(
       clip.duration_ms,
@@ -556,7 +589,102 @@ export class VrmAvatarEngine {
     this.callbacks.onClipProgress?.(this.clipTimeMs, clip.duration_ms)
   }
 
+  public playSequence(
+    sequence: AvatarCueSequence,
+    clipsById: CueSequenceClipsMap,
+    options?: {
+      startOffsetMs?: number
+      loop?: boolean
+      paused?: boolean
+      transitionOverrideMs?: number | null
+      externalClock?: boolean
+    }
+  ): void {
+    if (sequence.rig_version !== SUPPORTED_RIG_VERSION) {
+      this.resetNeutral()
+      this.callbacks.onSequenceCueChange?.({
+        mode: "neutral",
+        activeCueIndex: null,
+        activeClipId: null,
+        reason: "rig_mismatch",
+        effectiveTransitionMs: 0,
+      })
+      return
+    }
+
+    this.activeClip = null
+    this.clipTimeMs = 0
+    this.activeSequence = sequence
+    this.sequenceClips = clipsById
+    this.sequenceTimeMs = Math.min(
+      sequence.total_duration_ms,
+      Math.max(0, options?.startOffsetMs ?? 0)
+    )
+    this.clipPaused = options?.paused ?? false
+    this.clipLoop = options?.loop ?? false
+    this.sequenceTransitionOverrideMs = options?.transitionOverrideMs ?? null
+    this.sequenceExternalClock = options?.externalClock ?? false
+    this.lastSequenceSignalKey = null
+    this.lastProgressEmitMs = 0
+
+    if (this.vrm) {
+      this.callbacks.onStateChange(sequence.cues.length > 0 ? "playing" : "ready")
+      this.applyPoseAtCurrentState(0)
+      this.vrm.update(0)
+      this.renderOnce()
+    }
+    this.callbacks.onClipProgress?.(
+      this.sequenceTimeMs,
+      sequence.total_duration_ms
+    )
+  }
+
+  public setSequenceTransitionOverride(overrideMs: number | null): void {
+    this.sequenceTransitionOverrideMs = overrideMs
+    if (this.activeSequence && this.vrm) {
+      this.applyPoseAtCurrentState(0)
+      this.vrm.update(0)
+      this.renderOnce()
+    }
+  }
+
+  public setExternalSequenceTime(timeMs: number): void {
+    if (!this.activeSequence) return
+    this.sequenceExternalClock = true
+    this.sequenceTimeMs = Math.min(
+      this.activeSequence.total_duration_ms,
+      Math.max(0, timeMs)
+    )
+    if (this.vrm) {
+      this.applyPoseAtCurrentState(0)
+      this.vrm.update(0)
+      this.renderOnce()
+    }
+    this.callbacks.onClipProgress?.(
+      this.sequenceTimeMs,
+      this.activeSequence.total_duration_ms
+    )
+  }
+
   public seekTo(timeMs: number): void {
+    if (this.activeSequence) {
+      this.sequenceTimeMs = Math.min(
+        this.activeSequence.total_duration_ms,
+        Math.max(0, timeMs)
+      )
+      if (this.vrm) {
+        this.applyPoseAtCurrentState(0)
+        this.vrm.update(0)
+        this.renderOnce()
+      }
+      this.lastProgressEmitMs =
+        typeof performance !== "undefined" ? performance.now() : 0
+      this.callbacks.onClipProgress?.(
+        this.sequenceTimeMs,
+        this.activeSequence.total_duration_ms
+      )
+      return
+    }
     if (!this.activeClip) return
     this.clipTimeMs = Math.min(this.activeClip.duration_ms, Math.max(0, timeMs))
     if (this.vrm) {
@@ -580,6 +708,11 @@ export class VrmAvatarEngine {
   public resetNeutral(): void {
     this.activeClip = null
     this.clipTimeMs = 0
+    this.activeSequence = null
+    this.sequenceClips = {}
+    this.sequenceTimeMs = 0
+    this.sequenceExternalClock = false
+    this.lastSequenceSignalKey = null
     this.clipPaused = false
     this.clipLoop = false
     if (this.vrm) {
@@ -666,11 +799,172 @@ export class VrmAvatarEngine {
     }
   }
 
+  private applySequencePose(): void {
+    if (!this.vrm || !this.activeSequence) return
+
+    const evalRes = evaluateCueSequenceAt(
+      this.activeSequence,
+      this.sequenceTimeMs,
+      this.sequenceClips,
+      {
+        transitionOverrideMs: this.sequenceTransitionOverrideMs,
+        neutralFadeMs: TRANSITION_MS,
+        nowMs:
+          this.activeSequence.source === "live" ? Date.now() : undefined,
+      }
+    )
+
+    const signalKey =
+      evalRes.mode === "active"
+        ? `active:${evalRes.activeCueIndex}:${evalRes.activeClipId}:${evalRes.effectiveTransitionMs}`
+        : `neutral:${evalRes.reason}`
+    if (signalKey !== this.lastSequenceSignalKey) {
+      this.lastSequenceSignalKey = signalKey
+      this.callbacks.onSequenceCueChange?.(
+        evalRes.mode === "active"
+          ? {
+              mode: "active",
+              activeCueIndex: evalRes.activeCueIndex,
+              activeClipId: evalRes.activeClipId,
+              effectiveTransitionMs: evalRes.effectiveTransitionMs,
+            }
+          : {
+              mode: "neutral",
+              activeCueIndex: null,
+              activeClipId: null,
+              reason: evalRes.reason,
+              effectiveTransitionMs: 0,
+            }
+      )
+    }
+
+    if (evalRes.mode === "neutral") {
+      return
+    }
+
+    const { clip, localTimeMs, blend } = evalRes
+
+    if (blend.kind === "direct_join") {
+      const fromTrackMap = new Map<string, CanonicalBoneTrack>()
+      for (const t of blend.fromClip.tracks) {
+        fromTrackMap.set(t.bone, t)
+      }
+      const toTrackMap = new Map<string, CanonicalBoneTrack>()
+      for (const t of clip.tracks) {
+        toTrackMap.set(t.bone, t)
+      }
+      const allBones = new Set<string>([
+        ...fromTrackMap.keys(),
+        ...toTrackMap.keys(),
+      ])
+
+      for (const bone of allBones) {
+        if (!VALID_BONE_NAMES.has(bone)) continue
+        const node = this.vrm.humanoid.getNormalizedBoneNode(
+          bone as VRMHumanBoneName
+        )
+        if (!node) continue
+
+        const baseNeutral = this.neutralQuats.get(bone) ?? this.identityQuat
+        const fromTrack = fromTrackMap.get(bone)
+        const toTrack = toTrackMap.get(bone)
+
+        const fromQ = fromTrack
+          ? sampleQuaternionTrack(
+              fromTrack,
+              blend.fromTimeMs,
+              this.scratchQuatFrom,
+              this.scratchQuatA,
+              this.scratchQuatB
+            )
+          : this.scratchQuatFrom.copy(baseNeutral)
+
+        const toQ = toTrack
+          ? sampleQuaternionTrack(
+              toTrack,
+              localTimeMs,
+              this.scratchQuatOut,
+              this.scratchQuatA,
+              this.scratchQuatB
+            )
+          : this.scratchQuatOut.copy(baseNeutral)
+
+        node.quaternion.slerpQuaternions(fromQ, toQ, blend.alpha)
+      }
+
+      if (this.vrm.expressionManager) {
+        const fromExprMap = new Map<string, CanonicalExpressionTrack>()
+        for (const t of blend.fromClip.expression_tracks ?? []) {
+          fromExprMap.set(t.expression, t)
+        }
+        const toExprMap = new Map<string, CanonicalExpressionTrack>()
+        for (const t of clip.expression_tracks ?? []) {
+          toExprMap.set(t.expression, t)
+        }
+        const allExprs = new Set<string>([
+          ...fromExprMap.keys(),
+          ...toExprMap.keys(),
+        ])
+        for (const exprName of allExprs) {
+          this.controlledExpressions.add(exprName)
+          const fromVal = fromExprMap.has(exprName)
+            ? sampleExpressionTrack(fromExprMap.get(exprName)!, blend.fromTimeMs)
+            : 0
+          const toVal = toExprMap.has(exprName)
+            ? sampleExpressionTrack(toExprMap.get(exprName)!, localTimeMs)
+            : 0
+          this.vrm.expressionManager.setValue(
+            exprName,
+            fromVal + (toVal - fromVal) * blend.alpha
+          )
+        }
+      }
+      return
+    }
+
+    const weight = blend.kind === "neutral_fade" ? blend.weight : 1
+    for (const track of clip.tracks) {
+      if (!VALID_BONE_NAMES.has(track.bone)) continue
+      const node = this.vrm.humanoid.getNormalizedBoneNode(
+        track.bone as VRMHumanBoneName
+      )
+      if (!node) continue
+
+      const sampled = sampleQuaternionTrack(
+        track,
+        localTimeMs,
+        this.scratchQuatOut,
+        this.scratchQuatA,
+        this.scratchQuatB
+      )
+      if (weight >= 1) {
+        node.quaternion.copy(sampled)
+      } else {
+        const baseNeutral =
+          this.neutralQuats.get(track.bone) ?? this.identityQuat
+        node.quaternion.slerpQuaternions(baseNeutral, sampled, weight)
+      }
+    }
+
+    if (this.vrm.expressionManager && clip.expression_tracks) {
+      for (const exprTrack of clip.expression_tracks) {
+        this.controlledExpressions.add(exprTrack.expression)
+        const value = sampleExpressionTrack(exprTrack, localTimeMs) * weight
+        this.vrm.expressionManager.setValue(exprTrack.expression, value)
+      }
+    }
+  }
+
   private applyPoseAtCurrentState(deltaSec: number): void {
     if (!this.vrm) return
 
     this.idleClockSec += deltaSec
     this.applyNeutralPose(this.idleClockSec)
+
+    if (this.activeSequence) {
+      this.applySequencePose()
+      return
+    }
 
     const clip = this.activeClip
     if (!clip) return
@@ -739,6 +1033,47 @@ export class VrmAvatarEngine {
           this.clipTimeMs,
           this.activeClip.duration_ms
         )
+      }
+    } else if (
+      this.activeSequence &&
+      !this.clipPaused &&
+      !this.sequenceExternalClock
+    ) {
+      this.sequenceTimeMs += deltaSec * 1000
+      const totalMs = this.activeSequence.total_duration_ms
+      if (totalMs <= 0 || this.sequenceTimeMs >= totalMs) {
+        if (this.clipLoop && totalMs > 0) {
+          this.sequenceTimeMs = this.sequenceTimeMs % totalMs
+        } else {
+          const finishedId = this.activeSequence.id
+          this.activeSequence = null
+          this.sequenceClips = {}
+          this.sequenceTimeMs = 0
+          this.lastSequenceSignalKey = null
+          this.clipPaused = false
+          this.lastProgressEmitMs = nowMs
+          this.applyNeutralPose(this.idleClockSec)
+          this.vrm?.update(deltaSec)
+          this.renderOnce()
+          this.callbacks.onClipProgress?.(0, 0)
+          this.callbacks.onSequenceCueChange?.({
+            mode: "neutral",
+            activeCueIndex: null,
+            activeClipId: null,
+            reason: "completed",
+            effectiveTransitionMs: 0,
+          })
+          this.callbacks.onStateChange("ready")
+          this.callbacks.onClipComplete?.(finishedId)
+          return
+        }
+      }
+      if (
+        this.lastProgressEmitMs === 0 ||
+        nowMs - this.lastProgressEmitMs >= PROGRESS_EMIT_INTERVAL_MS
+      ) {
+        this.lastProgressEmitMs = nowMs
+        this.callbacks.onClipProgress?.(this.sequenceTimeMs, totalMs)
       }
     }
 
