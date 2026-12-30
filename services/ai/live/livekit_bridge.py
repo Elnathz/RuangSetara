@@ -82,6 +82,8 @@ class LiveKitBridge:
         transcribe: Callable[[bytes], Awaitable[str | None]],
         translate: Callable[[str], Resolution] | None = None,
         clock: Callable[[], datetime] | None = None,
+        initial_seq: int = 0,
+        initial_speaker_epoch: int = 0,
     ):
         self.room = room
         self.room_id = str(room_id)
@@ -91,10 +93,13 @@ class LiveKitBridge:
         self.transcribe = transcribe
         self.translate = translate
         self._clock = clock or (lambda: datetime.now(UTC))
-        self.audio = LiveSegmenter()
-        self.seq = 0
-        self._last_sent = 0
-        self._speaker_epoch = 0
+        start_speaker_epoch = max(0, int(initial_speaker_epoch))
+        self.audio = LiveSegmenter(initial_epoch=start_speaker_epoch)
+        start_seq = max(0, int(initial_seq))
+        self.seq = start_seq
+        self._last_sent = start_seq
+        self._speaker_epoch = start_speaker_epoch
+        self._recent_segments: deque[dict] = deque(maxlen=2)
         self._sending = asyncio.Lock()
         self._heartbeat: asyncio.Task | None = None
         self._worker: asyncio.Task | None = None
@@ -188,6 +193,75 @@ class LiveKitBridge:
     def audio_ready(self) -> bool:
         """True only after a valid frame from the currently authorized turn."""
         return self._ready_turn is not None and self._ready_turn is self.audio.turn and self._authorized()
+
+    def snapshot_state(self) -> dict:
+        """Return live-v1.md compliant state for GET /meetings/{id}/snapshot."""
+        if self._invalidated:
+            status: str = "disrupted"
+            reason: str | None = "bot_error"
+        elif self._busy:
+            status = "translating"
+            reason = None
+        else:
+            now = self._clock()
+            has_active_visual = self._authorized() and any(
+                end > now for end in self._visual_ends
+            )
+            if has_active_visual:
+                status = "signing"
+                reason = None
+            elif self.audio_ready:
+                status = "listening"
+                reason = None
+            else:
+                status = "idle"
+                reason = None
+
+        segments = [
+            {
+                **seg,
+                "animation_plan": (
+                    dict(seg["animation_plan"])
+                    if isinstance(seg.get("animation_plan"), dict)
+                    else None
+                ),
+            }
+            for seg in self._recent_segments
+        ]
+        segments.sort(key=lambda item: int(item["seq"]))
+        return {
+            "last_seq": self._last_sent if self._last_sent > 0 else None,
+            "status": status,
+            "reason": reason,
+            "recent_segments": segments,
+        }
+
+    def _record_recent_caption(self, caption_data: dict) -> None:
+        self._recent_segments.append(
+            {
+                "segment_id": caption_data["segment_id"],
+                "seq": caption_data["seq"],
+                "text_id": caption_data["text_id"],
+                "spoken_end_at": caption_data["spoken_end_at"],
+                "speaker_id": caption_data["speaker_id"],
+                "speaker_epoch": caption_data["speaker_epoch"],
+                "mode": None,
+                "animation_plan": None,
+            }
+        )
+
+    def _update_recent_segment(
+        self,
+        segment_id: str,
+        *,
+        mode: str | None,
+        animation_plan: dict | None = None,
+    ) -> None:
+        for seg in reversed(self._recent_segments):
+            if seg["segment_id"] == segment_id:
+                seg["mode"] = mode
+                seg["animation_plan"] = animation_plan
+                return
 
     def set_floor(self, identity: str | None) -> bool:
         """Apply an authenticated server decision, never a participant data packet.
@@ -513,7 +587,9 @@ class LiveKitBridge:
                 "reason": reason,
             },
         )
-        await self._send_packet("rs.status", json.dumps(event).encode("utf-8"), turn)
+        sent = await self._send_packet("rs.status", json.dumps(event).encode("utf-8"), turn)
+        if sent and status == "text_only":
+            self._update_recent_segment(segment_id, mode="text_only", animation_plan=None)
 
     async def _publish(self, segment, spoken_end, text, reason):
         turn = segment.turn
@@ -539,6 +615,7 @@ class LiveKitBridge:
                 caption_sent = await self._send_packet("rs.caption.final", packet, turn)
                 if not caption_sent:
                     return
+                self._record_recent_caption(event["data"])
             else:
                 self.seq -= 1
         # The limit applies to the complete encoded event, including JSON escapes.
@@ -601,6 +678,12 @@ class LiveKitBridge:
             plan_packet = json.dumps(plan_event, ensure_ascii=False).encode("utf-8")
             if len(plan_packet) <= MAX_PACKET:
                 sent = await self._send_packet("rs.animation.plan", plan_packet, turn)
+                if sent:
+                    self._update_recent_segment(
+                        segment_id,
+                        mode="supported",
+                        animation_plan=dict(plan_event["data"]),
+                    )
                 if sent and self.audio.is_current(segment) and self._authorized():
                     duration_ms = max(
                         cue["at_ms"] + cue["duration_ms"] for cue in resolution.cues

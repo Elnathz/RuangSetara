@@ -28,9 +28,9 @@ class Segment:
 
 
 class LiveSegmenter:
-    def __init__(self) -> None:
+    def __init__(self, *, initial_epoch: int = 0) -> None:
         self.turn: Turn | None = None
-        self._epoch = 0
+        self._epoch = max(0, int(initial_epoch))
         self._clock_ms = 0
         self._pcm = bytearray()
         self._speech_ms = 0

@@ -1,4 +1,7 @@
-import { getAiLiveSessionStatus } from "@/lib/server/ai-live-client"
+import {
+  getAiLiveSessionStatus,
+  normalizeLiveBridgeStatus,
+} from "@/lib/server/ai-live-client"
 import {
   apiError,
   apiSuccess,
@@ -115,12 +118,26 @@ export async function GET(
       requestId,
     })
 
+    const normalizedAi =
+      aiStatusRes.ok && aiStatusRes.data.room_epoch === meeting.room_epoch
+        ? normalizeLiveBridgeStatus(aiStatusRes.data.status, aiStatusRes.data.reason)
+        : { status: "disrupted" as const, reason: "bot_error" as const }
+
     const aiLive =
       aiStatusRes.ok &&
       aiStatusRes.data.room_epoch === meeting.room_epoch &&
-      aiStatusRes.data.status === "ready"
+      normalizedAi.status !== "disrupted"
         ? aiStatusRes.data
         : null
+
+    const lastSeq =
+      aiLive && typeof aiLive.last_seq === "number" && aiLive.last_seq > 0
+        ? aiLive.last_seq
+        : null
+    const recentSegments =
+      aiLive && Array.isArray(aiLive.recent_segments)
+        ? aiLive.recent_segments.slice(-2)
+        : []
 
     return apiSuccess(
       {
@@ -130,13 +147,13 @@ export async function GET(
         server_now: new Date().toISOString(),
         room_epoch: meeting.room_epoch,
         speaker_epoch: aiLive?.speaker_epoch ?? 0,
-        last_seq: null,
+        last_seq: lastSeq,
         active_speaker_id: aiLive?.active_speaker_id ?? null,
-        status: aiLive ? "ready" : "disrupted",
-        reason: aiLive ? null : (aiStatusRes.ok ? (aiStatusRes.data.reason ?? "bot_error") : "bot_error"),
+        status: normalizedAi.status,
+        reason: normalizedAi.reason,
         participants,
         raised_hands: raisedHands,
-        recent_segments: [],
+        recent_segments: recentSegments,
         repeat: repeatState,
       },
       { status: 200, requestId }

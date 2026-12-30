@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import logging
 import os
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import AbstractAsyncContextManager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 from uuid import UUID
@@ -20,6 +21,11 @@ logger = logging.getLogger(__name__)
 
 BotSessionFactory = Callable[..., AbstractAsyncContextManager[BotSession]]
 MAX_DISRUPTED_CACHE = 64
+MAX_SEQ_WATERMARK_CACHE = 128
+DEFAULT_STARTUP_TIMEOUT_SECONDS = 8.0
+LIVE_V1_STATUSES = frozenset(
+    {"idle", "listening", "translating", "signing", "text_only", "disrupted"}
+)
 
 
 def _catalog_dir() -> Path:
@@ -45,6 +51,17 @@ def _load_default_catalog() -> tuple[tuple[Rule, ...], dict[str, Clip], str]:
     return rules, {}, registry.version
 
 
+def _factory_accepts_kwarg(factory: Callable[..., Any], name: str) -> bool:
+    try:
+        sig = inspect.signature(factory)
+    except (TypeError, ValueError):
+        return False
+    for param in sig.parameters.values():
+        if param.kind == inspect.Parameter.VAR_KEYWORD or param.name == name:
+            return True
+    return False
+
+
 @dataclass
 class ActiveLiveBot:
     room_id: UUID
@@ -52,12 +69,15 @@ class ActiveLiveBot:
     context_id: str
     bot_identity: str
     stop_event: asyncio.Event
+    generation: int = 0
     task: asyncio.Task[None] | None = None
     session: BotSession | None = None
     active_speaker_id: UUID | None = None
     speaker_epoch: int = 0
-    status: str = "starting"
-    reason: str | None = None
+    last_seq: int | None = None
+    recent_segments: list[dict[str, Any]] = field(default_factory=list)
+    status: str = "disrupted"
+    reason: str | None = "bot_error"
 
 
 class LiveBotManager:
@@ -69,15 +89,36 @@ class LiveBotManager:
         worker: SpeechWorker | None = None,
         session_factory: BotSessionFactory = bot_session,
         catalog_loader: Callable[[], tuple[Sequence[Rule], Mapping[str, Clip], str]] = _load_default_catalog,
+        startup_timeout: float = DEFAULT_STARTUP_TIMEOUT_SECONDS,
     ) -> None:
         self._worker = worker or SpeechWorker()
         self._session_factory = session_factory
         self._catalog_loader = catalog_loader
+        self._startup_timeout = max(0.05, float(startup_timeout))
         self._lock = asyncio.Lock()
         self._active: ActiveLiveBot | None = None
+        self._generation: int = 0
+        self._pending_start: tuple[int, UUID, int] | None = None
         self._last_disrupted: dict[UUID, dict[str, Any]] = {}
+        self._epoch_high_water: dict[tuple[UUID, int], tuple[int, int]] = {}
+
+    def _record_seq_watermark_locked(self, record: ActiveLiveBot) -> None:
+        self._sync_from_bridge(record)
+        seq = record.last_seq if isinstance(record.last_seq, int) and record.last_seq > 0 else 0
+        sp_epoch = record.speaker_epoch if isinstance(record.speaker_epoch, int) and record.speaker_epoch > 0 else 0
+        if seq <= 0 and sp_epoch <= 0:
+            return
+        key = (record.room_id, record.room_epoch)
+        prev_seq, prev_sp = self._epoch_high_water.pop(key, (0, 0))
+        while len(self._epoch_high_water) >= MAX_SEQ_WATERMARK_CACHE:
+            oldest_key = next(iter(self._epoch_high_water))
+            self._epoch_high_water.pop(oldest_key, None)
+        self._epoch_high_water[key] = (max(prev_seq, seq), max(prev_sp, sp_epoch))
 
     def _record_disrupted_locked(self, record: ActiveLiveBot) -> None:
+        self._record_seq_watermark_locked(record)
+        record.status = "disrupted"
+        record.reason = "bot_error"
         self._last_disrupted.pop(record.room_id, None)
         while len(self._last_disrupted) >= MAX_DISRUPTED_CACHE:
             oldest_key = next(iter(self._last_disrupted))
@@ -108,26 +149,39 @@ class LiveBotManager:
                 and self._active.session is not None
                 and not self._active.session.invalidated.is_set()
             ):
+                self._sync_from_bridge(self._active)
                 return self._serialize(self._active)
 
+            self._generation += 1
+            my_gen = self._generation
+            self._pending_start = (my_gen, room_id, room_epoch)
+
             if self._active is not None:
+                self._record_seq_watermark_locked(self._active)
                 prev_task = self._detach_locked(self._active)
                 self._active = None
 
         if prev_task is not None:
-            await self._await_stopped(prev_task)
+            try:
+                await self._await_stopped(prev_task)
+            except BaseException:
+                if self._pending_start is not None and self._pending_start[0] == my_gen:
+                    self._pending_start = None
+                raise
 
         async with self._lock:
-            if self._active is not None:
-                prev_task2 = self._detach_locked(self._active)
-                self._active = None
-            else:
-                prev_task2 = None
+            # Reject stale start if superseded by a newer start_session, stop_session, or shutdown.
+            if self._generation != my_gen:
+                raise RuntimeError("Live bot startup was superseded or cancelled")
 
+            self._pending_start = None
             rules, manifest, glossary_version = self._catalog_loader()
             rig_version = os.getenv("RIG_VERSION", "").strip() or "rs-humanoid-v1"
             library_version = os.getenv("LIBRARY_VERSION", "").strip() or "rs-lib-v1"
             variant = os.getenv("SIGN_VARIANT", "").strip() or "bisindo"
+            initial_seq, initial_speaker_epoch = self._epoch_high_water.get(
+                (room_id, room_epoch), (0, 0)
+            )
 
             stop_event = asyncio.Event()
             record = ActiveLiveBot(
@@ -136,33 +190,45 @@ class LiveBotManager:
                 context_id=context_id,
                 bot_identity=f"rs-bot-{room_id}",
                 stop_event=stop_event,
+                generation=my_gen,
+                speaker_epoch=initial_speaker_epoch,
+                last_seq=initial_seq if initial_seq > 0 else None,
             )
+
+            factory_kwargs: dict[str, Any] = {
+                "url": livekit_url,
+                "token": bot_token,
+                "room_id": room_id,
+                "room_epoch": room_epoch,
+                "participants": tuple(participants),
+                "context_id": context_id,
+                "worker": self._worker,
+                "rules": rules,
+                "manifest": manifest,
+                "variant": variant,
+                "rig_version": rig_version,
+                "library_version": library_version,
+                "glossary_version": glossary_version,
+            }
+            if _factory_accepts_kwarg(self._session_factory, "initial_seq"):
+                factory_kwargs["initial_seq"] = initial_seq
+            if _factory_accepts_kwarg(self._session_factory, "initial_speaker_epoch"):
+                factory_kwargs["initial_speaker_epoch"] = initial_speaker_epoch
 
             async def _runner() -> None:
                 try:
-                    async with self._session_factory(
-                        url=livekit_url,
-                        token=bot_token,
-                        room_id=room_id,
-                        room_epoch=room_epoch,
-                        participants=tuple(participants),
-                        context_id=context_id,
-                        worker=self._worker,
-                        rules=rules,
-                        manifest=manifest,
-                        variant=variant,
-                        rig_version=rig_version,
-                        library_version=library_version,
-                        glossary_version=glossary_version,
-                    ) as session:
+                    async with self._session_factory(**factory_kwargs) as session:
                         async with self._lock:
-                            if stop_event.is_set() or self._active is not record:
+                            if (
+                                stop_event.is_set()
+                                or self._active is not record
+                                or self._generation != my_gen
+                            ):
                                 session.invalidate()
                                 ready.set()
                                 return
                             record.session = session
-                            record.status = "ready"
-                            record.reason = None
+                            self._sync_from_bridge(record)
                             self._last_disrupted.pop(room_id, None)
                             ready.set()
 
@@ -178,8 +244,6 @@ class LiveBotManager:
                             if inv_wait in done and not stop_event.is_set():
                                 async with self._lock:
                                     if not stop_event.is_set() and self._active is record:
-                                        record.status = "disrupted"
-                                        record.reason = "bot_disconnected"
                                         self._record_disrupted_locked(record)
                         finally:
                             for waiter in (stop_wait, inv_wait):
@@ -198,8 +262,6 @@ class LiveBotManager:
                     )
                     async with self._lock:
                         if not stop_event.is_set() and self._active is record:
-                            record.status = "disrupted"
-                            record.reason = "bot_error"
                             self._record_disrupted_locked(record)
                     if not ready.is_set():
                         startup_error.append(exc)
@@ -212,13 +274,10 @@ class LiveBotManager:
             )
             self._active = record
 
-        if prev_task2 is not None:
-            await self._await_stopped(prev_task2)
-
         # Release self._lock while waiting for LiveKit connection so stop_session can
-        # cancel an in-flight startup immediately without waiting up to 16 seconds.
+        # cancel an in-flight startup immediately. Timeout (default 8s) sits below web's 10s.
         try:
-            async with asyncio.timeout(16):
+            async with asyncio.timeout(self._startup_timeout):
                 await ready.wait()
         except TimeoutError as exc:
             timed_out_task: asyncio.Task[None] | None = None
@@ -226,8 +285,6 @@ class LiveBotManager:
                 if self._active is record:
                     timed_out_task = self._detach_locked(record)
                     self._active = None
-                    record.status = "disrupted"
-                    record.reason = "bot_timeout"
                     self._record_disrupted_locked(record)
             if timed_out_task is not None:
                 await self._await_stopped(timed_out_task)
@@ -247,8 +304,13 @@ class LiveBotManager:
             raise RuntimeError("Live bot failed to join room") from err
 
         async with self._lock:
-            if self._active is not record or record.stop_event.is_set():
+            if (
+                self._active is not record
+                or record.stop_event.is_set()
+                or self._generation != my_gen
+            ):
                 raise RuntimeError("Live bot startup was cancelled")
+            self._sync_from_bridge(record)
             return self._serialize(record)
 
     async def set_speaker_floor(
@@ -277,13 +339,11 @@ class LiveBotManager:
                     "speaker_epoch": active.speaker_epoch if active and active.room_id == room_id else 0,
                     "accepted": False,
                     "status": "disrupted",
-                    "reason": "bot_not_active",
+                    "reason": "bot_error",
                 }
 
             bridge = getattr(active.session, "bridge", None)
-            if participants is not None:
-                if len(participants) > 10:
-                    raise ValueError("Participant roster exceeds 10 humans")
+            if participants is not None and bridge is not None:
                 roster = getattr(bridge, "roster", None)
                 if isinstance(roster, dict):
                     roster.clear()
@@ -291,10 +351,9 @@ class LiveBotManager:
                         roster[str(uid)] = uid
 
             set_result = active.session.set_floor(room_id, room_epoch, speaker_id)
-
-            # LiveKitBridge.set_floor(None) releases the mic and returns False.
-            # Explicit floor revocation must clear active_speaker_id and report accepted=True.
             if speaker_id is None:
+                # LiveKitBridge.set_floor(None) releases the mic and returns False;
+                # revocation of speaker floor is still an accepted control decision.
                 active.active_speaker_id = None
                 accepted = True
             elif set_result:
@@ -322,12 +381,26 @@ class LiveBotManager:
         stopped_epoch: int | None = None
         async with self._lock:
             self._last_disrupted.pop(room_id, None)
+
+            if self._pending_start is not None:
+                _, pending_room, pending_epoch = self._pending_start
+                if pending_room == room_id and (room_epoch is None or pending_epoch == room_epoch):
+                    self._generation += 1
+                    self._pending_start = None
+                    return {
+                        "room_id": str(room_id),
+                        "room_epoch": pending_epoch,
+                        "stopped": True,
+                    }
+
             active = self._active
             if active is None or active.room_id != room_id:
                 return {"room_id": str(room_id), "stopped": False}
             if room_epoch is not None and active.room_epoch != room_epoch:
                 return {"room_id": str(room_id), "stopped": False}
+            self._generation += 1
             stopped_epoch = active.room_epoch
+            self._record_seq_watermark_locked(active)
             task_to_wait = self._detach_locked(active)
             self._active = None
 
@@ -339,10 +412,10 @@ class LiveBotManager:
         async with self._lock:
             active = self._active
             if active is not None and active.room_id == room_id:
-                if active.task is not None and active.task.done() and active.status == "ready":
-                    active.status = "disrupted"
-                    active.reason = "bot_stopped"
-                self._sync_from_bridge(active)
+                if active.task is not None and active.task.done():
+                    self._record_disrupted_locked(active)
+                else:
+                    self._sync_from_bridge(active)
                 return self._serialize(active)
             if room_id in self._last_disrupted:
                 return dict(self._last_disrupted[room_id])
@@ -352,14 +425,19 @@ class LiveBotManager:
                 "bot_identity": None,
                 "active_speaker_id": None,
                 "speaker_epoch": 0,
-                "status": "idle",
-                "reason": None,
+                "last_seq": None,
+                "recent_segments": [],
+                "status": "disrupted",
+                "reason": "bot_error",
             }
 
     async def shutdown(self) -> None:
         task_to_wait: asyncio.Task[None] | None = None
         async with self._lock:
+            self._generation += 1
+            self._pending_start = None
             if self._active is not None:
+                self._record_seq_watermark_locked(self._active)
                 task_to_wait = self._detach_locked(self._active)
                 self._active = None
         if task_to_wait is not None:
@@ -367,12 +445,23 @@ class LiveBotManager:
 
     @staticmethod
     def _sync_from_bridge(record: ActiveLiveBot) -> None:
-        bridge = getattr(record.session, "bridge", None)
-        if bridge is None:
+        session = record.session
+        if session is None or session.invalidated.is_set():
+            record.status = "disrupted"
+            record.reason = "bot_error"
             return
+
+        bridge = getattr(session, "bridge", None)
+        if bridge is None:
+            # Connected stub session without a LiveKitBridge: wait for speech (idle, never ready).
+            record.status = "idle"
+            record.reason = None
+            return
+
         bridge_epoch = getattr(bridge, "_speaker_epoch", None)
         if isinstance(bridge_epoch, int) and bridge_epoch >= 0:
             record.speaker_epoch = bridge_epoch
+
         audio = getattr(bridge, "audio", None)
         turn = getattr(audio, "turn", None)
         turn_speaker = getattr(turn, "speaker_id", None)
@@ -381,8 +470,39 @@ class LiveBotManager:
                 record.active_speaker_id = UUID(turn_speaker)
             except ValueError:
                 pass
-        elif turn is None:
+        elif audio is not None and turn is None:
             record.active_speaker_id = None
+
+        snapshot_fn = getattr(bridge, "snapshot_state", None)
+        if callable(snapshot_fn):
+            snap = snapshot_fn()
+            if isinstance(snap, Mapping):
+                last_seq = snap.get("last_seq")
+                if isinstance(last_seq, int) and last_seq > 0:
+                    record.last_seq = last_seq
+                recent = snap.get("recent_segments")
+                if isinstance(recent, list):
+                    record.recent_segments = recent
+                raw_status = snap.get("status")
+                if isinstance(raw_status, str) and raw_status in LIVE_V1_STATUSES:
+                    record.status = raw_status
+                    raw_reason = snap.get("reason")
+                    record.reason = raw_reason if isinstance(raw_reason, str) else None
+                    if record.status == "disrupted" and record.reason not in {
+                        "stt_unrecognized",
+                        "bot_error",
+                        "late_segment",
+                    }:
+                        record.reason = "bot_error"
+                    return
+
+        # Fallback for mock bridges without snapshot_state():
+        last_sent = getattr(bridge, "_last_sent", None)
+        if isinstance(last_sent, int) and last_sent > 0:
+            record.last_seq = last_sent
+        audio_ready = bool(getattr(bridge, "audio_ready", False))
+        record.status = "listening" if audio_ready else "idle"
+        record.reason = None
 
     @staticmethod
     def _detach_locked(record: ActiveLiveBot) -> asyncio.Task[None] | None:
@@ -413,6 +533,8 @@ class LiveBotManager:
             "bot_identity": record.bot_identity,
             "active_speaker_id": str(record.active_speaker_id) if record.active_speaker_id else None,
             "speaker_epoch": record.speaker_epoch,
+            "last_seq": record.last_seq,
+            "recent_segments": list(record.recent_segments),
             "status": record.status,
             "reason": record.reason,
         }

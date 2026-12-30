@@ -1,4 +1,8 @@
-import { startAiLiveSession } from "@/lib/server/ai-live-client"
+import {
+  getAiLiveSessionStatus,
+  normalizeLiveBridgeStatus,
+  startAiLiveSession,
+} from "@/lib/server/ai-live-client"
 import {
   apiError,
   apiSuccess,
@@ -155,23 +159,47 @@ export async function POST(
     }
 
     // Start internal AI translation bot (best-effort: media room stays active if AI is degraded, per TDD §7).
+    // Distinguish idempotent retry (already healthy bot on the same room_epoch) from a genuine restart.
     let translationStatus: "ready" | "disrupted" = "disrupted"
     try {
-      const botCreds = await createLiveKitBotToken({
-        roomId: row.id,
-        providerRoom: row.provider_room,
-      })
-      const aiRes = await startAiLiveSession({
-        roomId: row.id,
-        roomEpoch: row.room_epoch,
-        livekitUrl: botCreds.livekitUrl,
-        botToken: botCreds.token,
-        participants: [user.id],
-        contextId: row.context_id,
-        requestId,
-      })
-      if (aiRes.ok && aiRes.data.status === "ready") {
-        translationStatus = "ready"
+      let alreadyHealthy = false
+      if (row.was_already_active) {
+        const existing = await getAiLiveSessionStatus({
+          roomId: row.id,
+          requestId,
+        })
+        if (
+          existing.ok &&
+          existing.data.room_epoch === row.room_epoch &&
+          normalizeLiveBridgeStatus(existing.data.status, existing.data.reason).status !==
+            "disrupted"
+        ) {
+          alreadyHealthy = true
+          translationStatus = "ready"
+        }
+      }
+
+      if (!alreadyHealthy) {
+        const botCreds = await createLiveKitBotToken({
+          roomId: row.id,
+          providerRoom: row.provider_room,
+        })
+        const aiRes = await startAiLiveSession({
+          roomId: row.id,
+          roomEpoch: row.room_epoch,
+          livekitUrl: botCreds.livekitUrl,
+          botToken: botCreds.token,
+          participants: [user.id],
+          contextId: row.context_id,
+          requestId,
+        })
+        if (
+          aiRes.ok &&
+          normalizeLiveBridgeStatus(aiRes.data.status, aiRes.data.reason).status !==
+            "disrupted"
+        ) {
+          translationStatus = "ready"
+        }
       }
     } catch {
       translationStatus = "disrupted"

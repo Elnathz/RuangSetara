@@ -3,6 +3,7 @@ import test from "node:test"
 
 import {
   getAiLiveSessionStatus,
+  normalizeLiveBridgeStatus,
   setAiLiveSpeaker,
   startAiLiveSession,
   stopAiLiveSession,
@@ -85,7 +86,9 @@ test("ai-live-client sends X-Internal-Token & X-Request-Id and degrades graceful
             bot_identity: "rs-bot-00000000-0000-4000-8000-000000000901",
             active_speaker_id: null,
             speaker_epoch: 0,
-            status: "ready",
+            last_seq: null,
+            recent_segments: [],
+            status: "idle",
             reason: null,
           },
         }),
@@ -102,7 +105,7 @@ test("ai-live-client sends X-Internal-Token & X-Request-Id and degrades graceful
             active_speaker_id: "00000000-0000-4000-8000-000000000902",
             speaker_epoch: 1,
             accepted: true,
-            status: "ready",
+            status: "idle",
             reason: null,
           },
         }),
@@ -178,4 +181,93 @@ test("ai-live-client sends X-Internal-Token & X-Request-Id and degrades graceful
     { baseUrl: "http://ai:8000", internalToken: "", fetchImpl: mockFetch }
   )
   assert.equal(unconfigured.ok, false)
+})
+
+test("normalizeLiveBridgeStatus enforces live-v1.md status enum and normalizes bot reasons to bot_error", () => {
+  assert.deepEqual(normalizeLiveBridgeStatus("idle", null), {
+    status: "idle",
+    reason: null,
+  })
+  assert.deepEqual(normalizeLiveBridgeStatus("listening", "bot_error"), {
+    status: "listening",
+    reason: null,
+  })
+  assert.deepEqual(normalizeLiveBridgeStatus("text_only", "no_supported_sign"), {
+    status: "text_only",
+    reason: "no_supported_sign",
+  })
+  assert.deepEqual(normalizeLiveBridgeStatus("disrupted", "stt_unrecognized"), {
+    status: "disrupted",
+    reason: "stt_unrecognized",
+  })
+  // Internal bot disruption codes must be normalized to "bot_error"
+  for (const internalReason of [
+    "bot_disconnected",
+    "bot_timeout",
+    "bot_stopped",
+    "bot_not_active",
+    null,
+  ]) {
+    assert.deepEqual(normalizeLiveBridgeStatus("disrupted", internalReason), {
+      status: "disrupted",
+      reason: "bot_error",
+    })
+  }
+  // Non-contract statuses such as legacy "ready" or "starting" fail closed to disrupted/bot_error
+  assert.deepEqual(normalizeLiveBridgeStatus("ready", null), {
+    status: "disrupted",
+    reason: "bot_error",
+  })
+  assert.deepEqual(normalizeLiveBridgeStatus("starting", null), {
+    status: "disrupted",
+    reason: "bot_error",
+  })
+})
+
+test("startAiLiveSession sends DELETE stop reconciliation on timeout to prevent orphaned bots", async () => {
+  const calls: Array<{ method: string; url: string }> = []
+  const mockFetch: typeof fetch = async (input, init) => {
+    const method = init?.method ?? "GET"
+    const url = String(input)
+    calls.push({ method, url })
+
+    if (method === "POST") {
+      const err = new Error("The operation was aborted due to timeout")
+      err.name = "TimeoutError"
+      throw err
+    }
+
+    return new Response(
+      JSON.stringify({ data: { room_id: "00000000-0000-4000-8000-000000000901", stopped: true } }),
+      { status: 200, headers: { "Content-Type": "application/json" } }
+    )
+  }
+
+  const res = await startAiLiveSession(
+    {
+      roomId: "00000000-0000-4000-8000-000000000901",
+      roomEpoch: 3,
+      livekitUrl: TEST_URL,
+      botToken: "header.payload.sig",
+      participants: [],
+      contextId: "general",
+      requestId: "req-timeout",
+    },
+    {
+      baseUrl: "http://ai:8000",
+      internalToken: "test-secret",
+      fetchImpl: mockFetch,
+      startTimeoutMs: 50,
+    }
+  )
+
+  assert.equal(res.ok, false)
+  assert.equal(calls.length, 2)
+  assert.equal(calls[0].method, "POST")
+  assert.equal(calls[1].method, "DELETE")
+  assert.ok(
+    calls[1].url.endsWith(
+      "/internal/v1/live/sessions/00000000-0000-4000-8000-000000000901?room_epoch=3"
+    )
+  )
 })

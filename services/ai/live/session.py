@@ -63,6 +63,8 @@ async def bot_session(
     rig_version: str,
     library_version: str,
     glossary_version: str = "",
+    initial_seq: int = 0,
+    initial_speaker_epoch: int = 0,
 ) -> AsyncIterator[BotSession]:
     """Join with a server-issued token. Exit on invalidation and get a fresh roster.
 
@@ -125,6 +127,8 @@ async def bot_session(
                 new_vad=lambda: new_vad(mode=2),
                 transcribe=recognize,
                 translate=translate,
+                initial_seq=initial_seq,
+                initial_speaker_epoch=initial_speaker_epoch,
             ) as bridge:
                 bridge.set_floor(None)
                 session = BotSession(bridge)

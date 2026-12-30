@@ -1,13 +1,57 @@
 import { isValidUuid } from "./meeting-validation.ts"
 
+export type LiveTranslationStatus =
+  | "idle"
+  | "listening"
+  | "translating"
+  | "signing"
+  | "text_only"
+  | "disrupted"
+
+export type LiveTranslationReason =
+  | "no_supported_sign"
+  | "late_segment"
+  | "stt_unrecognized"
+  | "bot_error"
+  | null
+
+export interface LiveAnimationCue {
+  clip_id: string
+  at_ms: number
+  duration_ms: number
+  transition_ms: number
+}
+
+export interface LiveAnimationPlan {
+  segment_id: string
+  library_version: string
+  rig_version: string
+  starts_at: string
+  expires_at: string
+  cues: LiveAnimationCue[]
+}
+
+export interface LiveRecentSegment {
+  segment_id: string
+  seq: number
+  text_id: string
+  spoken_end_at: string
+  speaker_id: string
+  speaker_epoch: number
+  mode: "supported" | "text_only" | null
+  animation_plan: LiveAnimationPlan | null
+}
+
 export interface AiLiveSessionStatus {
   room_id: string
   room_epoch: number | null
   bot_identity: string | null
   active_speaker_id: string | null
   speaker_epoch: number
-  status: "ready" | "starting" | "disrupted" | "idle"
-  reason: string | null
+  last_seq: number | null
+  recent_segments: LiveRecentSegment[]
+  status: LiveTranslationStatus
+  reason: LiveTranslationReason
 }
 
 export interface AiLiveSpeakerResult {
@@ -16,21 +60,69 @@ export interface AiLiveSpeakerResult {
   active_speaker_id: string | null
   speaker_epoch: number
   accepted: boolean
-  status: string
-  reason: string | null
+  status: LiveTranslationStatus
+  reason: LiveTranslationReason
 }
 
 export type AiBridgeResult<T> =
   | { ok: true; data: T }
-  | { ok: false; status: number; reason: string }
+  | { ok: false; status: number; reason: "bot_error"; timedOut?: boolean }
 
 export interface AiClientConfig {
   baseUrl: string
   internalToken: string
   fetchImpl?: typeof fetch
+  startTimeoutMs?: number
 }
 
 const ALLOWED_SPEAKER_KEYS = new Set(["speaker_id"])
+const LIVE_STATUS_SET = new Set<LiveTranslationStatus>([
+  "idle",
+  "listening",
+  "translating",
+  "signing",
+  "text_only",
+  "disrupted",
+])
+const TEXT_ONLY_REASONS = new Set<Exclude<LiveTranslationReason, null>>([
+  "no_supported_sign",
+  "late_segment",
+])
+const DISRUPTED_REASONS = new Set<Exclude<LiveTranslationReason, null>>([
+  "stt_unrecognized",
+  "bot_error",
+  "late_segment",
+])
+
+export function normalizeLiveBridgeStatus(
+  rawStatus: unknown,
+  rawReason: unknown
+): { status: LiveTranslationStatus; reason: LiveTranslationReason } {
+  if (
+    typeof rawStatus !== "string" ||
+    !LIVE_STATUS_SET.has(rawStatus as LiveTranslationStatus)
+  ) {
+    return { status: "disrupted", reason: "bot_error" }
+  }
+  const status = rawStatus as LiveTranslationStatus
+  if (status === "disrupted") {
+    const reason =
+      typeof rawReason === "string" &&
+      DISRUPTED_REASONS.has(rawReason as Exclude<LiveTranslationReason, null>)
+        ? (rawReason as LiveTranslationReason)
+        : "bot_error"
+    return { status, reason }
+  }
+  if (status === "text_only") {
+    const reason =
+      typeof rawReason === "string" &&
+      TEXT_ONLY_REASONS.has(rawReason as Exclude<LiveTranslationReason, null>)
+        ? (rawReason as LiveTranslationReason)
+        : "no_supported_sign"
+    return { status, reason }
+  }
+  return { status, reason: null }
+}
 
 export function validateSpeakerFloorInput(
   raw: unknown
@@ -74,6 +166,7 @@ function resolveAiClientConfig(override?: Partial<AiClientConfig>): AiClientConf
     baseUrl,
     internalToken,
     fetchImpl: override?.fetchImpl ?? fetch,
+    startTimeoutMs: override?.startTimeoutMs,
   }
 }
 
@@ -120,8 +213,10 @@ async function aiInternalRequest<T>(
       return { ok: false, status: 502, reason: "bot_error" }
     }
     return { ok: true, data: parsed.data }
-  } catch {
-    return { ok: false, status: 503, reason: "bot_error" }
+  } catch (err) {
+    const name = err instanceof Error ? err.name : ""
+    const timedOut = name === "TimeoutError" || name === "AbortError"
+    return { ok: false, status: 503, reason: "bot_error", timedOut }
   }
 }
 
@@ -137,20 +232,37 @@ export async function startAiLiveSession(
   },
   config?: Partial<AiClientConfig>
 ): Promise<AiBridgeResult<AiLiveSessionStatus>> {
-  return aiInternalRequest<AiLiveSessionStatus>("/internal/v1/live/sessions", {
-    method: "POST",
-    body: {
-      room_id: params.roomId,
-      room_epoch: params.roomEpoch,
-      livekit_url: params.livekitUrl,
-      bot_token: params.botToken,
-      participants: params.participants,
-      context_id: params.contextId,
-    },
-    requestId: params.requestId,
-    timeoutMs: 10_000,
-    config,
-  })
+  const result = await aiInternalRequest<AiLiveSessionStatus>(
+    "/internal/v1/live/sessions",
+    {
+      method: "POST",
+      body: {
+        room_id: params.roomId,
+        room_epoch: params.roomEpoch,
+        livekit_url: params.livekitUrl,
+        bot_token: params.botToken,
+        participants: params.participants,
+        context_id: params.contextId,
+      },
+      requestId: params.requestId,
+      timeoutMs: config?.startTimeoutMs ?? 10_000,
+      config,
+    }
+  )
+
+  if (!result.ok && result.timedOut) {
+    // Reconcile/cancel any late-starting bot so web never leaves an orphaned bot in LiveKit.
+    await stopAiLiveSession(
+      {
+        roomId: params.roomId,
+        roomEpoch: params.roomEpoch,
+        requestId: params.requestId,
+      },
+      config
+    )
+  }
+
+  return result
 }
 
 export async function setAiLiveSpeaker(
@@ -173,7 +285,7 @@ export async function setAiLiveSpeaker(
         ...(params.participants ? { participants: params.participants } : {}),
       },
       requestId: params.requestId,
-      timeoutMs: 2_500,
+      timeoutMs: 3_000,
       config,
     }
   )
@@ -187,14 +299,16 @@ export async function stopAiLiveSession(
   },
   config?: Partial<AiClientConfig>
 ): Promise<AiBridgeResult<{ room_id: string; stopped: boolean }>> {
-  const query =
-    params.roomEpoch !== undefined ? `?room_epoch=${encodeURIComponent(String(params.roomEpoch))}` : ""
+  const qs =
+    typeof params.roomEpoch === "number"
+      ? `?room_epoch=${encodeURIComponent(String(params.roomEpoch))}`
+      : ""
   return aiInternalRequest<{ room_id: string; stopped: boolean }>(
-    `/internal/v1/live/sessions/${encodeURIComponent(params.roomId)}${query}`,
+    `/internal/v1/live/sessions/${encodeURIComponent(params.roomId)}${qs}`,
     {
       method: "DELETE",
       requestId: params.requestId,
-      timeoutMs: 2_500,
+      timeoutMs: 5_000,
       config,
     }
   )

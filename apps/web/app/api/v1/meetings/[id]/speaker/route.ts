@@ -1,4 +1,5 @@
 import {
+  normalizeLiveBridgeStatus,
   setAiLiveSpeaker,
   validateSpeakerFloorInput,
 } from "@/lib/server/ai-live-client"
@@ -154,6 +155,11 @@ export async function POST(
       )
     }
 
+    const normalized = normalizeLiveBridgeStatus(
+      aiRes.data.status,
+      aiRes.data.reason
+    )
+
     return apiSuccess(
       {
         meeting_id: meeting.id,
@@ -161,8 +167,8 @@ export async function POST(
         active_speaker_id: aiRes.data.active_speaker_id,
         speaker_epoch: aiRes.data.speaker_epoch,
         accepted: aiRes.data.accepted,
-        status: aiRes.data.status,
-        reason: aiRes.data.reason,
+        status: normalized.status,
+        reason: normalized.reason,
       },
       { status: 200, requestId }
     )
