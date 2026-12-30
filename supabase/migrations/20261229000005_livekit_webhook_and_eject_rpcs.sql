@@ -183,7 +183,6 @@ DECLARE
   v_open_sids integer := 0;
   v_open_null_joins integer := 0;
   v_unmatched_null_leaves integer := 0;
-  v_sid_was_joined boolean := false;
   v_other_active_sid text;
   v_retry_kick boolean := false;
   v_outcome text := 'ignored_event_type';
@@ -585,18 +584,6 @@ BEGIN
 
           IF v_sid IS NULL THEN
             v_unmatched_null_leaves := v_unmatched_null_leaves + 1;
-          ELSE
-            SELECT EXISTS (
-              SELECT 1
-              FROM public.livekit_webhook_events j
-              WHERE j.meeting_id = v_meeting.id
-                AND j.participant_identity = v_identity
-                AND j.applied_seq > v_last_left_seq
-                AND j.event_type = 'participant_joined'
-                AND j.outcome IN ('joined', 'joined_concurrent_sid')
-                AND j.participant_sid = v_sid
-            )
-            INTO v_sid_was_joined;
           END IF;
 
           IF (v_open_sids + v_open_null_joins - v_unmatched_null_leaves) > 0 THEN
@@ -607,9 +594,12 @@ BEGIN
             WHERE mm.meeting_id = v_meeting.id
               AND mm.user_id = v_target_uid;
 
-            -- Signal provider roster reconciliation when connection identity is ambiguous
-            -- (null-SID leave, or unseen SID while null-SID joins exist).
-            IF v_sid IS NULL OR (v_open_null_joins > 0 AND NOT v_sid_was_joined) THEN
+            -- Signal provider roster reconciliation whenever any null-SID join or
+            -- null-SID leave exists in the active connection window, because 1-to-1
+            -- SID pairing is ambiguous across arbitrary leave orderings.
+            IF v_sid IS NULL
+              OR v_open_null_joins > 0
+              OR v_unmatched_null_leaves > 0 THEN
               v_outcome := 'left_ambiguous_reconcile';
             ELSE
               v_outcome := 'left_other_sid_active';

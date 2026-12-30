@@ -78,6 +78,12 @@ test("SQL migration enforces strict service_role webhook isolation, RLS, lock or
   assert.match(sql, /room_full_blocked/)
   assert.match(sql, /ignored_not_joined/)
   assert.match(sql, /ignored_stale/)
+  assert.match(sql, /left_ambiguous_reconcile/)
+  assert.match(sql, /reconcile_livekit_participant_absent/)
+  assert.match(
+    sql,
+    /IF v_sid IS NULL\s+OR v_open_null_joins > 0\s+OR v_unmatched_null_leaves > 0 THEN\s+v_outcome := 'left_ambiguous_reconcile';/
+  )
   assert.match(sql, /idx_livekit_webhook_events_sid_lookup/)
 
   // Epoch-bound provider_room prevents stale room_finished from ending newer active sessions
