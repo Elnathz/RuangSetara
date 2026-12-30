@@ -1,0 +1,494 @@
+import assert from "node:assert/strict"
+import { existsSync } from "node:fs"
+import { registerHooks } from "node:module"
+import { dirname, resolve } from "node:path"
+import test from "node:test"
+import { fileURLToPath, pathToFileURL } from "node:url"
+
+const WEB_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..")
+
+registerHooks({
+  resolve(specifier, context, nextResolve) {
+    if (specifier.startsWith("@/")) {
+      const rel = specifier.slice(2)
+      for (const suffix of ["", ".ts", ".tsx", "/index.ts"]) {
+        const candidate = resolve(WEB_ROOT, `${rel}${suffix}`)
+        if (existsSync(candidate)) {
+          return nextResolve(pathToFileURL(candidate).href, context)
+        }
+      }
+    }
+    if (
+      (specifier.startsWith("./") || specifier.startsWith("../")) &&
+      !specifier.endsWith(".ts") &&
+      !specifier.endsWith(".js") &&
+      !specifier.endsWith(".mjs") &&
+      context.parentURL
+    ) {
+      const base = resolve(dirname(fileURLToPath(context.parentURL)), specifier)
+      for (const suffix of [".ts", ".tsx", "/index.ts"]) {
+        const candidate = `${base}${suffix}`
+        if (existsSync(candidate)) {
+          return nextResolve(pathToFileURL(candidate).href, context)
+        }
+      }
+    }
+    return nextResolve(specifier, context)
+  },
+})
+
+const {
+  acknowledgeRepeatRequest,
+  closeRepeatRequest,
+  createRepeatRequest,
+  ejectMeetingParticipant,
+  getMeetingSnapshot,
+  isUuidString,
+  setMeetingHandRaise,
+} = await import("../features/live/meetings-api.ts")
+const {
+  DEFAULT_SNAPSHOT_POLL_MS,
+  generateClientRequestUuid,
+  getRepeatStatusCopy,
+  mergeServerRosterWithHands,
+  reconcileServerRepeatState,
+  resolveRepeatSubmitGuard,
+  resolveSnapshotPollOutcome,
+} = await import("../features/live/room-controls-helpers.ts")
+
+function jsonResponse(body, status = 200, extraHeaders = {}) {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: {
+      "Content-Type": "application/json",
+      ...extraHeaders,
+    },
+  })
+}
+
+const MEETING_ID = "00000000-0000-4000-8000-000000000101"
+const HOST_ID = "00000000-0000-4000-8000-000000000301"
+const PARTICIPANT_ID = "00000000-0000-4000-8000-000000000302"
+const SEGMENT_ID = "00000000-0000-4000-8000-000000000202"
+const REQ_ID = "00000000-0000-4000-8000-000000000801"
+
+test("createRepeatRequest sends request_id + Idempotency-Key without trusted caption text, supporting context, general, dedupe, and 429 cooldown", async () => {
+  // 1. With segment context (201 created)
+  const reqUuid = generateClientRequestUuid()
+  assert.equal(isUuidString(reqUuid), true)
+
+  const created = await createRepeatRequest(
+    MEETING_ID,
+    { request_id: reqUuid, last_seen_segment_id: SEGMENT_ID },
+    {
+      fetchImpl: async (url, init) => {
+        assert.equal(url, `/api/v1/meetings/${MEETING_ID}/repeat`)
+        assert.equal(init.method, "POST")
+        assert.equal(init.headers["Idempotency-Key"], reqUuid)
+        const body = JSON.parse(init.body)
+        assert.deepEqual(body, {
+          request_id: reqUuid,
+          last_seen_segment_id: SEGMENT_ID,
+        })
+        assert.equal("context_text" in body, false)
+        return jsonResponse(
+          {
+            data: {
+              request_id: reqUuid,
+              requester_id: PARTICIPANT_ID,
+              requester_name: "Peserta A",
+              segment_id: SEGMENT_ID,
+              context_text: null,
+              speaker_name: null,
+              status: "pending",
+              created_at: "2026-12-30T07:00:00Z",
+              acknowledged_at: null,
+              closed_at: null,
+              deduped: false,
+            },
+            request_id: "r-rep-1",
+          },
+          201
+        )
+      },
+    }
+  )
+  assert.equal(created.ok, true)
+  assert.equal(created.status, 201)
+  assert.equal(created.data.deduped, false)
+  assert.equal(created.data.segment_id, SEGMENT_ID)
+
+  // 2. General repeat request without segment context (200 deduped)
+  const generalDeduped = await createRepeatRequest(
+    MEETING_ID,
+    { request_id: REQ_ID, last_seen_segment_id: null },
+    {
+      fetchImpl: async (_url, init) => {
+        const body = JSON.parse(init.body)
+        assert.equal(body.last_seen_segment_id, null)
+        return jsonResponse(
+          {
+            data: {
+              request_id: REQ_ID,
+              requester_id: PARTICIPANT_ID,
+              requester_name: "Peserta A",
+              segment_id: null,
+              context_text: null,
+              speaker_name: null,
+              status: "pending",
+              created_at: "2026-12-30T07:00:02Z",
+              acknowledged_at: null,
+              closed_at: null,
+              deduped: true,
+            },
+            request_id: "r-rep-2",
+          },
+          200
+        )
+      },
+    }
+  )
+  assert.equal(generalDeduped.ok, true)
+  assert.equal(generalDeduped.status, 200)
+  assert.equal(generalDeduped.data.deduped, true)
+  assert.equal(generalDeduped.data.segment_id, null)
+
+  // 3. Cooldown 429 parses Retry-After
+  const cooledDown = await createRepeatRequest(
+    MEETING_ID,
+    { request_id: REQ_ID, last_seen_segment_id: null },
+    {
+      fetchImpl: async () =>
+        jsonResponse(
+          {
+            error: {
+              code: "RATE_LIMITED",
+              message: "Tunggu beberapa detik sebelum mengirim Minta Ulang baru.",
+              retryable: true,
+            },
+            request_id: "r-429",
+          },
+          429,
+          { "Retry-After": "5" }
+        ),
+    }
+  )
+  assert.equal(cooledDown.ok, false)
+  assert.equal(cooledDown.status, 429)
+  assert.equal(cooledDown.retryAfterSeconds, 5)
+})
+
+test("host ack/close repeat, hand raise, eject (204 & 503 retryable), and snapshot APIs follow S2-03 & S2-04 contracts", async () => {
+  // 1. Host ack
+  const acked = await acknowledgeRepeatRequest(MEETING_ID, REQ_ID, {
+    fetchImpl: async (url, init) => {
+      assert.equal(url, `/api/v1/meetings/${MEETING_ID}/repeat/${REQ_ID}/ack`)
+      assert.equal(init.method, "POST")
+      return jsonResponse({
+        data: {
+          request_id: REQ_ID,
+          requester_id: PARTICIPANT_ID,
+          requester_name: "Peserta A",
+          segment_id: SEGMENT_ID,
+          context_text: null,
+          speaker_name: null,
+          status: "acknowledged",
+          created_at: "2026-12-30T07:00:00Z",
+          acknowledged_at: "2026-12-30T07:00:05Z",
+          closed_at: null,
+        },
+        request_id: "r-ack",
+      })
+    },
+  })
+  assert.equal(acked.ok, true)
+  assert.equal(acked.data.status, "acknowledged")
+
+  // 2. Non-host forbidden on close
+  const nonHostClose = await closeRepeatRequest(MEETING_ID, REQ_ID, {
+    fetchImpl: async () =>
+      jsonResponse(
+        {
+          error: {
+            code: "FORBIDDEN",
+            message: "Hanya host yang dapat menyelesaikan permintaan Minta Ulang.",
+            retryable: false,
+          },
+          request_id: "r-403",
+        },
+        403
+      ),
+  })
+  assert.equal(nonHostClose.ok, false)
+  assert.equal(nonHostClose.code, "FORBIDDEN")
+
+  // 3. Hand raise returns raised_hands[] and surfaces ROOM_EJECTED
+  const raised = await setMeetingHandRaise(MEETING_ID, true, {
+    fetchImpl: async (url, init) => {
+      assert.equal(url, `/api/v1/meetings/${MEETING_ID}/hand`)
+      assert.deepEqual(JSON.parse(init.body), { raised: true })
+      return jsonResponse({
+        data: {
+          meeting_id: MEETING_ID,
+          user_id: PARTICIPANT_ID,
+          display_name: "Peserta A",
+          raised: true,
+          updated_at: "2026-12-30T07:01:00Z",
+          raised_hands: [
+            {
+              user_id: PARTICIPANT_ID,
+              display_name: "Peserta A",
+              raised: true,
+              updated_at: "2026-12-30T07:01:00Z",
+            },
+          ],
+        },
+        request_id: "r-hand",
+      })
+    },
+  })
+  assert.equal(raised.ok, true)
+  assert.equal(raised.data.raised, true)
+  assert.equal(raised.data.raised_hands.length, 1)
+
+  const ejectedHand = await setMeetingHandRaise(MEETING_ID, true, {
+    fetchImpl: async () =>
+      jsonResponse(
+        {
+          error: {
+            code: "ROOM_EJECTED",
+            message: "Anda telah dikeluarkan oleh host.",
+            retryable: false,
+          },
+          request_id: "r-ej",
+        },
+        403
+      ),
+  })
+  assert.equal(ejectedHand.ok, false)
+  assert.equal(ejectedHand.code, "ROOM_EJECTED")
+
+  // 4. Eject participant returns 204 or retryable 503
+  const ejectedOk = await ejectMeetingParticipant(MEETING_ID, PARTICIPANT_ID, {
+    fetchImpl: async (url, init) => {
+      assert.equal(url, `/api/v1/meetings/${MEETING_ID}/eject`)
+      assert.deepEqual(JSON.parse(init.body), { target_user_id: PARTICIPANT_ID })
+      return new Response(null, { status: 204, headers: { "X-Request-Id": "r-204" } })
+    },
+  })
+  assert.equal(ejectedOk.ok, true)
+  assert.equal(ejectedOk.status, 204)
+
+  const ejectedRetryable = await ejectMeetingParticipant(
+    MEETING_ID,
+    PARTICIPANT_ID,
+    {
+      fetchImpl: async () =>
+        jsonResponse(
+          {
+            error: {
+              code: "PROVIDER_UNAVAILABLE",
+              message: "Peserta diblokir, tetapi gagal diputus dari LiveKit.",
+              retryable: true,
+            },
+            request_id: "r-503",
+          },
+          503
+        ),
+    }
+  )
+  assert.equal(ejectedRetryable.ok, false)
+  assert.equal(ejectedRetryable.status, 503)
+  assert.equal(ejectedRetryable.retryable, true)
+
+  // 5. Snapshot parses roster + repeat queue
+  const snap = await getMeetingSnapshot(MEETING_ID, {
+    fetchImpl: async (url) => {
+      assert.equal(url, `/api/v1/meetings/${MEETING_ID}/snapshot`)
+      return jsonResponse({
+        data: {
+          room_id: MEETING_ID,
+          context_id: "ipa_wujud",
+          bot_identity: null,
+          server_now: "2026-12-30T07:02:00Z",
+          room_epoch: 1,
+          speaker_epoch: 0,
+          last_seq: null,
+          active_speaker_id: HOST_ID,
+          status: "disrupted",
+          reason: "bot_error",
+          participants: [
+            { id: HOST_ID, display_name: "Pengajar", role: "host" },
+            { id: PARTICIPANT_ID, display_name: "Peserta A", role: "participant" },
+          ],
+          recent_segments: [],
+          repeat: { my_pending: null, host_queue: [] },
+        },
+        request_id: "r-snap",
+      })
+    },
+  })
+  assert.equal(snap.ok, true)
+  assert.equal(snap.data.participants.length, 2)
+  assert.equal(snap.data.context_id, "ipa_wujud")
+})
+
+test("two-account Smart Repeat lifecycle (pending -> acknowledged -> closed), duplicate/cooldown guards, roster hand merge, and snapshot poll backoff", () => {
+  const pendingItem = {
+    request_id: REQ_ID,
+    requester_id: PARTICIPANT_ID,
+    requester_name: "Peserta A",
+    segment_id: SEGMENT_ID,
+    context_text: "Perhatikan proses sublimasi",
+    speaker_name: "Pengajar",
+    status: "pending",
+    created_at: "2026-12-30T07:00:00Z",
+    acknowledged_at: null,
+    closed_at: null,
+  }
+  const ackItem = {
+    ...pendingItem,
+    status: "acknowledged",
+    acknowledged_at: "2026-12-30T07:00:08Z",
+  }
+
+  // Host sees FIFO queue
+  const hostView = reconcileServerRepeatState({
+    role: "host",
+    snapshotRepeat: { my_pending: null, host_queue: [pendingItem] },
+    previousMyPending: null,
+    closedArchive: [],
+  })
+  assert.equal(hostView.items.length, 1)
+  assert.equal(hostView.items[0].status, "pending")
+
+  // Participant sees pending -> transitions to acknowledged (fires notification!)
+  const partAck = reconcileServerRepeatState({
+    role: "participant",
+    snapshotRepeat: { my_pending: ackItem, host_queue: [] },
+    previousMyPending: pendingItem,
+    closedArchive: [],
+  })
+  assert.equal(partAck.participantJustAcknowledgedId, REQ_ID)
+  assert.equal(partAck.participantJustClosedId, null)
+  assert.equal(partAck.items[0].status, "acknowledged")
+  assert.equal(getRepeatStatusCopy("acknowledged").label, "Ditanggapi host")
+
+  // Host closes -> snapshot my_pending becomes null -> participant sees closed transition!
+  const partClosed = reconcileServerRepeatState({
+    role: "participant",
+    snapshotRepeat: { my_pending: null, host_queue: [] },
+    previousMyPending: ackItem,
+    closedArchive: [],
+  })
+  assert.equal(partClosed.participantJustClosedId, REQ_ID)
+  assert.equal(partClosed.myActiveRequest, null)
+  assert.equal(partClosed.items[0].status, "closed")
+
+  // Duplicate & cooldown submit guards
+  assert.equal(
+    resolveRepeatSubmitGuard({
+      inFlight: true,
+      cooldownUntilMs: 0,
+      nowMs: 1000,
+      myActiveRequest: null,
+      targetSegmentId: null,
+    }).reason,
+    "in_flight"
+  )
+  const cooldownGuard = resolveRepeatSubmitGuard({
+    inFlight: false,
+    cooldownUntilMs: 5500,
+    nowMs: 2000,
+    myActiveRequest: null,
+    targetSegmentId: null,
+  })
+  assert.equal(cooldownGuard.allowed, false)
+  assert.equal(cooldownGuard.reason, "cooldown")
+  assert.equal(cooldownGuard.remainingSeconds, 4)
+
+  const dupGuard = resolveRepeatSubmitGuard({
+    inFlight: false,
+    cooldownUntilMs: 0,
+    nowMs: 2000,
+    myActiveRequest: pendingItem,
+    targetSegmentId: SEGMENT_ID,
+  })
+  assert.equal(dupGuard.allowed, false)
+  assert.equal(dupGuard.reason, "already_pending")
+
+  // Different mode (general null vs pending segment) is allowed
+  assert.equal(
+    resolveRepeatSubmitGuard({
+      inFlight: false,
+      cooldownUntilMs: 0,
+      nowMs: 2000,
+      myActiveRequest: pendingItem,
+      targetSegmentId: null,
+    }).allowed,
+    true
+  )
+
+  // Roster merge with hands
+  const roster = mergeServerRosterWithHands({
+    participants: [
+      { id: HOST_ID, display_name: "Pengajar", role: "host" },
+      { id: PARTICIPANT_ID, display_name: "Peserta A", role: "participant" },
+    ],
+    raisedHands: [
+      {
+        user_id: PARTICIPANT_ID,
+        display_name: "Peserta A",
+        raised: true,
+        updated_at: "2026-12-30T07:01:00Z",
+      },
+    ],
+    selfUserId: PARTICIPANT_ID,
+    activeSpeakerId: HOST_ID,
+    selfMicEnabled: false,
+    selfCameraEnabled: true,
+  })
+  assert.equal(roster[0].isSpeaking, true)
+  assert.equal(roster[0].handRaised, false)
+  assert.equal(roster[1].isSelf, true)
+  assert.equal(roster[1].handRaised, true)
+  assert.equal(roster[1].displayName, "Peserta A (Anda)")
+
+  // Snapshot poll outcomes
+  assert.equal(
+    resolveSnapshotPollOutcome({
+      ok: false,
+      status: 403,
+      code: "ROOM_EJECTED",
+      message: "Dikeluarkan",
+      retryable: false,
+      requestId: null,
+    }).action,
+    "ejected"
+  )
+  assert.equal(
+    resolveSnapshotPollOutcome({
+      ok: false,
+      status: 409,
+      code: "ROOM_NOT_ACTIVE",
+      message: "Selesai",
+      retryable: false,
+      requestId: null,
+    }).action,
+    "room_ended"
+  )
+  const backoff = resolveSnapshotPollOutcome(
+    {
+      ok: false,
+      status: 429,
+      code: "RATE_LIMITED",
+      message: "Tunggu",
+      retryable: true,
+      requestId: null,
+      retryAfterSeconds: 9,
+    },
+    DEFAULT_SNAPSHOT_POLL_MS
+  )
+  assert.equal(backoff.action, "backoff")
+  assert.equal(backoff.nextDelayMs, 9000)
+})

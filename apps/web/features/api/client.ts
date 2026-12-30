@@ -94,6 +94,7 @@ export function buildLoginRedirectHref(returnToPath: string): string {
 export interface ApiRequestOptions {
   method?: "GET" | "POST" | "PATCH" | "PUT" | "DELETE"
   body?: unknown
+  headers?: Record<string, string>
   signal?: AbortSignal
   fetchImpl?: typeof fetch
 }
@@ -102,9 +103,16 @@ export async function apiRequest<T>(
   path: string,
   options: ApiRequestOptions = {}
 ): Promise<ApiResult<T>> {
-  const { method = "GET", body, signal, fetchImpl = fetch } = options
+  const {
+    method = "GET",
+    body,
+    headers: extraHeaders,
+    signal,
+    fetchImpl = fetch,
+  } = options
   const headers: Record<string, string> = {
     Accept: "application/json",
+    ...extraHeaders,
   }
   if (body !== undefined) {
     headers["Content-Type"] = "application/json"

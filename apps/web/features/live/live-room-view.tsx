@@ -4,6 +4,7 @@ import Image from "next/image"
 import Link from "next/link"
 import { useRouter } from "next/navigation"
 import {
+  useCallback,
   useEffect,
   useMemo,
   useRef,
@@ -69,14 +70,36 @@ import {
   type LiveTranslationStatus,
 } from "@/features/live/contracts"
 import {
+  acknowledgeRepeatRequest,
   clearMeetingJoinTicket,
+  closeRepeatRequest,
+  createRepeatRequest,
+  ejectMeetingParticipant,
   endMeeting,
+  getMeetingSnapshot,
   isUuidString,
   leaveMeeting,
   loadMeetingJoinTicket,
   resolveMeetingByCode,
+  setMeetingHandRaise,
+  type ServerHandRaiseEntry,
+  type ServerMeetingSnapshot,
+  type ServerRepeatItem,
+  type ServerSnapshotParticipant,
+  type ServerSnapshotSegment,
   type StoredMeetingJoinTicket,
 } from "@/features/live/meetings-api"
+import {
+  DEFAULT_SNAPSHOT_POLL_MS,
+  REPEAT_COOLDOWN_FALLBACK_SECONDS,
+  generateClientRequestUuid,
+  getRepeatStatusCopy,
+  mergeServerRosterWithHands,
+  reconcileServerRepeatState,
+  resolveRepeatSubmitGuard,
+  resolveSnapshotPollOutcome,
+  toLiveRepeatRequest,
+} from "@/features/live/room-controls-helpers"
 import {
   loadPrejoinSelection,
   useMediaDevices,
@@ -175,11 +198,54 @@ export function LiveRoomView({
   const [translationStatus, setTranslationStatus] =
     useState<LiveTranslationStatus>("idle")
   const [participants, setParticipants] = useState<LiveParticipant[]>(() =>
-    INITIAL_ROOM_PARTICIPANTS.map((p) =>
-      p.isSelf ? { ...p, role: initialRole } : p
-    )
+    isServerMeeting
+      ? []
+      : INITIAL_ROOM_PARTICIPANTS.map((p) =>
+          p.isSelf ? { ...p, role: initialRole } : p
+        )
   )
-  const activeSegment = previewSamples.segment
+  const [serverSnapshotLoaded, setServerSnapshotLoaded] = useState(false)
+  const [serverRoster, setServerRoster] = useState<ServerSnapshotParticipant[]>(
+    []
+  )
+  const [serverRaisedHands, setServerRaisedHands] = useState<
+    ServerHandRaiseEntry[]
+  >([])
+  const [serverActiveSpeakerId, setServerActiveSpeakerId] = useState<
+    string | null
+  >(null)
+  const [serverRecentSegments, setServerRecentSegments] = useState<
+    ServerSnapshotSegment[]
+  >([])
+  const [snapshotSyncNotice, setSnapshotSyncNotice] = useState<string | null>(
+    null
+  )
+
+  const latestServerSegment =
+    serverRecentSegments.length > 0
+      ? serverRecentSegments[serverRecentSegments.length - 1]
+      : null
+  const activeSegment = useMemo(() => {
+    if (isServerMeeting && latestServerSegment) {
+      const speakerMember = serverRoster.find(
+        (member) =>
+          member.id.toLowerCase() ===
+          latestServerSegment.speaker_id.toLowerCase()
+      )
+      return {
+        segment_id: latestServerSegment.segment_id,
+        text_id: latestServerSegment.text_id,
+        speaker_name: speakerMember?.display_name ?? "Pembicara Aktif",
+      }
+    }
+    return previewSamples.segment
+  }, [
+    isServerMeeting,
+    latestServerSegment,
+    previewSamples.segment,
+    serverRoster,
+  ])
+
   const [sampleContextId, setSampleContextId] = useState(meetingMeta.contextId)
   const [chatMessages, setChatMessages] = useState<LiveChatMessage[]>(
     () => previewSamples.chat
@@ -189,13 +255,40 @@ export function LiveRoomView({
   const chatTimestampsRef = useRef<number[]>([])
 
   const [repeatRequests, setRepeatRequests] = useState<LiveRepeatRequest[]>(
-    () => previewSamples.repeatRequests
+    () => (isServerMeeting ? [] : previewSamples.repeatRequests)
   )
   if (sampleContextId !== meetingMeta.contextId) {
     setSampleContextId(meetingMeta.contextId)
     setChatMessages(previewSamples.chat)
-    setRepeatRequests(previewSamples.repeatRequests)
+    if (!isServerMeeting) {
+      setRepeatRequests(previewSamples.repeatRequests)
+    }
   }
+  const [myActiveRepeat, setMyActiveRepeat] = useState<ServerRepeatItem | null>(
+    null
+  )
+  const myActiveRepeatRef = useRef<ServerRepeatItem | null>(null)
+  const closedRepeatArchiveRef = useRef<LiveRepeatRequest[]>([])
+  const snapshotSeqRef = useRef(0)
+
+  const [repeatSubmitting, setRepeatSubmitting] = useState(false)
+  const [repeatActionBusyId, setRepeatActionBusyId] = useState<string | null>(
+    null
+  )
+  const [repeatCooldownUntilMs, setRepeatCooldownUntilMs] = useState(0)
+  const [cooldownNowMs, setCooldownNowMs] = useState(0)
+  const [repeatNotice, setRepeatNotice] = useState<{
+    tone: "info" | "success" | "warning" | "error"
+    message: string
+    retryMode?: "context" | "general"
+  } | null>(null)
+
+  const [handActionBusy, setHandActionBusy] = useState(false)
+  const [handError, setHandError] = useState<string | null>(null)
+  const [ejectBusy, setEjectBusy] = useState(false)
+  const [ejectError, setEjectError] = useState<string | null>(null)
+  const [ejectedMessage, setEjectedMessage] = useState<string | null>(null)
+
   const [liveAnnouncement, setLiveAnnouncement] = useState<string | null>(null)
 
   const [sidePanelOpen, setSidePanelOpen] = useState(true)
@@ -238,14 +331,243 @@ export function LiveRoomView({
 
   const media = useMediaDevices()
   const applyMediaRef = useRef(media.applyMediaRequest)
+  const stopAllMediaRef = useRef(media.stopAllMedia)
+  const roleRef = useRef<LiveRole>(role)
 
   useEffect(() => {
     applyMediaRef.current = media.applyMediaRequest
-  }, [media.applyMediaRequest])
+    stopAllMediaRef.current = media.stopAllMedia
+  }, [media.applyMediaRequest, media.stopAllMedia])
+
+  useEffect(() => {
+    roleRef.current = role
+  }, [role])
 
   useEffect(() => {
     void refreshAccountSession()
   }, [])
+
+  const selfUserId =
+    session.profile?.id ?? joinTicket?.identity ?? null
+
+  const applyServerSnapshot = useCallback(
+    (snapshot: ServerMeetingSnapshot) => {
+      setServerSnapshotLoaded(true)
+      setSnapshotSyncNotice(null)
+      setConnectionState("connected")
+      setServerRoster(snapshot.participants)
+      setServerActiveSpeakerId(snapshot.active_speaker_id)
+      setServerRecentSegments(snapshot.recent_segments)
+      setTranslationStatus(snapshot.status)
+
+      const selfMember = selfUserId
+        ? snapshot.participants.find(
+            (m) => m.id.toLowerCase() === selfUserId.toLowerCase()
+          )
+        : undefined
+      const effectiveRole: LiveRole = selfMember?.role ?? roleRef.current
+      if (selfMember && selfMember.role !== roleRef.current) {
+        roleRef.current = selfMember.role
+        setRole(selfMember.role)
+      }
+
+      const reconciled = reconcileServerRepeatState({
+        role: effectiveRole,
+        snapshotRepeat: snapshot.repeat,
+        previousMyPending: myActiveRepeatRef.current,
+        closedArchive: closedRepeatArchiveRef.current,
+      })
+      myActiveRepeatRef.current = reconciled.myActiveRequest
+      setMyActiveRepeat(reconciled.myActiveRequest)
+      setRepeatRequests(reconciled.items)
+
+      if (reconciled.participantJustClosedId) {
+        const closedItem = reconciled.items.find(
+          (i) => i.requestId === reconciled.participantJustClosedId
+        )
+        if (
+          closedItem &&
+          !closedRepeatArchiveRef.current.some(
+            (a) => a.requestId === closedItem.requestId
+          )
+        ) {
+          closedRepeatArchiveRef.current = [
+            closedItem,
+            ...closedRepeatArchiveRef.current,
+          ].slice(0, 10)
+        }
+        setRepeatNotice({
+          tone: "success",
+          message:
+            "Permintaan Minta Ulang Anda telah ditandai selesai oleh host.",
+        })
+        setLiveAnnouncement(
+          "Permintaan Minta Ulang Anda telah ditandai selesai oleh host."
+        )
+      } else if (reconciled.participantJustAcknowledgedId) {
+        setRepeatNotice({
+          tone: "info",
+          message:
+            "Host telah menanggapi permintaan Minta Ulang Anda dan sedang mengulang penjelasan.",
+        })
+        setLiveAnnouncement(
+          "Host telah menanggapi permintaan Minta Ulang Anda dan sedang mengulang penjelasan."
+        )
+      }
+    },
+    [selfUserId]
+  )
+
+  const handleTerminalServerState = useCallback(
+    (
+      outcome:
+        | { kind: "redirect_login" }
+        | { kind: "ejected"; message: string }
+        | { kind: "room_ended" }
+    ) => {
+      stopAllMediaRef.current()
+      clearMeetingJoinTicket(meetingId)
+      if (outcome.kind === "redirect_login") {
+        router.replace(
+          buildLoginRedirectHref(
+            `/live/${encodeURIComponent(meetingId)}${code ? `?code=${encodeURIComponent(code)}` : ""}`
+          )
+        )
+        return
+      }
+      if (outcome.kind === "ejected") {
+        setEjectedMessage(outcome.message)
+        return
+      }
+      setSessionEnded(true)
+    },
+    [code, meetingId, router]
+  )
+
+  const fetchSnapshotOnce = useCallback(
+    async (signal?: AbortSignal): Promise<number | null> => {
+      if (!isServerMeeting) return null
+      const seq = ++snapshotSeqRef.current
+      const res = await getMeetingSnapshot(meetingId, { signal })
+      if (signal?.aborted || seq !== snapshotSeqRef.current) {
+        return null
+      }
+      const outcome = resolveSnapshotPollOutcome(res, DEFAULT_SNAPSHOT_POLL_MS)
+      if (outcome.action === "apply") {
+        applyServerSnapshot(outcome.snapshot)
+        return outcome.nextDelayMs
+      }
+      if (outcome.action === "redirect_login") {
+        handleTerminalServerState({ kind: "redirect_login" })
+        return null
+      }
+      if (outcome.action === "ejected") {
+        handleTerminalServerState({
+          kind: "ejected",
+          message: outcome.message,
+        })
+        return null
+      }
+      if (outcome.action === "room_ended") {
+        handleTerminalServerState({ kind: "room_ended" })
+        return null
+      }
+      setSnapshotSyncNotice(outcome.message)
+      return outcome.nextDelayMs
+    },
+    [
+      applyServerSnapshot,
+      handleTerminalServerState,
+      isServerMeeting,
+      meetingId,
+    ]
+  )
+
+  useEffect(() => {
+    if (!isServerMeeting || sessionEnded || ejectedMessage) return
+    let cancelled = false
+    let timerId: number | null = null
+    let currentController: AbortController | null = null
+
+    const scheduleNext = (delayMs: number) => {
+      if (cancelled) return
+      if (timerId !== null) window.clearTimeout(timerId)
+      timerId = window.setTimeout(() => {
+        void runPoll()
+      }, delayMs)
+    }
+
+    const runPoll = async () => {
+      if (cancelled) return
+      if (
+        typeof document !== "undefined" &&
+        document.visibilityState === "hidden"
+      ) {
+        return
+      }
+      currentController?.abort()
+      const controller = new AbortController()
+      currentController = controller
+      const nextDelay = await fetchSnapshotOnce(controller.signal)
+      if (!cancelled && nextDelay !== null) {
+        scheduleNext(nextDelay)
+      }
+    }
+
+    const handleVisibility = () => {
+      if (
+        typeof document !== "undefined" &&
+        document.visibilityState === "visible" &&
+        !cancelled
+      ) {
+        void runPoll()
+      }
+    }
+
+    void runPoll()
+    document.addEventListener("visibilitychange", handleVisibility)
+
+    return () => {
+      cancelled = true
+      document.removeEventListener("visibilitychange", handleVisibility)
+      currentController?.abort()
+      if (timerId !== null) window.clearTimeout(timerId)
+    }
+  }, [ejectedMessage, fetchSnapshotOnce, isServerMeeting, sessionEnded])
+
+  useEffect(() => {
+    if (repeatCooldownUntilMs <= 0) return
+    const tick = () => {
+      const now = Date.now()
+      setCooldownNowMs(now)
+      if (now >= repeatCooldownUntilMs) {
+        setRepeatCooldownUntilMs(0)
+      }
+    }
+    const id = window.setInterval(tick, 500)
+    return () => window.clearInterval(id)
+  }, [repeatCooldownUntilMs])
+
+  const effectiveParticipants = useMemo(() => {
+    if (!isServerMeeting) return participants
+    return mergeServerRosterWithHands({
+      participants: serverRoster,
+      raisedHands: serverRaisedHands,
+      selfUserId,
+      activeSpeakerId: serverActiveSpeakerId,
+      selfMicEnabled: media.micEnabled,
+      selfCameraEnabled: media.cameraEnabled,
+    })
+  }, [
+    isServerMeeting,
+    media.cameraEnabled,
+    media.micEnabled,
+    participants,
+    selfUserId,
+    serverActiveSpeakerId,
+    serverRaisedHands,
+    serverRoster,
+  ])
 
   useEffect(() => {
     if (!isServerMeeting) return
@@ -328,20 +650,40 @@ export function LiveRoomView({
   }, [media.screenStream])
 
   const selfParticipant = useMemo(
-    () => participants.find((p) => p.isSelf) ?? participants[0],
-    [participants]
+    () => effectiveParticipants.find((p) => p.isSelf) ?? effectiveParticipants[0],
+    [effectiveParticipants]
   )
   const selfHandRaised = Boolean(selfParticipant?.handRaised)
   const raisedHandCount = useMemo(
-    () => participants.filter((p) => p.handRaised).length,
-    [participants]
+    () => effectiveParticipants.filter((p) => p.handRaised).length,
+    [effectiveParticipants]
+  )
+  const activeRepeatRequests = useMemo(
+    () =>
+      repeatRequests.filter(
+        (r) => r.status === "pending" || r.status === "acknowledged"
+      ),
+    [repeatRequests]
   )
   const pendingRepeatRequests = useMemo(
     () => repeatRequests.filter((r) => r.status === "pending"),
     [repeatRequests]
   )
-  const pendingRepeatCount = pendingRepeatRequests.length
-  const latestPendingRepeat = pendingRepeatRequests[0] ?? null
+  const pendingRepeatCount = activeRepeatRequests.length
+  const latestPendingRepeat =
+    pendingRepeatRequests[0] ?? activeRepeatRequests[0] ?? null
+  const repeatCooldownRemainingSec =
+    repeatCooldownUntilMs > 0
+      ? Math.max(
+          0,
+          Math.ceil(
+            (repeatCooldownUntilMs - Math.max(cooldownNowMs, 0)) / 1000
+          )
+        )
+      : 0
+  const hasContextSegmentAvailable = isServerMeeting
+    ? Boolean(latestServerSegment?.segment_id)
+    : translationStatus !== "idle" && Boolean(activeSegment?.segment_id)
 
   const statusMeta = LIVE_STATUS_META[translationStatus]
   const displayName =
@@ -420,66 +762,263 @@ export function LiveRoomView({
     }
   }
 
-  function handleToggleHand() {
+  async function handleToggleHand() {
+    if (handActionBusy) return
     const next = !selfHandRaised
-    setParticipants((prev) =>
-      prev.map((p) => (p.isSelf ? { ...p, handRaised: next } : p))
-    )
+    setHandError(null)
+
+    if (!isServerMeeting) {
+      setParticipants((prev) =>
+        prev.map((p) => (p.isSelf ? { ...p, handRaised: next } : p))
+      )
+      setLiveAnnouncement(
+        next
+          ? "Tangan diangkat. Host dapat melihat permintaan giliran Anda."
+          : "Angkat tangan diturunkan."
+      )
+      return
+    }
+
+    setHandActionBusy(true)
+    const res = await setMeetingHandRaise(meetingId, next)
+    setHandActionBusy(false)
+
+    if (!res.ok) {
+      if (res.status === 401 || res.code === "AUTH_REQUIRED") {
+        handleTerminalServerState({ kind: "redirect_login" })
+        return
+      }
+      if (res.code === "ROOM_EJECTED") {
+        handleTerminalServerState({ kind: "ejected", message: res.message })
+        return
+      }
+      if (res.code === "ROOM_NOT_ACTIVE") {
+        handleTerminalServerState({ kind: "room_ended" })
+        return
+      }
+      setHandError(res.message)
+      setLiveAnnouncement(res.message)
+      return
+    }
+
+    setServerRaisedHands(res.data.raised_hands)
     setLiveAnnouncement(
-      next
+      res.data.raised
         ? "Tangan diangkat. Host dapat melihat permintaan giliran Anda."
         : "Angkat tangan diturunkan."
     )
   }
 
-  function handleSendRepeatRequest() {
-    const currentSegId =
-      translationStatus === "idle" ? null : activeSegment?.segment_id ?? null
-    const duplicate = repeatRequests.some(
-      (req) =>
-        req.requesterId === "self-user" &&
-        req.segmentId === currentSegId &&
-        req.status === "pending"
-    )
-    if (duplicate) {
-      setLiveAnnouncement(
-        "Permintaan Minta Ulang untuk bagian ini sudah dikirim dan menunggu tanggapan host."
+  async function handleSendRepeatRequest(
+    mode: "context" | "general" = "context"
+  ) {
+    setRepeatNotice(null)
+
+    if (!isServerMeeting) {
+      const currentSegId =
+        mode === "general" || translationStatus === "idle"
+          ? null
+          : activeSegment?.segment_id ?? null
+      const duplicate = repeatRequests.some(
+        (req) =>
+          req.requesterId === "self-user" &&
+          req.segmentId === currentSegId &&
+          req.status === "pending"
       )
+      if (duplicate) {
+        setRepeatNotice({
+          tone: "info",
+          message:
+            "Permintaan Minta Ulang untuk bagian ini sudah dikirim dan menunggu tanggapan host.",
+        })
+        setLiveAnnouncement(
+          "Permintaan Minta Ulang untuk bagian ini sudah dikirim dan menunggu tanggapan host."
+        )
+        setSidePanelOpen(true)
+        setActiveTab("repeat")
+        return
+      }
+
+      const created: LiveRepeatRequest = {
+        requestId: `rep-${Date.now()}`,
+        requesterId: "self-user",
+        requesterName: displayName,
+        segmentId: currentSegId,
+        contextText: currentSegId ? activeSegment.text_id : null,
+        speakerName: currentSegId ? activeSegment.speaker_name : null,
+        createdAtLabel: formatNowTime(),
+        status: "pending",
+      }
+      setRepeatRequests((prev) => [created, ...prev])
       setSidePanelOpen(true)
       setActiveTab("repeat")
+      setRepeatNotice({
+        tone: "success",
+        message: currentSegId
+          ? "Permintaan Minta Ulang dengan konteks subtitle terkirim ke host."
+          : "Permintaan Minta Ulang umum terkirim ke host.",
+      })
+      setLiveAnnouncement("Permintaan Minta Ulang dikirim ke host.")
       return
     }
 
-    const created: LiveRepeatRequest = {
-      requestId: `rep-${Date.now()}`,
-      requesterId: "self-user",
-      requesterName: displayName,
-      segmentId: currentSegId,
-      contextText: currentSegId ? activeSegment.text_id : null,
-      speakerName: currentSegId ? activeSegment.speaker_name : null,
-      createdAtLabel: formatNowTime(),
-      status: "pending",
-    }
-    setRepeatRequests((prev) => [created, ...prev])
+    const targetSegmentId =
+      mode === "context" && latestServerSegment?.segment_id
+        ? latestServerSegment.segment_id
+        : null
+    const nowMs = Date.now()
+    const guard = resolveRepeatSubmitGuard({
+      inFlight: repeatSubmitting,
+      cooldownUntilMs: repeatCooldownUntilMs,
+      nowMs,
+      myActiveRequest: myActiveRepeatRef.current,
+      targetSegmentId,
+    })
+
     setSidePanelOpen(true)
     setActiveTab("repeat")
-    setLiveAnnouncement("Permintaan Minta Ulang dikirim ke host.")
+
+    if (!guard.allowed) {
+      setRepeatNotice({
+        tone: guard.reason === "cooldown" ? "warning" : "info",
+        message: guard.message,
+      })
+      setLiveAnnouncement(guard.message)
+      return
+    }
+
+    setRepeatSubmitting(true)
+    const requestUuid = generateClientRequestUuid()
+    const res = await createRepeatRequest(meetingId, {
+      request_id: requestUuid,
+      last_seen_segment_id: targetSegmentId,
+    })
+    setRepeatSubmitting(false)
+
+    if (!res.ok) {
+      if (res.status === 401 || res.code === "AUTH_REQUIRED") {
+        handleTerminalServerState({ kind: "redirect_login" })
+        return
+      }
+      if (res.code === "ROOM_EJECTED") {
+        handleTerminalServerState({ kind: "ejected", message: res.message })
+        return
+      }
+      if (res.code === "ROOM_NOT_ACTIVE") {
+        handleTerminalServerState({ kind: "room_ended" })
+        return
+      }
+      if (res.status === 429 || res.code === "RATE_LIMITED") {
+        const waitSec =
+          res.retryAfterSeconds ?? REPEAT_COOLDOWN_FALLBACK_SECONDS
+        const now = Date.now()
+        setCooldownNowMs(now)
+        setRepeatCooldownUntilMs(now + waitSec * 1000)
+        setRepeatNotice({
+          tone: "warning",
+          message: `${res.message} (tunggu ${waitSec} detik)`,
+        })
+        setLiveAnnouncement(res.message)
+        return
+      }
+      setRepeatNotice({
+        tone: "error",
+        message: res.message,
+        retryMode: mode,
+      })
+      setLiveAnnouncement(res.message)
+      return
+    }
+
+    const mapped = toLiveRepeatRequest(res.data)
+    myActiveRepeatRef.current = res.data
+    setMyActiveRepeat(res.data)
+    setRepeatRequests((prev) => {
+      const filtered = prev.filter((item) => item.requestId !== mapped.requestId)
+      return [mapped, ...filtered]
+    })
+    const successMsg = res.data.deduped
+      ? "Permintaan Minta Ulang serupa sudah tercatat dan menunggu tanggapan host."
+      : targetSegmentId
+        ? "Permintaan Minta Ulang dengan konteks subtitle terkirim ke host."
+        : "Permintaan Minta Ulang umum terkirim ke host."
+    setRepeatNotice({
+      tone: res.data.deduped ? "info" : "success",
+      message: successMsg,
+    })
+    setLiveAnnouncement(successMsg)
+    void fetchSnapshotOnce()
   }
 
-  function handleUpdateRepeatStatus(
+  async function handleUpdateRepeatStatus(
     requestId: string,
     nextStatus: "acknowledged" | "closed"
   ) {
+    if (repeatActionBusyId) return
+    setRepeatNotice(null)
+
+    if (!isServerMeeting) {
+      setRepeatRequests((prev) =>
+        prev.map((item) =>
+          item.requestId === requestId ? { ...item, status: nextStatus } : item
+        )
+      )
+      setLiveAnnouncement(
+        nextStatus === "acknowledged"
+          ? "Permintaan Minta Ulang ditandai sedang ditanggapi."
+          : "Permintaan Minta Ulang selesai dan ditutup."
+      )
+      return
+    }
+
+    setRepeatActionBusyId(requestId)
+    const res =
+      nextStatus === "acknowledged"
+        ? await acknowledgeRepeatRequest(meetingId, requestId)
+        : await closeRepeatRequest(meetingId, requestId)
+    setRepeatActionBusyId(null)
+
+    if (!res.ok) {
+      if (res.status === 401 || res.code === "AUTH_REQUIRED") {
+        handleTerminalServerState({ kind: "redirect_login" })
+        return
+      }
+      if (res.code === "ROOM_NOT_ACTIVE") {
+        handleTerminalServerState({ kind: "room_ended" })
+        return
+      }
+      setRepeatNotice({
+        tone: res.status === 409 || res.status === 404 ? "warning" : "error",
+        message: res.message,
+      })
+      setLiveAnnouncement(res.message)
+      if (res.status === 409 || res.status === 404) {
+        void fetchSnapshotOnce()
+      }
+      return
+    }
+
+    const updated = toLiveRepeatRequest(res.data)
+    if (nextStatus === "closed") {
+      closedRepeatArchiveRef.current = [
+        updated,
+        ...closedRepeatArchiveRef.current.filter(
+          (item) => item.requestId !== updated.requestId
+        ),
+      ].slice(0, 10)
+    }
     setRepeatRequests((prev) =>
       prev.map((item) =>
-        item.requestId === requestId ? { ...item, status: nextStatus } : item
+        item.requestId === updated.requestId ? updated : item
       )
     )
-    setLiveAnnouncement(
+    const msg =
       nextStatus === "acknowledged"
-        ? "Permintaan Minta Ulang ditandai sedang ditanggapi."
-        : "Permintaan Minta Ulang selesai dan ditutup."
-    )
+        ? `Permintaan dari ${updated.requesterName} ditandai sedang ditanggapi.`
+        : `Permintaan dari ${updated.requesterName} selesai dan ditutup.`
+    setRepeatNotice({ tone: "success", message: msg })
+    setLiveAnnouncement(msg)
+    void fetchSnapshotOnce()
   }
 
   function handleSendChat(event: FormEvent<HTMLFormElement>) {
@@ -519,13 +1058,42 @@ export function LiveRoomView({
     setChatDraft("")
   }
 
-  function handleConfirmEject() {
-    if (!ejectTarget) return
-    setParticipants((prev) => prev.filter((p) => p.id !== ejectTarget.id))
-    setLiveAnnouncement(
-      `${ejectTarget.displayName} dikeluarkan dari ruang pertemuan.`
-    )
+  async function handleConfirmEject() {
+    if (!ejectTarget || ejectBusy) return
+    setEjectError(null)
+
+    if (!isServerMeeting) {
+      setParticipants((prev) => prev.filter((p) => p.id !== ejectTarget.id))
+      setLiveAnnouncement(
+        `${ejectTarget.displayName} dikeluarkan dari ruang pertemuan.`
+      )
+      setEjectTarget(null)
+      return
+    }
+
+    setEjectBusy(true)
+    const target = ejectTarget
+    const res = await ejectMeetingParticipant(meetingId, target.id)
+    setEjectBusy(false)
+
+    if (!res.ok) {
+      if (res.status === 401 || res.code === "AUTH_REQUIRED") {
+        handleTerminalServerState({ kind: "redirect_login" })
+        return
+      }
+      if (res.code === "ROOM_NOT_ACTIVE") {
+        handleTerminalServerState({ kind: "room_ended" })
+        return
+      }
+      setEjectError(res.message)
+      setLiveAnnouncement(res.message)
+      return
+    }
+
     setEjectTarget(null)
+    setEjectError(null)
+    setLiveAnnouncement(`${target.displayName} dikeluarkan dari ruang pertemuan.`)
+    void fetchSnapshotOnce()
   }
 
   function handleForceExitToLive() {
@@ -618,6 +1186,35 @@ export function LiveRoomView({
     setRole(nextRole)
     setParticipants((prev) =>
       prev.map((p) => (p.isSelf ? { ...p, role: nextRole } : p))
+    )
+  }
+
+  if (ejectedMessage) {
+    return (
+      <div className="flex min-h-screen items-center justify-center bg-[#1b1822] p-4 text-[#1e1e24]">
+        <Card
+          padding="lg"
+          radius="large"
+          className="w-full max-w-md space-y-5 text-center"
+        >
+          <div className="space-y-2">
+            <h1 className="font-display text-2xl font-bold text-[#1e1e24]">
+              Anda dikeluarkan dari pertemuan
+            </h1>
+            <p className="text-sm leading-relaxed text-[#52525b]">
+              {ejectedMessage}
+            </p>
+          </div>
+          <div className="flex flex-wrap justify-center gap-3">
+            <Button variant="primary" onClick={() => router.push("/live")}>
+              Kembali ke RuangSetara Live
+            </Button>
+            <Button variant="outline" onClick={() => router.push("/dashboard")}>
+              Ke Beranda
+            </Button>
+          </div>
+        </Card>
+      </div>
     )
   }
 
@@ -770,7 +1367,7 @@ export function LiveRoomView({
             >
               <UsersIcon className="h-3.5 w-3.5 text-[#c7bdd2]" />
               <span>
-                {participants.length}/{MAX_LIVE_PARTICIPANTS} peserta
+                {effectiveParticipants.length}/{MAX_LIVE_PARTICIPANTS} peserta
               </span>
               {raisedHandCount > 0 ? (
                 <span className="inline-flex items-center gap-0.5 rounded-full bg-[#fdfb95] px-1.5 py-0.5 text-[10px] font-bold text-[#1e1e24]">
@@ -796,18 +1393,22 @@ export function LiveRoomView({
           <div className="border-t border-[#322b40] bg-[#241e2e] px-3 py-2 sm:px-5">
             <div className="mx-auto flex max-w-[1600px] flex-wrap items-center justify-between gap-2.5 text-[12px]">
               <p className="font-medium text-[#e6deed]">
-                Simulasi lokal (peran {role === "host" ? "Host" : "Peserta"}): uji koneksi putus dan 6 status penerjemahan.
+                {isServerMeeting
+                  ? `Panel uji lokal (peran server terkunci: ${role === "host" ? "Host" : "Peserta"}).`
+                  : `Simulasi lokal (peran ${role === "host" ? "Host" : "Peserta"}): uji koneksi putus dan 6 status penerjemahan.`}
               </p>
               <div className="flex flex-wrap items-center gap-2">
-                <button
-                  type="button"
-                  onClick={() =>
-                    handleSwitchRole(role === "host" ? "participant" : "host")
-                  }
-                  className="min-h-8 rounded-full bg-[#f8dcff] px-3 text-[11px] font-semibold text-[#6f0d82] hover:bg-[#f2c6ff]"
-                >
-                  Ganti ke {role === "host" ? "Peserta" : "Host"}
-                </button>
+                {!isServerMeeting ? (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      handleSwitchRole(role === "host" ? "participant" : "host")
+                    }
+                    className="min-h-8 rounded-full bg-[#f8dcff] px-3 text-[11px] font-semibold text-[#6f0d82] hover:bg-[#f2c6ff]"
+                  >
+                    Ganti ke {role === "host" ? "Peserta" : "Host"}
+                  </button>
+                ) : null}
                 <button
                   type="button"
                   onClick={() =>
@@ -906,6 +1507,46 @@ export function LiveRoomView({
           >
             <strong className="font-bold">Berbagi layar tidak aktif:</strong>{" "}
             {media.screenError}
+          </div>
+        ) : null}
+
+        {handError ? (
+          <div
+            role="alert"
+            className="flex shrink-0 flex-wrap items-center justify-between gap-2 rounded-[14px] border border-[#f87171]/40 bg-[#3a1820] px-4 py-2 text-[12px] text-[#fee2e2]"
+          >
+            <span>
+              <strong className="font-bold text-[#fecaca]">
+                Gagal memperbarui angkat tangan:
+              </strong>{" "}
+              {handError}
+            </span>
+            <button
+              type="button"
+              onClick={() => setHandError(null)}
+              className="min-h-8 cursor-pointer rounded-full border border-[#fecaca]/50 px-3 text-[11px] font-semibold text-[#fee2e2] hover:bg-[#4c1d28]"
+            >
+              Tutup
+            </button>
+          </div>
+        ) : null}
+
+        {snapshotSyncNotice ? (
+          <div
+            role="status"
+            className="flex shrink-0 flex-wrap items-center justify-between gap-2 rounded-[14px] border border-[#fbbf24]/35 bg-[#322918] px-4 py-2 text-[12px] text-[#fef3c7]"
+          >
+            <span>
+              <strong className="font-bold">Sinkronisasi ruang tertunda:</strong>{" "}
+              {snapshotSyncNotice}
+            </span>
+            <button
+              type="button"
+              onClick={() => void fetchSnapshotOnce()}
+              className="min-h-8 cursor-pointer rounded-full bg-white px-3 text-[11px] font-bold text-[#4a4300] hover:bg-[#fef3c7]"
+            >
+              Muat ulang
+            </button>
           </div>
         ) : null}
 
@@ -1231,7 +1872,7 @@ export function LiveRoomView({
                     },
                     {
                       id: "participants" as const,
-                      label: `Peserta (${participants.length})`,
+                      label: `Peserta (${effectiveParticipants.length})`,
                     },
                     {
                       id: "repeat" as const,
@@ -1329,18 +1970,45 @@ export function LiveRoomView({
                             : "Meminta pengulangan penjelasan terbaru."}
                         </p>
                         {role === "host" ? (
-                          <button
-                            type="button"
-                            onClick={() =>
-                              handleUpdateRepeatStatus(
-                                latestPendingRepeat.requestId,
-                                "closed"
-                              )
-                            }
-                            className="min-h-9 w-full rounded-full bg-[#9312aa] px-3.5 text-[12px] font-semibold text-white transition-colors hover:bg-[#7b0f8f]"
-                          >
-                            Tanggapi &amp; tandai selesai
-                          </button>
+                          <div className="flex flex-wrap gap-2">
+                            {latestPendingRepeat.status === "pending" ? (
+                              <button
+                                type="button"
+                                disabled={
+                                  repeatActionBusyId ===
+                                  latestPendingRepeat.requestId
+                                }
+                                onClick={() =>
+                                  void handleUpdateRepeatStatus(
+                                    latestPendingRepeat.requestId,
+                                    "acknowledged"
+                                  )
+                                }
+                                className="min-h-11 flex-1 cursor-pointer rounded-full bg-white px-3 text-[12px] font-bold text-[#6f0d82] ring-1 ring-[#9312aa]/40 transition-colors hover:bg-[#fdf4ff] disabled:cursor-not-allowed disabled:opacity-60"
+                              >
+                                Tanggapi
+                              </button>
+                            ) : null}
+                            <button
+                              type="button"
+                              disabled={
+                                repeatActionBusyId ===
+                                latestPendingRepeat.requestId
+                              }
+                              onClick={() =>
+                                void handleUpdateRepeatStatus(
+                                  latestPendingRepeat.requestId,
+                                  "closed"
+                                )
+                              }
+                              className="min-h-11 flex-1 cursor-pointer rounded-full bg-[#9312aa] px-3 text-[12px] font-semibold text-white transition-colors hover:bg-[#7b0f8f] disabled:cursor-not-allowed disabled:opacity-60"
+                            >
+                              {repeatActionBusyId ===
+                              latestPendingRepeat.requestId
+                                ? "Menyimpan..."
+                                : "Tandai Selesai"}
+                            </button>
+                          </div>
                         ) : null}
                       </div>
                     ) : null}
@@ -1393,38 +2061,54 @@ export function LiveRoomView({
                   aria-labelledby="tab-participants"
                   className="flex min-h-0 flex-1 flex-col gap-2.5 overflow-y-auto p-3.5"
                 >
-                  <p className="text-[12px] text-[#6b6b76]">
+                  <p className="text-[12px] text-[#52525b]">
                     Maksimal {MAX_LIVE_PARTICIPANTS} peserta bersamaan termasuk host.
                   </p>
-                  <ul className="space-y-2">
-                    {participants.map((person) => (
-                      <li
-                        key={person.id}
-                        className="flex items-center justify-between gap-2 rounded-[14px] border border-[#ece7f2] bg-[#faf8fc] p-3"
-                      >
-                        <div className="min-w-0 space-y-0.5">
-                          <p className="truncate text-[13px] font-semibold text-[#1e1e24]">
-                            {person.displayName}
-                          </p>
-                          <p className="text-[11px] text-[#6b6b76]">
-                            {person.role === "host" ? "Host" : "Peserta"}
-                            {person.isSpeaking ? " · Berbicara" : ""}
-                            {person.handRaised ? " · Angkat tangan" : ""}
-                          </p>
-                        </div>
+                  {isServerMeeting && !serverSnapshotLoaded ? (
+                    <p
+                      role="status"
+                      className="rounded-[14px] border border-[#ece7f2] bg-[#faf8fc] p-3 text-[12px] text-[#52525b]"
+                    >
+                      Memuat daftar peserta aktif dari server...
+                    </p>
+                  ) : effectiveParticipants.length === 0 ? (
+                    <p className="rounded-[14px] border border-[#ece7f2] bg-[#faf8fc] p-3 text-[12px] text-[#52525b]">
+                      Belum ada peserta aktif yang tercatat di ruang ini.
+                    </p>
+                  ) : (
+                    <ul className="space-y-2">
+                      {effectiveParticipants.map((person) => (
+                        <li
+                          key={person.id}
+                          className="flex items-center justify-between gap-2 rounded-[14px] border border-[#ece7f2] bg-[#faf8fc] p-3"
+                        >
+                          <div className="min-w-0 space-y-0.5">
+                            <p className="truncate text-[13px] font-semibold text-[#1e1e24]">
+                              {person.displayName}
+                            </p>
+                            <p className="text-[11px] text-[#52525b]">
+                              {person.role === "host" ? "Host" : "Peserta"}
+                              {person.isSpeaking ? " · Berbicara" : ""}
+                              {person.handRaised ? " · Angkat tangan" : ""}
+                            </p>
+                          </div>
 
-                        {role === "host" && !person.isSelf ? (
-                          <Button
-                            variant="outline"
-                            size="sm"
-                            onClick={() => setEjectTarget(person)}
-                          >
-                            Keluarkan
-                          </Button>
-                        ) : null}
-                      </li>
-                    ))}
-                  </ul>
+                          {role === "host" && !person.isSelf ? (
+                            <Button
+                              variant="outline"
+                              size="sm"
+                              onClick={() => {
+                                setEjectError(null)
+                                setEjectTarget(person)
+                              }}
+                            >
+                              Keluarkan
+                            </Button>
+                          ) : null}
+                        </li>
+                      ))}
+                    </ul>
+                  )}
                 </div>
               ) : null}
 
@@ -1436,97 +2120,185 @@ export function LiveRoomView({
                   aria-labelledby="tab-repeat"
                   className="flex min-h-0 flex-1 flex-col overflow-hidden"
                 >
-                  <div className="shrink-0 border-b border-[#ece7f2] p-3">
+                  <div className="shrink-0 space-y-2.5 border-b border-[#ece7f2] p-3">
                     <div className="space-y-2 rounded-[14px] border border-[#e7df6d] bg-[#fefce8] p-3">
                       <p className="text-[12px] font-bold text-[#4a4300]">
                         Minta Ulang tanpa mikrofon
                       </p>
+                      <p className="text-[11px] leading-relaxed text-[#4a4300]">
+                        {hasContextSegmentAvailable
+                          ? "Akan menautkan konteks subtitle terbaru atau pilih permintaan umum."
+                          : "Belum ada subtitle terbaru. Permintaan akan dikirim sebagai permintaan umum ke host."}
+                      </p>
                       <button
                         type="button"
-                        onClick={handleSendRepeatRequest}
-                        className="inline-flex min-h-9 w-full items-center justify-center gap-2 rounded-full bg-[#fdfb95] px-4 text-[12px] font-bold text-[#1e1e24] ring-1 ring-[#d8cf4f] transition-colors hover:bg-[#fcf874]"
+                        disabled={
+                          repeatSubmitting || repeatCooldownRemainingSec > 0
+                        }
+                        onClick={() =>
+                          void handleSendRepeatRequest(
+                            hasContextSegmentAvailable ? "context" : "general"
+                          )
+                        }
+                        className="inline-flex min-h-11 w-full cursor-pointer items-center justify-center gap-2 rounded-full bg-[#fdfb95] px-4 text-[12px] font-bold text-[#1e1e24] ring-1 ring-[#d8cf4f] transition-colors hover:bg-[#fcf874] focus-visible:outline focus-visible:outline-[3px] focus-visible:outline-offset-2 focus-visible:outline-[#9312aa] disabled:cursor-not-allowed disabled:opacity-60"
                       >
                         <RepeatHandIcon className="h-4 w-4" />
-                        <span>Kirim Minta Ulang</span>
+                        <span>
+                          {repeatSubmitting
+                            ? "Mengirim Minta Ulang..."
+                            : repeatCooldownRemainingSec > 0
+                              ? `Tunggu ${repeatCooldownRemainingSec} detik...`
+                              : hasContextSegmentAvailable
+                                ? "Kirim Minta Ulang (Konteks)"
+                                : "Kirim Minta Ulang Umum"}
+                        </span>
                       </button>
+
+                      {hasContextSegmentAvailable ? (
+                        <button
+                          type="button"
+                          disabled={
+                            repeatSubmitting || repeatCooldownRemainingSec > 0
+                          }
+                          onClick={() => void handleSendRepeatRequest("general")}
+                          className="inline-flex min-h-11 w-full cursor-pointer items-center justify-center rounded-full border border-[#d8cf4f] bg-white px-3.5 text-[12px] font-semibold text-[#4a4300] transition-colors hover:bg-[#fefce8] focus-visible:outline focus-visible:outline-[3px] focus-visible:outline-offset-2 focus-visible:outline-[#9312aa] disabled:cursor-not-allowed disabled:opacity-60"
+                        >
+                          Permintaan Umum (Tanpa Konteks)
+                        </button>
+                      ) : null}
                     </div>
+
+                    {repeatNotice ? (
+                      <div
+                        role={repeatNotice.tone === "error" ? "alert" : "status"}
+                        aria-live="polite"
+                        className={[
+                          "space-y-2 rounded-[12px] border px-3 py-2 text-[12px]",
+                          repeatNotice.tone === "error"
+                            ? "border-[#fca5a5] bg-[#fee2e2] text-[#991b1b]"
+                            : repeatNotice.tone === "warning"
+                              ? "border-[#fcd34d] bg-[#fef3c7] text-[#92400e]"
+                              : repeatNotice.tone === "success"
+                                ? "border-[#86efac] bg-[#dcfce7] text-[#166534]"
+                                : "border-[#d8b4e2] bg-[#fdf4ff] text-[#6f0d82]",
+                        ].join(" ")}
+                      >
+                        <p className="font-medium leading-snug">
+                          {repeatNotice.message}
+                        </p>
+                        {repeatNotice.retryMode ? (
+                          <button
+                            type="button"
+                            disabled={repeatSubmitting}
+                            onClick={() =>
+                              void handleSendRepeatRequest(
+                                repeatNotice.retryMode
+                              )
+                            }
+                            className="inline-flex min-h-9 cursor-pointer items-center rounded-full bg-white px-3 text-[11px] font-bold text-[#991b1b] ring-1 ring-[#fca5a5] hover:bg-[#fef2f2]"
+                          >
+                            Coba Kirim Lagi
+                          </button>
+                        ) : null}
+                      </div>
+                    ) : null}
+
+                    {role !== "host" && myActiveRepeat ? (
+                      <div className="space-y-1 rounded-[12px] border border-[#d8b4e2] bg-[#fdf4ff] p-2.5 text-[11px] text-[#6f0d82]">
+                        <p className="font-bold">
+                          Status permintaan Anda:{" "}
+                          {getRepeatStatusCopy(myActiveRepeat.status).label}
+                        </p>
+                        <p className="leading-snug text-[#4a1d57]">
+                          {
+                            getRepeatStatusCopy(myActiveRepeat.status)
+                              .participantDetail
+                          }
+                        </p>
+                      </div>
+                    ) : null}
                   </div>
 
                   <div className="flex-1 overflow-y-auto p-3">
-                    {repeatRequests.length === 0 ? (
-                      <p className="text-[12px] text-[#6b6b76]">
+                    {isServerMeeting && !serverSnapshotLoaded ? (
+                      <p role="status" className="text-[12px] text-[#52525b]">
+                        Memuat antrean Minta Ulang dari server...
+                      </p>
+                    ) : repeatRequests.length === 0 ? (
+                      <p className="text-[12px] text-[#52525b]">
                         Belum ada permintaan Minta Ulang pada sesi ini.
                       </p>
                     ) : (
                       <ul className="space-y-2">
-                        {repeatRequests.map((req) => (
-                          <li
-                            key={req.requestId}
-                            className={[
-                              "space-y-1.5 rounded-[14px] border p-3",
-                              req.status === "pending"
-                                ? "border-[#e7df6d] bg-[#fefce8]"
-                                : "border-[#ece7f2] bg-[#faf8fc]",
-                            ].join(" ")}
-                          >
-                            <div className="flex flex-wrap items-center justify-between gap-1.5">
-                              <span className="text-[12px] font-bold text-[#1e1e24]">
-                                {req.requesterName} · {req.createdAtLabel}
-                              </span>
-                              <StatusBadge
-                                tone={
-                                  req.status === "pending"
-                                    ? "warning"
-                                    : req.status === "acknowledged"
-                                      ? "processing"
-                                      : "ready"
-                                }
-                                label={
-                                  req.status === "pending"
-                                    ? "Menunggu host"
-                                    : req.status === "acknowledged"
-                                      ? "Ditanggapi"
-                                      : "Selesai"
-                                }
-                              />
-                            </div>
-                            <p className="text-[12px] leading-relaxed text-[#52525b]">
-                              {req.contextText
-                                ? `"${req.contextText}"`
-                                : "Permintaan umum tanpa potongan subtitle."}
-                            </p>
-                            {role === "host" && req.status !== "closed" ? (
-                              <div className="flex flex-wrap gap-2 pt-0.5">
-                                {req.status === "pending" ? (
+                        {repeatRequests.map((req) => {
+                          const meta = getRepeatStatusCopy(req.status)
+                          const isBusyItem =
+                            repeatActionBusyId === req.requestId
+                          return (
+                            <li
+                              key={req.requestId}
+                              className={[
+                                "space-y-1.5 rounded-[14px] border p-3",
+                                req.status === "pending"
+                                  ? "border-[#e7df6d] bg-[#fefce8]"
+                                  : req.status === "acknowledged"
+                                    ? "border-[#d8b4e2] bg-[#fdf4ff]"
+                                    : "border-[#ece7f2] bg-[#faf8fc]",
+                              ].join(" ")}
+                            >
+                              <div className="flex flex-wrap items-center justify-between gap-1.5">
+                                <span className="text-[12px] font-bold text-[#1e1e24]">
+                                  {req.requesterName} · {req.createdAtLabel}
+                                </span>
+                                <StatusBadge
+                                  tone={meta.tone}
+                                  label={meta.label}
+                                />
+                              </div>
+                              <p className="text-[12px] leading-relaxed text-[#52525b]">
+                                {req.contextText
+                                  ? `"${req.contextText}"`
+                                  : req.segmentId
+                                    ? "Terkait potongan subtitle terbaru."
+                                    : "Permintaan umum tanpa potongan subtitle."}
+                              </p>
+                              {role === "host" && req.status !== "closed" ? (
+                                <div className="flex flex-wrap gap-2 pt-0.5">
+                                  {req.status === "pending" ? (
+                                    <Button
+                                      variant="soft"
+                                      size="sm"
+                                      disabled={isBusyItem}
+                                      onClick={() =>
+                                        void handleUpdateRepeatStatus(
+                                          req.requestId,
+                                          "acknowledged"
+                                        )
+                                      }
+                                    >
+                                      {isBusyItem ? "Menyimpan..." : "Tanggapi"}
+                                    </Button>
+                                  ) : null}
                                   <Button
-                                    variant="soft"
+                                    variant="outline"
                                     size="sm"
+                                    disabled={isBusyItem}
                                     onClick={() =>
-                                      handleUpdateRepeatStatus(
+                                      void handleUpdateRepeatStatus(
                                         req.requestId,
-                                        "acknowledged"
+                                        "closed"
                                       )
                                     }
                                   >
-                                    Tanggapi
+                                    {isBusyItem
+                                      ? "Menyimpan..."
+                                      : "Tandai Selesai"}
                                   </Button>
-                                ) : null}
-                                <Button
-                                  variant="outline"
-                                  size="sm"
-                                  onClick={() =>
-                                    handleUpdateRepeatStatus(
-                                      req.requestId,
-                                      "closed"
-                                    )
-                                  }
-                                >
-                                  Tandai Selesai
-                                </Button>
-                              </div>
-                            ) : null}
-                          </li>
-                        ))}
+                                </div>
+                              ) : null}
+                            </li>
+                          )
+                        })}
                       </ul>
                     )}
                   </div>
@@ -1563,9 +2335,10 @@ export function LiveRoomView({
               <button
                 type="button"
                 aria-pressed={selfHandRaised}
-                onClick={handleToggleHand}
+                disabled={handActionBusy}
+                onClick={() => void handleToggleHand()}
                 className={[
-                  "inline-flex min-h-10 items-center gap-1.5 rounded-full px-3.5 text-[12px] font-semibold",
+                  "inline-flex min-h-11 cursor-pointer items-center gap-1.5 rounded-full px-3.5 text-[12px] font-semibold disabled:cursor-not-allowed disabled:opacity-60",
                   selfHandRaised
                     ? "bg-[#fdfb95] text-[#1e1e24]"
                     : "border border-[#453c57] bg-[#1b1822] text-white",
@@ -1656,8 +2429,13 @@ export function LiveRoomView({
 
           <button
             type="button"
-            onClick={handleSendRepeatRequest}
-            className="flex min-h-11 flex-col items-center justify-center gap-0.5 rounded-[12px] bg-[#fdfb95] px-1 text-[11px] font-bold text-[#1e1e24]"
+            disabled={repeatSubmitting}
+            onClick={() =>
+              void handleSendRepeatRequest(
+                hasContextSegmentAvailable ? "context" : "general"
+              )
+            }
+            className="flex min-h-11 cursor-pointer flex-col items-center justify-center gap-0.5 rounded-[12px] bg-[#fdfb95] px-1 text-[11px] font-bold text-[#1e1e24] disabled:cursor-not-allowed disabled:opacity-60"
           >
             <RepeatHandIcon className="h-4 w-4" />
             <span>Ulang</span>
@@ -1775,9 +2553,10 @@ export function LiveRoomView({
           <button
             type="button"
             aria-pressed={selfHandRaised}
-            onClick={handleToggleHand}
+            disabled={handActionBusy}
+            onClick={() => void handleToggleHand()}
             className={[
-              "inline-flex min-h-[42px] shrink-0 items-center gap-1.5 rounded-full px-3 text-[12px] font-semibold transition-colors lg:gap-2 lg:px-4 lg:text-[13px]",
+              "inline-flex min-h-[44px] shrink-0 cursor-pointer items-center gap-1.5 rounded-full px-3 text-[12px] font-semibold transition-colors disabled:cursor-not-allowed disabled:opacity-60 lg:gap-2 lg:px-4 lg:text-[13px]",
               selfHandRaised
                 ? "bg-[#fdfb95] text-[#1e1e24]"
                 : "bg-[#262130] text-white hover:bg-[#352e42]",
@@ -1785,17 +2564,28 @@ export function LiveRoomView({
           >
             <HandRaiseIcon className="h-4 w-4" />
             <span>
-              {selfHandRaised ? "Turunkan tangan" : "Angkat tangan"}
+              {handActionBusy
+                ? "Memperbarui..."
+                : selfHandRaised
+                  ? "Turunkan tangan"
+                  : "Angkat tangan"}
             </span>
           </button>
 
           <button
             type="button"
-            onClick={handleSendRepeatRequest}
-            className="inline-flex min-h-[42px] shrink-0 items-center gap-1.5 rounded-full bg-[#fdfb95] px-3 text-[12px] font-bold text-[#1e1e24] transition-colors hover:bg-[#fcf874] lg:gap-2 lg:px-4 lg:text-[13px]"
+            disabled={repeatSubmitting}
+            onClick={() =>
+              void handleSendRepeatRequest(
+                hasContextSegmentAvailable ? "context" : "general"
+              )
+            }
+            className="inline-flex min-h-[44px] shrink-0 cursor-pointer items-center gap-1.5 rounded-full bg-[#fdfb95] px-3 text-[12px] font-bold text-[#1e1e24] transition-colors hover:bg-[#fcf874] disabled:cursor-not-allowed disabled:opacity-60 lg:gap-2 lg:px-4 lg:text-[13px]"
           >
             <RepeatHandIcon className="h-4 w-4" />
-            <span>Minta Ulang</span>
+            <span>
+              {repeatSubmitting ? "Mengirim..." : "Minta Ulang"}
+            </span>
           </button>
 
           <button
@@ -1947,7 +2737,12 @@ export function LiveRoomView({
       {/* Host confirmation dialog: Eject participant */}
       <Dialog
         open={Boolean(ejectTarget)}
-        onClose={() => setEjectTarget(null)}
+        onClose={() => {
+          if (!ejectBusy) {
+            setEjectTarget(null)
+            setEjectError(null)
+          }
+        }}
         title="Keluarkan peserta dari ruang?"
         description={
           ejectTarget
@@ -1959,19 +2754,41 @@ export function LiveRoomView({
             <Button
               variant="ghost"
               size="sm"
-              onClick={() => setEjectTarget(null)}
+              disabled={ejectBusy}
+              onClick={() => {
+                setEjectTarget(null)
+                setEjectError(null)
+              }}
             >
               Batal
             </Button>
-            <Button variant="danger" size="sm" onClick={handleConfirmEject}>
-              Keluarkan Peserta
+            <Button
+              variant="danger"
+              size="sm"
+              disabled={ejectBusy}
+              onClick={() => void handleConfirmEject()}
+            >
+              {ejectBusy
+                ? "Mengeluarkan..."
+                : ejectError
+                  ? "Coba Keluarkan Lagi"
+                  : "Keluarkan Peserta"}
             </Button>
           </>
         }
       >
-        <p className="text-sm leading-relaxed text-[#6b6b76]">
-          Pada versi terintegrasi (S2-03), peserta yang dikeluarkan juga akan dicegah masuk kembali ke sesi yang sama.
-        </p>
+        <div className="space-y-3">
+          {ejectError ? (
+            <Alert
+              tone="error"
+              title="Gagal mengeluarkan peserta"
+              description={ejectError}
+            />
+          ) : null}
+          <p className="text-sm leading-relaxed text-[#52525b]">
+            Peserta yang dikeluarkan langsung dicabut aksesnya dan tidak dapat masuk kembali ke sesi yang sama.
+          </p>
+        </div>
       </Dialog>
     </div>
   )
