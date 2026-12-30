@@ -11,7 +11,7 @@ export const metadata: Metadata = {
 
 export default function RegisterPage() {
   return (
-    <AuthShell>
+    <AuthShell compact>
       <Suspense
         fallback={
           <div className="w-full rounded-[28px] bg-white p-8 shadow-sm">

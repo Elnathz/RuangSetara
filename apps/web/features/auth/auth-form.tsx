@@ -18,7 +18,6 @@ interface FieldErrors {
   name?: string
   email?: string
   password?: string
-  confirmPassword?: string
 }
 
 export function AuthForm({ mode }: AuthFormProps) {
@@ -29,9 +28,7 @@ export function AuthForm({ mode }: AuthFormProps) {
   const [name, setName] = useState("")
   const [email, setEmail] = useState("")
   const [password, setPassword] = useState("")
-  const [confirmPassword, setConfirmPassword] = useState("")
   const [showPassword, setShowPassword] = useState(false)
-  const [showConfirmPassword, setShowConfirmPassword] = useState(false)
   const [fieldErrors, setFieldErrors] = useState<FieldErrors>({})
   const [submitting, setSubmitting] = useState(false)
   const [statusMessage, setStatusMessage] = useState<{
@@ -58,7 +55,7 @@ export function AuthForm({ mode }: AuthFormProps) {
     if (isRegister) {
       const trimmedName = name.trim()
       if (!trimmedName) {
-        errors.name = "Nama tampilan wajib diisi."
+        errors.name = "Nama lengkap wajib diisi."
       } else if (trimmedName.length > 80) {
         errors.name = "Nama maksimal 80 karakter."
       }
@@ -74,10 +71,6 @@ export function AuthForm({ mode }: AuthFormProps) {
       errors.password = "Kata sandi wajib diisi."
     } else if (password.length < 8) {
       errors.password = "Kata sandi minimal 8 karakter."
-    }
-
-    if (isRegister && confirmPassword !== password) {
-      errors.confirmPassword = "Konfirmasi kata sandi tidak sama."
     }
 
     return errors
@@ -170,27 +163,39 @@ export function AuthForm({ mode }: AuthFormProps) {
     }
   }
 
+  function handleGoogleSignInClick() {
+    setStatusMessage({
+      tone: "info",
+      title: "Masuk dengan Google belum tersedia",
+      description:
+        "Opsi masuk dengan akun Google sedang disiapkan pada layanan backend. Untuk saat ini, silakan masuk memakai email dan kata sandi.",
+    })
+  }
+
   const inputBaseClass =
-    "w-full min-h-12 rounded-[14px] bg-[#f4f1f8] px-4 py-3 text-[13px] text-[#1e1e24] placeholder:text-[#6b6b76] border border-transparent transition-colors focus:border-[#9312aa] focus:bg-white focus-visible:outline-[3px] focus-visible:outline-offset-2 focus-visible:outline-[#9312aa]"
+    "w-full min-h-[46px] rounded-[14px] bg-[#f4f1f8] px-[16px] py-[13px] text-[13px] text-[#1e1e24] placeholder:text-[#6b6b76] border border-transparent transition-colors focus:border-[#9312aa] focus:bg-white focus-visible:outline-[3px] focus-visible:outline-offset-2 focus-visible:outline-[#9312aa]"
 
   return (
     <section
       aria-label={isRegister ? "Formulir pendaftaran akun" : "Formulir masuk akun"}
-      className="flex w-full flex-col gap-[22px] rounded-[28px] bg-white px-6 py-7 shadow-[0_24px_48px_-8px_rgba(36,18,54,0.09),0_4px_12px_0_rgba(36,18,54,0.05)] sm:px-9 sm:py-[34px]"
+      className={[
+        "flex w-full flex-col rounded-[28px] bg-white px-6 py-7 shadow-[0_24px_48px_-8px_rgba(36,18,54,0.09),0_4px_12px_0_rgba(36,18,54,0.05)] sm:px-[36px]",
+        isRegister ? "gap-[18px] sm:py-[32px]" : "gap-[22px] sm:py-[34px]",
+      ].join(" ")}
     >
-      {/* Segmented tabs matching Figma 502:971 */}
+      {/* Segmented tabs matching Figma 502:971 / 629:1008 */}
       <nav
         aria-label="Pilih masuk atau buat akun"
-        className="grid grid-cols-2 gap-1 rounded-full bg-[#f4f1f8] p-[5px]"
+        className="grid grid-cols-2 gap-[4px] rounded-full bg-[#f4f1f8] p-[5px]"
       >
         <Link
           href={loginHref}
           aria-current={!isRegister ? "page" : undefined}
           className={[
-            "inline-flex min-h-10 items-center justify-center rounded-full text-[13px] transition-all",
+            "inline-flex min-h-[40px] items-center justify-center rounded-full py-[10px] text-[13px] leading-none transition-all",
             !isRegister
               ? "bg-white font-bold text-[#9312aa] shadow-[0_8px_18px_-3px_rgba(36,18,54,0.05),0_2px_4px_0_rgba(36,18,54,0.03)]"
-              : "font-medium text-[#5f5f6b] hover:text-[#1e1e24]",
+              : "font-medium text-[#595966] hover:text-[#1e1e24]",
           ].join(" ")}
         >
           Masuk
@@ -199,24 +204,24 @@ export function AuthForm({ mode }: AuthFormProps) {
           href={registerHref}
           aria-current={isRegister ? "page" : undefined}
           className={[
-            "inline-flex min-h-10 items-center justify-center rounded-full text-[13px] transition-all",
+            "inline-flex min-h-[40px] items-center justify-center rounded-full py-[10px] text-[13px] leading-none transition-all",
             isRegister
               ? "bg-white font-bold text-[#9312aa] shadow-[0_8px_18px_-3px_rgba(36,18,54,0.05),0_2px_4px_0_rgba(36,18,54,0.03)]"
-              : "font-medium text-[#5f5f6b] hover:text-[#1e1e24]",
+              : "font-medium text-[#595966] hover:text-[#1e1e24]",
           ].join(" ")}
         >
           Buat Akun
         </Link>
       </nav>
 
-      {/* Header */}
-      <div className="space-y-1.5 text-center">
+      {/* Header matching Figma 502:976 / 629:1013 */}
+      <div className="flex flex-col gap-[6px] text-center">
         <h1 className="text-[24px] font-bold leading-snug text-[#1e1e24]">
-          {isRegister ? "Buat akun RuangSetara" : "Selamat datang kembali"}
+          {isRegister ? "Buat akun baru" : "Selamat datang kembali"}
         </h1>
-        <p className="text-[13px] leading-relaxed text-[#5f5f6b]">
+        <p className="text-[13px] leading-normal text-[#6b6b76]">
           {isRegister
-            ? "Satu akun untuk mulai belajar di Live & Studio."
+            ? "Satu akun untuk RuangSetara Live & Studio."
             : "Masuk untuk mulai belajar di Live & Studio."}
         </p>
       </div>
@@ -247,15 +252,22 @@ export function AuthForm({ mode }: AuthFormProps) {
         />
       ) : null}
 
-      {/* Email / Password form (P0 email + password auth per PRD §2.1.1 & S1-13) */}
-      <form onSubmit={handleSubmit} noValidate className="flex flex-col gap-4">
+      {/* Email / Password form */}
+      <form
+        onSubmit={handleSubmit}
+        noValidate
+        className={[
+          "flex flex-col",
+          isRegister ? "gap-[18px]" : "gap-[22px]",
+        ].join(" ")}
+      >
         {isRegister ? (
-          <div className="flex flex-col gap-1.5">
+          <div className="flex flex-col gap-[6px]">
             <label
               htmlFor="auth-name"
               className="text-[12px] font-semibold text-[#1e1e24]"
             >
-              Nama tampilan
+              Nama lengkap
             </label>
             <input
               id="auth-name"
@@ -290,7 +302,7 @@ export function AuthForm({ mode }: AuthFormProps) {
           </div>
         ) : null}
 
-        <div className="flex flex-col gap-1.5">
+        <div className="flex flex-col gap-[6px]">
           <label
             htmlFor="auth-email"
             className="text-[12px] font-semibold text-[#1e1e24]"
@@ -329,7 +341,7 @@ export function AuthForm({ mode }: AuthFormProps) {
           ) : null}
         </div>
 
-        <div className="flex flex-col gap-1.5">
+        <div className="flex flex-col gap-[6px]">
           <label
             htmlFor="auth-password"
             className="text-[12px] font-semibold text-[#1e1e24]"
@@ -383,105 +395,53 @@ export function AuthForm({ mode }: AuthFormProps) {
           ) : null}
         </div>
 
-        {isRegister ? (
-          <div className="flex flex-col gap-1.5">
-            <label
-              htmlFor="auth-confirm-password"
-              className="text-[12px] font-semibold text-[#1e1e24]"
-            >
-              Ulangi kata sandi
-            </label>
-            <div className="relative">
-              <input
-                id="auth-confirm-password"
-                name="confirmPassword"
-                type={showConfirmPassword ? "text" : "password"}
-                placeholder="Ketik ulang kata sandi"
-                autoComplete="new-password"
-                required
-                value={confirmPassword}
-                aria-invalid={fieldErrors.confirmPassword ? true : undefined}
-                aria-describedby={
-                  fieldErrors.confirmPassword
-                    ? "auth-confirm-password-error"
-                    : undefined
-                }
-                onChange={(event) => {
-                  setConfirmPassword(event.target.value)
-                  if (fieldErrors.confirmPassword) {
-                    setFieldErrors((prev) => ({
-                      ...prev,
-                      confirmPassword: undefined,
-                    }))
-                  }
-                }}
-                className={[
-                  inputBaseClass,
-                  "pr-20",
-                  fieldErrors.confirmPassword
-                    ? "border-[#b91c1c] bg-[#fef2f2]"
-                    : "",
-                ].join(" ")}
-              />
-              <button
-                type="button"
-                onClick={() => setShowConfirmPassword((prev) => !prev)}
-                aria-label={
-                  showConfirmPassword
-                    ? "Sembunyikan konfirmasi kata sandi"
-                    : "Tampilkan konfirmasi kata sandi"
-                }
-                className="absolute top-1/2 right-2 inline-flex min-h-9 -translate-y-1/2 items-center rounded-lg px-2.5 text-[11px] font-semibold text-[#6f0d82] hover:bg-[#f8dcff]/60"
+        {/* Forgot Password Note matching Figma 629:967 (Login) */}
+        {!isRegister ? (
+          <div className="flex items-start gap-[10px] rounded-[12px] bg-[#fdf4ff] px-[14px] py-[10px]">
+            {/* eslint-disable-next-line @next/next/no-img-element */}
+            <img
+              src="/images/auth/icon-info-pwd.svg"
+              alt=""
+              aria-hidden="true"
+              width={16}
+              height={16}
+              className="mt-0.5 size-[16px] shrink-0"
+            />
+            <p className="text-[11px] font-normal leading-[1.45] text-[#6f0d82]">
+              Lupa kata sandi? Hubungi dukungan RuangSetara di{" "}
+              <a
+                href="mailto:halo@ruangsetara.id"
+                className="font-semibold underline decoration-[#6f0d82]/40 underline-offset-2 hover:text-[#9312aa]"
               >
-                {showConfirmPassword ? "Sembunyi" : "Lihat"}
-              </button>
-            </div>
-            {fieldErrors.confirmPassword ? (
-              <p
-                id="auth-confirm-password-error"
-                role="alert"
-                className="text-xs font-medium text-[#b91c1c]"
-              >
-                {fieldErrors.confirmPassword}
-              </p>
-            ) : null}
+                halo@ruangsetara.id
+              </a>
+              .
+            </p>
           </div>
-        ) : null}
+        ) : (
+          <p className="text-center text-[11px] font-normal leading-normal text-[#6b6b76]">
+            Tidak wajib mencantumkan status disabilitas atau asal sekolah.
+          </p>
+        )}
 
         <button
           type="submit"
           disabled={submitting}
           aria-busy={submitting || undefined}
-          className="mt-1 inline-flex min-h-12 w-full items-center justify-center rounded-full bg-[#9312aa] px-6 text-[14px] font-semibold text-white shadow-[0_2px_4px_0_rgba(147,18,170,0.08),0_6px_16px_-2px_rgba(147,18,170,0.16)] transition-colors hover:bg-[#7b0e8f] active:bg-[#630b73] disabled:opacity-60"
+          className="inline-flex min-h-[46px] w-full items-center justify-center rounded-full bg-[#9312aa] px-[20px] py-[14px] text-[14px] font-semibold leading-none text-white shadow-[0_2px_4px_0_rgba(147,18,170,0.08),0_6px_16px_-2px_rgba(147,18,170,0.16)] transition-colors hover:bg-[#7b0e8f] active:bg-[#630b73] disabled:opacity-60"
         >
           {submitting
             ? isRegister
               ? "Memeriksa data..."
               : "Memeriksa akun..."
             : isRegister
-              ? "Buat Akun"
+              ? "Daftar sekarang"
               : "Masuk"}
         </button>
       </form>
 
-      {!isRegister ? (
-        <div className="rounded-[16px] border border-[#eae4f0] bg-[#faf8fc] px-4 py-3 text-[12px] leading-relaxed text-[#52525b]">
-          <p className="font-semibold text-[#1e1e24]">Kendala kata sandi?</p>
-          <p className="mt-0.5">
-            Pada rilis awal ini, bantuan pemulihan kata sandi ditangani langsung melalui dukungan tim di{" "}
-            <a
-              href="mailto:halo@ruangsetara.id"
-              className="font-semibold text-[#9312aa] underline underline-offset-2 hover:text-[#6f0d82]"
-            >
-              halo@ruangsetara.id
-            </a>
-            .
-          </p>
-        </div>
-      ) : null}
-
-      {/* Bottom switch link matching Figma 502:989 */}
-      <p className="text-center text-[12px] text-[#5f5f6b]">
+      {/* Bottom switch link matching Figma 502:989 / 629:1031 */}
+      <p className="text-center text-[12px] text-[#6b6b76]">
         {isRegister ? (
           <>
             Sudah punya akun?{" "}
@@ -489,7 +449,7 @@ export function AuthForm({ mode }: AuthFormProps) {
               href={loginHref}
               className="font-bold text-[#9312aa] hover:underline"
             >
-              Masuk
+              Masuk di sini
             </Link>
           </>
         ) : (
@@ -504,6 +464,28 @@ export function AuthForm({ mode }: AuthFormProps) {
           </>
         )}
       </p>
+
+      {/* Sign in with Google button matching Figma 621:1294 (Login) */}
+      {!isRegister ? (
+        <div className="flex justify-center">
+          <button
+            type="button"
+            onClick={handleGoogleSignInClick}
+            className="inline-flex min-h-[44px] items-center justify-center gap-[10px] rounded-full border border-[#c1d5f6] bg-white px-[16px] py-[10px] text-[14px] font-medium leading-none text-[#1f1f1f] transition-colors hover:bg-[#f8faff] active:bg-[#eef4ff]"
+          >
+            {/* eslint-disable-next-line @next/next/no-img-element */}
+            <img
+              src="/images/auth/logo-google.svg"
+              alt=""
+              aria-hidden="true"
+              width={18}
+              height={18}
+              className="size-[18px] shrink-0"
+            />
+            <span>Masuk dengan Google</span>
+          </button>
+        </div>
+      ) : null}
     </section>
   )
 }

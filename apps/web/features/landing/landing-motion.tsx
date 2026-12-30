@@ -148,29 +148,35 @@ export function RevealOnScroll({
     }
 
     const rect = el.getBoundingClientRect()
-    if (rect.top < window.innerHeight * 0.92) {
+    if (rect.top < window.innerHeight * 1.05) {
       return
     }
 
     let revealed = false
     let frameId: number | null = null
 
+    const revealNow = () => {
+      if (revealed) return
+      revealed = true
+      if (frameId !== null) {
+        window.cancelAnimationFrame(frameId)
+        frameId = null
+      }
+      setVisible(true)
+      observer.disconnect()
+      window.removeEventListener("hashchange", revealNow)
+    }
+
     const observer = new IntersectionObserver(
       (entries) => {
         for (const entry of entries) {
           if (entry.isIntersecting) {
-            revealed = true
-            if (frameId !== null) {
-              window.cancelAnimationFrame(frameId)
-              frameId = null
-            }
-            setVisible(true)
-            observer.disconnect()
+            revealNow()
             break
           }
         }
       },
-      { threshold: 0.12, rootMargin: "0px 0px -40px 0px" }
+      { threshold: 0.01, rootMargin: "0px 0px 120px 0px" }
     )
 
     // Defer hiding off-screen sections cleanly while preventing race when observer reveals first
@@ -181,12 +187,14 @@ export function RevealOnScroll({
       }
     })
 
+    window.addEventListener("hashchange", revealNow)
     observer.observe(el)
     return () => {
       revealed = true
       if (frameId !== null) {
         window.cancelAnimationFrame(frameId)
       }
+      window.removeEventListener("hashchange", revealNow)
       observer.disconnect()
     }
   }, [])
@@ -200,8 +208,8 @@ export function RevealOnScroll({
           : undefined
       }
       className={[
-        "transition-all duration-700 ease-out will-change-transform",
-        visible ? "translate-y-0 opacity-100" : "translate-y-6 opacity-0",
+        "transition-all duration-300 ease-out will-change-transform",
+        visible ? "translate-y-0 opacity-100" : "translate-y-3 opacity-0",
         className,
       ]
         .filter(Boolean)
