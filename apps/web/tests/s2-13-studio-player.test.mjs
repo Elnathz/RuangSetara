@@ -426,3 +426,177 @@ test("S2-13 fetchStudioManifest supports optional version query and normalizes s
     assert.equal(res.data.segments[3].text_id, "")
   }
 })
+
+test("S2-13 PR #40 review #1: clip cache rejects valid JSON whose clip_id does not match requested clip_id", async () => {
+  const cache = createStudioClipCache({
+    fetchImpl: async () =>
+      new Response(JSON.stringify(makeValidClip("clip_B")), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      }),
+  })
+
+  const snap = await cache.ensureClips("rs-lib-1", ["clip_A"])
+  assert.equal(snap.statusByClipId.clip_A, "invalid")
+  assert.equal(snap.clipsById.clip_A, undefined)
+  assert.equal(snap.clipsById.clip_B, undefined)
+
+  const okCompat = checkStudioManifestCompatibility(SAMPLE_MANIFEST)
+  const presentation = resolveStudioPlaybackPresentation({
+    compatibility: okCompat,
+    activeSegment: SAMPLE_MANIFEST.segments[0],
+    activeCue: SAMPLE_MANIFEST.segments[0].cues[0],
+    activeClipStatus: snap.statusByClipId.clip_A,
+    avatarEnabled: true,
+    avatarEngineFallback: false,
+    isPlaying: true,
+    isBuffering: false,
+  })
+  assert.equal(presentation.translationStatus, "text_only")
+  assert.equal(presentation.canAnimateCurrentCue, false)
+  assert.equal(presentation.subtitleText, "Es batu mulai mencair.")
+})
+
+test("S2-13 PR #40 review #2: normalizeStudioManifest drops out-of-bounds cues and zero-duration rounded cues/segments", () => {
+  const manifestWithOverflowCue = {
+    ...SAMPLE_MANIFEST,
+    duration_ms: 2000,
+    segments: [
+      {
+        segment_id: "seg-zero-rounded",
+        start_ms: 0.1,
+        end_ms: 0.4,
+        text_id: "Terlalu pendek setelah pembulatan",
+        mode: "supported",
+        cues: [],
+      },
+      {
+        segment_id: "seg-A",
+        start_ms: 0,
+        end_ms: 1000,
+        text_id: "Segmen A dengan cue keluar batas",
+        mode: "supported",
+        cues: [
+          {
+            clip_id: "clip_inside",
+            t_start_ms: 100,
+            t_end_ms: 500,
+            transition_ms: 0,
+          },
+          {
+            clip_id: "clip_zero_rounded",
+            t_start_ms: 500.1,
+            t_end_ms: 500.4,
+            transition_ms: 0,
+          },
+          {
+            clip_id: "clip_crossing_boundary",
+            t_start_ms: 800,
+            t_end_ms: 1200,
+            transition_ms: 0,
+          },
+          {
+            clip_id: "clip_outside_in_seg_B",
+            t_start_ms: 1100,
+            t_end_ms: 1800,
+            transition_ms: 0,
+          },
+        ],
+      },
+      {
+        segment_id: "seg-B",
+        start_ms: 1000,
+        end_ms: 2000,
+        text_id: "Segmen B teks saja",
+        mode: "text_only",
+        cues: [],
+      },
+    ],
+  }
+
+  const normalized = normalizeStudioManifest(manifestWithOverflowCue)
+  assert.deepEqual(
+    normalized.segments.map((s) => s.segment_id),
+    ["seg-A", "seg-B"]
+  )
+  assert.deepEqual(
+    normalized.segments[0].cues.map((c) => c.clip_id),
+    ["clip_inside"]
+  )
+
+  const sequence = buildCueSequenceFromStudioManifest(normalized)
+  const clipsById = {
+    clip_inside: makeValidClip("clip_inside"),
+    clip_crossing_boundary: makeValidClip("clip_crossing_boundary"),
+    clip_outside_in_seg_B: makeValidClip("clip_outside_in_seg_B"),
+  }
+  // Inside seg-B (text_only), avatar must stay neutral and never play leaked cues from seg-A
+  const evalInSegB = evaluateCueSequenceAt(sequence, 1300, clipsById)
+  assert.equal(evalInSegB.mode, "neutral")
+  assert.equal(evalInSegB.reason, "gap")
+})
+
+test("S2-13 PR #40 review #3: aborting ensureClips then immediately re-requesting starts a fresh fetch and isolates old finally", async () => {
+  let fetchCount = 0
+  let resolveFirstLate
+  let resolveSecond
+
+  const fakeFetch = (_url, init) => {
+    fetchCount += 1
+    const attempt = fetchCount
+    if (attempt === 1) {
+      return new Promise((resolve, reject) => {
+        resolveFirstLate = resolve
+        init?.signal?.addEventListener(
+          "abort",
+          () => {
+            // Delay the abort rejection slightly so attempt 2 is already inFlight when attempt 1 finally runs
+            setTimeout(() => {
+              reject(new DOMException("Aborted", "AbortError"))
+            }, 15)
+          },
+          { once: true }
+        )
+      })
+    }
+    return new Promise((resolve) => {
+      resolveSecond = () =>
+        resolve(
+          new Response(JSON.stringify(makeValidClip("clip_A")), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          })
+        )
+    })
+  }
+
+  const cache = createStudioClipCache({ fetchImpl: fakeFetch })
+
+  const ctrl1 = new AbortController()
+  const p1 = cache.ensureClips("rs-lib-1", ["clip_A"], ctrl1.signal)
+  assert.equal(fetchCount, 1)
+
+  // Abort caller 1, then immediately start caller 2 with a fresh signal
+  ctrl1.abort()
+  const ctrl2 = new AbortController()
+  const p2 = cache.ensureClips("rs-lib-1", ["clip_A"], ctrl2.signal)
+
+  // Caller 2 must immediately start a second fetch instead of awaiting cancelled attempt 1
+  assert.equal(fetchCount, 2)
+
+  // Wait long enough for attempt 1's delayed abort & finally to execute while attempt 2 is still in-flight
+  await p1
+  await new Promise((r) => setTimeout(r, 35))
+
+  // A third caller joining while attempt 2 is still in-flight must share attempt 2 (not spawn attempt 3)
+  const p3 = cache.ensureClips("rs-lib-1", ["clip_A"])
+  assert.equal(fetchCount, 2)
+
+  // Complete attempt 2
+  resolveSecond()
+  const [snap2, snap3] = await Promise.all([p2, p3])
+  assert.equal(snap2.statusByClipId.clip_A, "ready")
+  assert.equal(snap2.clipsById.clip_A?.clip_id, "clip_A")
+  assert.equal(snap3.statusByClipId.clip_A, "ready")
+  assert.ok(resolveFirstLate)
+})

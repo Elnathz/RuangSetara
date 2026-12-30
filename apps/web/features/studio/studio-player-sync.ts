@@ -175,6 +175,9 @@ export function normalizeStudioManifest(raw: StudioManifest): StudioManifest {
   for (const seg of sortedRaw) {
     const startMs = Math.round(seg.start_ms)
     const endMs = Math.round(seg.end_ms)
+    if (endMs <= startMs) {
+      continue
+    }
     const prev = sanitizedSegments[sanitizedSegments.length - 1]
     if (prev && startMs < prev.end_ms) {
       continue
@@ -209,6 +212,12 @@ export function normalizeStudioManifest(raw: StudioManifest): StudioManifest {
             ? Math.round(cue.transition_ms)
             : 0,
       }))
+      .filter(
+        (cue) =>
+          cue.t_end_ms > cue.t_start_ms &&
+          cue.t_start_ms >= startMs &&
+          cue.t_end_ms <= endMs
+      )
       .sort((a, b) => a.t_start_ms - b.t_start_ms)
 
     const validCues: StudioAnimationCue[] = []
@@ -392,9 +401,16 @@ export function createStudioClipCache(options?: {
   const fetchImpl = options?.fetchImpl ?? fetch
   const resolveUrl = options?.resolveUrl ?? resolveStudioClipUrl
 
+  interface InFlightEntry {
+    controller: AbortController
+    promise: Promise<void>
+    waiters: number
+    aborted: boolean
+  }
+
   const clips = new Map<string, CanonicalClipData>()
   const statuses = new Map<string, StudioClipLoadStatus>()
-  const inFlight = new Map<string, Promise<void>>()
+  const inFlight = new Map<string, InFlightEntry>()
 
   function makeKey(libraryVersion: string, clipId: string): string {
     return `${libraryVersion.trim()}::${clipId.trim()}`
@@ -438,7 +454,12 @@ export function createStudioClipCache(options?: {
     clipId: string,
     signal?: AbortSignal
   ): Promise<void> {
-    const key = makeKey(libraryVersion, clipId)
+    if (signal?.aborted) {
+      return
+    }
+
+    const requestedClipId = clipId.trim()
+    const key = makeKey(libraryVersion, requestedClipId)
     const existingStatus = statuses.get(key)
     if (
       existingStatus === "ready" ||
@@ -449,62 +470,145 @@ export function createStudioClipCache(options?: {
       return
     }
 
-    const pending = inFlight.get(key)
-    if (pending) {
-      await pending
-      return
-    }
-
-    const url = resolveUrl(libraryVersion, clipId)
+    const url = resolveUrl(libraryVersion, requestedClipId)
     if (!url) {
       statuses.set(key, "invalid")
       return
     }
 
-    statuses.set(key, "loading")
-    const task = (async () => {
-      try {
-        const res = await fetchImpl(url, {
-          method: "GET",
-          credentials: "same-origin",
-          headers: { Accept: "application/json" },
-          signal,
-        })
-
-        if (res.status === 404 || res.status === 410) {
-          statuses.set(key, "missing")
-          return
-        }
-        if (!res.ok) {
-          statuses.set(key, "error")
-          return
-        }
-
-        const parsed: unknown = await res.json()
-        const validated = validateCanonicalClip(parsed)
-        if (!validated.ok) {
-          statuses.set(
-            key,
-            validated.reason === "rig_mismatch" ? "rig_mismatch" : "invalid"
-          )
-          return
-        }
-
-        clips.set(key, validated.clip)
-        statuses.set(key, "ready")
-      } catch (err) {
-        if (err instanceof DOMException && err.name === "AbortError") {
-          statuses.delete(key)
-          return
-        }
-        statuses.set(key, "error")
-      } finally {
-        inFlight.delete(key)
+    let entry = inFlight.get(key)
+    if (!entry || entry.aborted || entry.controller.signal.aborted) {
+      const controller = new AbortController()
+      const nextEntry: InFlightEntry = {
+        controller,
+        promise: Promise.resolve(),
+        waiters: 0,
+        aborted: false,
       }
-    })()
+      statuses.set(key, "loading")
+      nextEntry.promise = (async () => {
+        try {
+          const res = await fetchImpl(url, {
+            method: "GET",
+            credentials: "same-origin",
+            headers: { Accept: "application/json" },
+            signal: controller.signal,
+          })
 
-    inFlight.set(key, task)
-    await task
+          if (inFlight.get(key) !== nextEntry || nextEntry.aborted) {
+            return
+          }
+
+          if (res.status === 404 || res.status === 410) {
+            statuses.set(key, "missing")
+            return
+          }
+          if (!res.ok) {
+            statuses.set(key, "error")
+            return
+          }
+
+          const parsed: unknown = await res.json()
+          if (inFlight.get(key) !== nextEntry || nextEntry.aborted) {
+            return
+          }
+
+          const validated = validateCanonicalClip(parsed)
+          if (!validated.ok) {
+            statuses.set(
+              key,
+              validated.reason === "rig_mismatch" ? "rig_mismatch" : "invalid"
+            )
+            return
+          }
+
+          if (validated.clip.clip_id !== requestedClipId) {
+            statuses.set(key, "invalid")
+            return
+          }
+
+          clips.set(key, validated.clip)
+          statuses.set(key, "ready")
+        } catch (err) {
+          if (inFlight.get(key) !== nextEntry) {
+            return
+          }
+          if (
+            nextEntry.aborted ||
+            controller.signal.aborted ||
+            (err instanceof DOMException && err.name === "AbortError")
+          ) {
+            if (statuses.get(key) === "loading") {
+              statuses.delete(key)
+            }
+            return
+          }
+          statuses.set(key, "error")
+        } finally {
+          if (inFlight.get(key) === nextEntry) {
+            inFlight.delete(key)
+          }
+        }
+      })()
+      inFlight.set(key, nextEntry)
+      entry = nextEntry
+    }
+
+    const activeEntry = entry
+    activeEntry.waiters += 1
+    let detached = false
+
+    const detachOnAbort = () => {
+      if (detached) return
+      detached = true
+      activeEntry.waiters = Math.max(0, activeEntry.waiters - 1)
+      if (activeEntry.waiters === 0 && inFlight.get(key) === activeEntry) {
+        activeEntry.aborted = true
+        inFlight.delete(key)
+        if (statuses.get(key) === "loading") {
+          statuses.delete(key)
+        }
+        activeEntry.controller.abort()
+      }
+    }
+
+    if (!signal) {
+      try {
+        await activeEntry.promise
+      } finally {
+        if (!detached) {
+          detached = true
+          activeEntry.waiters = Math.max(0, activeEntry.waiters - 1)
+        }
+      }
+      return
+    }
+
+    await new Promise<void>((resolve) => {
+      let settled = false
+      const finish = () => {
+        if (settled) return
+        settled = true
+        signal.removeEventListener("abort", onAbort)
+        resolve()
+      }
+      const onAbort = () => {
+        detachOnAbort()
+        finish()
+      }
+      if (signal.aborted) {
+        onAbort()
+        return
+      }
+      signal.addEventListener("abort", onAbort, { once: true })
+      void activeEntry.promise.finally(() => {
+        if (!detached) {
+          detached = true
+          activeEntry.waiters = Math.max(0, activeEntry.waiters - 1)
+        }
+        finish()
+      })
+    })
   }
 
   async function ensureClips(
