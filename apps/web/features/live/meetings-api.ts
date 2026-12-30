@@ -11,6 +11,7 @@ import {
   LEARNING_CONTEXT_OPTIONS,
   type LearningContextId,
   type LiveRole,
+  type LiveTranslationStatus,
 } from "./contracts"
 
 export type ServerMeetingStatus =
@@ -104,6 +105,83 @@ export interface DashboardStudioAssetItem {
   can_retry: boolean
   created_at: string
   updated_at: string
+}
+
+export type ServerRepeatStatus = "pending" | "acknowledged" | "closed"
+
+export interface ServerRepeatItem {
+  request_id: string
+  requester_id: string
+  requester_name: string
+  segment_id: string | null
+  context_text: string | null
+  speaker_name: string | null
+  status: ServerRepeatStatus
+  created_at: string
+  acknowledged_at: string | null
+  closed_at: string | null
+}
+
+export interface CreateRepeatRequestPayload {
+  request_id?: string | null
+  last_seen_segment_id?: string | null
+}
+
+export interface CreateRepeatRequestResponse extends ServerRepeatItem {
+  deduped: boolean
+}
+
+export interface ServerSnapshotParticipant {
+  id: string
+  display_name: string
+  role: LiveRole
+}
+
+export interface ServerSnapshotSegment {
+  segment_id: string
+  seq: number
+  text_id: string
+  spoken_end_at: string
+  speaker_id: string
+  speaker_epoch: number
+  mode: "signing" | "text_only" | null
+  animation_plan?: unknown
+}
+
+export interface ServerMeetingSnapshot {
+  room_id: string
+  context_id: LearningContextId
+  bot_identity: string | null
+  server_now: string
+  room_epoch: number
+  speaker_epoch: number
+  last_seq: number | null
+  active_speaker_id: string | null
+  status: LiveTranslationStatus
+  reason: string | null
+  participants: ServerSnapshotParticipant[]
+  raised_hands?: ServerHandRaiseEntry[]
+  recent_segments: ServerSnapshotSegment[]
+  repeat: {
+    my_pending: ServerRepeatItem | null
+    host_queue: ServerRepeatItem[]
+  }
+}
+
+export interface ServerHandRaiseEntry {
+  user_id: string
+  display_name: string
+  raised: boolean
+  updated_at: string
+}
+
+export interface SetHandRaiseResponse {
+  meeting_id: string
+  user_id: string
+  display_name: string
+  raised: boolean
+  updated_at: string
+  raised_hands: ServerHandRaiseEntry[]
 }
 
 const VALID_CONTEXT_SET = new Set<string>(
@@ -370,6 +448,135 @@ export async function endMeeting(
   return apiRequest<{ id: string; status: string; ended_at: string }>(
     `/api/v1/meetings/${encodeURIComponent(id)}/end`,
     { method: "POST", fetchImpl }
+  )
+}
+
+export async function getMeetingSnapshot(
+  id: string,
+  options?: { signal?: AbortSignal; fetchImpl?: typeof fetch }
+): Promise<ApiResult<ServerMeetingSnapshot>> {
+  const res = await apiRequest<ServerMeetingSnapshot>(
+    `/api/v1/meetings/${encodeURIComponent(id)}/snapshot`,
+    {
+      method: "GET",
+      signal: options?.signal,
+      fetchImpl: options?.fetchImpl,
+    }
+  )
+  if (!res.ok) return res
+  return {
+    ...res,
+    data: {
+      ...res.data,
+      context_id: normalizeLearningContextId(res.data.context_id),
+      participants: Array.isArray(res.data.participants)
+        ? res.data.participants
+        : [],
+      raised_hands: Array.isArray(res.data.raised_hands)
+        ? res.data.raised_hands
+        : undefined,
+      recent_segments: Array.isArray(res.data.recent_segments)
+        ? res.data.recent_segments
+        : [],
+      repeat: {
+        my_pending: res.data.repeat?.my_pending ?? null,
+        host_queue: Array.isArray(res.data.repeat?.host_queue)
+          ? res.data.repeat.host_queue
+          : [],
+      },
+    },
+  }
+}
+
+export async function createRepeatRequest(
+  id: string,
+  payload: CreateRepeatRequestPayload,
+  options?: { fetchImpl?: typeof fetch }
+): Promise<ApiResult<CreateRepeatRequestResponse>> {
+  const body: Record<string, string | null> = {}
+  const headers: Record<string, string> = {}
+
+  if (payload.request_id && isUuidString(payload.request_id)) {
+    const cleanReqId = payload.request_id.trim().toLowerCase()
+    body.request_id = cleanReqId
+    headers["Idempotency-Key"] = cleanReqId
+  }
+
+  if (
+    payload.last_seen_segment_id &&
+    isUuidString(payload.last_seen_segment_id)
+  ) {
+    body.last_seen_segment_id = payload.last_seen_segment_id.trim().toLowerCase()
+  } else {
+    body.last_seen_segment_id = null
+  }
+
+  return apiRequest<CreateRepeatRequestResponse>(
+    `/api/v1/meetings/${encodeURIComponent(id)}/repeat`,
+    {
+      method: "POST",
+      body,
+      headers,
+      fetchImpl: options?.fetchImpl,
+    }
+  )
+}
+
+export async function acknowledgeRepeatRequest(
+  meetingId: string,
+  requestId: string,
+  options?: { fetchImpl?: typeof fetch }
+): Promise<ApiResult<ServerRepeatItem>> {
+  return apiRequest<ServerRepeatItem>(
+    `/api/v1/meetings/${encodeURIComponent(meetingId)}/repeat/${encodeURIComponent(requestId)}/ack`,
+    {
+      method: "POST",
+      fetchImpl: options?.fetchImpl,
+    }
+  )
+}
+
+export async function closeRepeatRequest(
+  meetingId: string,
+  requestId: string,
+  options?: { fetchImpl?: typeof fetch }
+): Promise<ApiResult<ServerRepeatItem>> {
+  return apiRequest<ServerRepeatItem>(
+    `/api/v1/meetings/${encodeURIComponent(meetingId)}/repeat/${encodeURIComponent(requestId)}/close`,
+    {
+      method: "POST",
+      fetchImpl: options?.fetchImpl,
+    }
+  )
+}
+
+export async function setMeetingHandRaise(
+  meetingId: string,
+  raised: boolean,
+  options?: { fetchImpl?: typeof fetch }
+): Promise<ApiResult<SetHandRaiseResponse>> {
+  return apiRequest<SetHandRaiseResponse>(
+    `/api/v1/meetings/${encodeURIComponent(meetingId)}/hand`,
+    {
+      method: "POST",
+      body: { raised },
+      fetchImpl: options?.fetchImpl,
+    }
+  )
+}
+
+export async function ejectMeetingParticipant(
+  meetingId: string,
+  targetUserId: string,
+  options?: { fetchImpl?: typeof fetch }
+): Promise<ApiResult<void>> {
+  return apiRequest<void>(
+    `/api/v1/meetings/${encodeURIComponent(meetingId)}/eject`,
+    {
+      method: "POST",
+      body: { target_user_id: targetUserId.trim().toLowerCase() },
+      fetchImpl: options?.fetchImpl,
+    }
   )
 }
 

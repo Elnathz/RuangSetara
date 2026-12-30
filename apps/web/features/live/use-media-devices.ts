@@ -1,6 +1,10 @@
 "use client"
 
 import { useCallback, useEffect, useRef, useState } from "react"
+import {
+  createMediaLifecycleGuard,
+  stopAllTracks,
+} from "./media-lifecycle-guard"
 
 export type MediaPermissionState =
   | "idle"
@@ -53,10 +57,7 @@ export function loadPrejoinSelection(): PrejoinMediaSelection | null {
 }
 
 function stopStream(stream: MediaStream | null) {
-  if (!stream) return
-  for (const track of stream.getTracks()) {
-    track.stop()
-  }
+  stopAllTracks(stream)
 }
 
 function mapMediaError(error: unknown): { state: MediaPermissionState; message: string } {
@@ -110,6 +111,7 @@ export function useMediaDevices(initialSelection?: Partial<PrejoinMediaSelection
 
   const cameraStreamRef = useRef<MediaStream | null>(null)
   const screenStreamRef = useRef<MediaStream | null>(null)
+  const lifecycleGuardRef = useRef(createMediaLifecycleGuard())
 
   const refreshDevices = useCallback(async () => {
     if (
@@ -157,11 +159,21 @@ export function useMediaDevices(initialSelection?: Partial<PrejoinMediaSelection
       videoDeviceId?: string
       audioDeviceId?: string
     }) => {
+      if (lifecycleGuardRef.current.isLockedOrDisposed()) {
+        stopStream(cameraStreamRef.current)
+        cameraStreamRef.current = null
+        setCameraStream(null)
+        setCameraEnabled(false)
+        setMicEnabled(false)
+        return false
+      }
+
       if (
         typeof navigator === "undefined" ||
         !navigator.mediaDevices ||
         !navigator.mediaDevices.getUserMedia
       ) {
+        lifecycleGuardRef.current.invalidateCamera()
         stopStream(cameraStreamRef.current)
         cameraStreamRef.current = null
         setCameraStream(null)
@@ -175,12 +187,18 @@ export function useMediaDevices(initialSelection?: Partial<PrejoinMediaSelection
       }
 
       if (!opts.wantCamera && !opts.wantMic) {
+        lifecycleGuardRef.current.invalidateCamera()
         stopStream(cameraStreamRef.current)
         cameraStreamRef.current = null
         setCameraStream(null)
         setCameraEnabled(false)
         setMicEnabled(false)
         return true
+      }
+
+      const token = lifecycleGuardRef.current.beginCameraRequest()
+      if (!token) {
+        return false
       }
 
       setPermissionState("requesting")
@@ -206,15 +224,30 @@ export function useMediaDevices(initialSelection?: Partial<PrejoinMediaSelection
           audio: audioConstraint,
         })
 
-        cameraStreamRef.current = stream
-        setCameraStream(stream)
-        setCameraEnabled(opts.wantCamera && stream.getVideoTracks().length > 0)
-        setMicEnabled(opts.wantMic && stream.getAudioTracks().length > 0)
+        const committed = lifecycleGuardRef.current.commitCameraStream(
+          token,
+          stream
+        )
+        if (!committed.accepted) {
+          return false
+        }
+
+        cameraStreamRef.current = committed.stream
+        setCameraStream(committed.stream)
+        setCameraEnabled(
+          opts.wantCamera && committed.stream.getVideoTracks().length > 0
+        )
+        setMicEnabled(
+          opts.wantMic && committed.stream.getAudioTracks().length > 0
+        )
         setPermissionState("ready")
         setPermissionMessage(null)
         await refreshDevices()
         return true
       } catch (error) {
+        if (!lifecycleGuardRef.current.isCameraTokenCurrent(token)) {
+          return false
+        }
         const mapped = mapMediaError(error)
         setCameraStream(null)
         setCameraEnabled(false)
@@ -279,6 +312,7 @@ export function useMediaDevices(initialSelection?: Partial<PrejoinMediaSelection
   )
 
   const stopScreenShare = useCallback(() => {
+    lifecycleGuardRef.current.invalidateScreen()
     stopStream(screenStreamRef.current)
     screenStreamRef.current = null
     setScreenStream(null)
@@ -290,6 +324,9 @@ export function useMediaDevices(initialSelection?: Partial<PrejoinMediaSelection
       stopScreenShare()
       return
     }
+    if (lifecycleGuardRef.current.isLockedOrDisposed()) {
+      return
+    }
     if (
       typeof navigator === "undefined" ||
       !navigator.mediaDevices ||
@@ -298,21 +335,37 @@ export function useMediaDevices(initialSelection?: Partial<PrejoinMediaSelection
       setScreenError("Browser ini belum mendukung fitur berbagi layar.")
       return
     }
+    const token = lifecycleGuardRef.current.beginScreenRequest()
+    if (!token) {
+      return
+    }
     try {
       const stream = await navigator.mediaDevices.getDisplayMedia({
         video: true,
         audio: false,
       })
-      const [videoTrack] = stream.getVideoTracks()
+      const committed = lifecycleGuardRef.current.commitScreenStream(
+        token,
+        stream
+      )
+      if (!committed.accepted) {
+        return
+      }
+      const [videoTrack] = committed.stream.getVideoTracks()
       if (videoTrack) {
         videoTrack.addEventListener("ended", () => {
-          screenStreamRef.current = null
-          setScreenStream(null)
+          if (screenStreamRef.current === committed.stream) {
+            screenStreamRef.current = null
+            setScreenStream(null)
+          }
         })
       }
-      screenStreamRef.current = stream
-      setScreenStream(stream)
+      screenStreamRef.current = committed.stream
+      setScreenStream(committed.stream)
     } catch (error) {
+      if (!lifecycleGuardRef.current.isScreenTokenCurrent(token)) {
+        return
+      }
       const name = error instanceof Error ? error.name : ""
       if (name === "NotAllowedError" || name === "AbortError") {
         setScreenError("Berbagi layar dibatalkan atau izin tidak diberikan.")
@@ -322,14 +375,18 @@ export function useMediaDevices(initialSelection?: Partial<PrejoinMediaSelection
     }
   }, [stopScreenShare])
 
-  const stopAllMedia = useCallback(() => {
-    stopStream(cameraStreamRef.current)
-    cameraStreamRef.current = null
-    setCameraStream(null)
-    setCameraEnabled(false)
-    setMicEnabled(false)
-    stopScreenShare()
-  }, [stopScreenShare])
+  const stopAllMedia = useCallback(
+    (options?: { lock?: boolean }) => {
+      lifecycleGuardRef.current.invalidateAll(options)
+      stopStream(cameraStreamRef.current)
+      cameraStreamRef.current = null
+      setCameraStream(null)
+      setCameraEnabled(false)
+      setMicEnabled(false)
+      stopScreenShare()
+    },
+    [stopScreenShare]
+  )
 
   useEffect(() => {
     if (
@@ -389,9 +446,14 @@ export function useMediaDevices(initialSelection?: Partial<PrejoinMediaSelection
   }, [])
 
   useEffect(() => {
+    const guard = lifecycleGuardRef.current
+    guard.activate()
     return () => {
+      guard.dispose()
       stopStream(cameraStreamRef.current)
       stopStream(screenStreamRef.current)
+      cameraStreamRef.current = null
+      screenStreamRef.current = null
     }
   }, [])
 
