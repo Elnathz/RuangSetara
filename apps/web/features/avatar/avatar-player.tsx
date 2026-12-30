@@ -16,6 +16,11 @@ import {
   type AvatarTranslationStatus,
   type CanonicalClipData,
 } from "./contracts"
+import type {
+  AvatarCueSequence,
+  CueSequenceClipsMap,
+} from "./cue-sequencer"
+import type { SequenceCueChangeEvent } from "./vrm-engine"
 
 const LazyAvatarCanvas = dynamic(
   () => import("./avatar-canvas").then((mod) => mod.AvatarCanvas),
@@ -49,6 +54,14 @@ export interface AvatarPlayerProps {
   clipLoop?: boolean
   seekTargetMs?: number | null
   seekNonce?: number
+  cueSequence?: AvatarCueSequence | null
+  cueClipsById?: CueSequenceClipsMap
+  externalTimeMs?: number | null
+  transitionOverrideMs?: number | null
+  serverClockOffsetMs?: number
+  activeRoomEpoch?: number | null
+  activeSpeakerEpoch?: number | null
+  liveSessionActive?: boolean
   overrideVrmUrl?: string
   forceNoWebGL?: boolean
   onRetry3D?: () => void
@@ -56,6 +69,7 @@ export interface AvatarPlayerProps {
   onEngineStateChange?: (state: AvatarEngineState, error?: string) => void
   onClipProgress?: (currentMs: number, durationMs: number) => void
   onClipComplete?: (clipId: string) => void
+  onSequenceCueChange?: (event: SequenceCueChangeEvent) => void
   allowCharacterSwitch?: boolean
   className?: string
 }
@@ -78,6 +92,14 @@ export function AvatarPlayer({
   clipLoop = false,
   seekTargetMs = null,
   seekNonce = 0,
+  cueSequence = null,
+  cueClipsById,
+  externalTimeMs = null,
+  transitionOverrideMs = null,
+  serverClockOffsetMs = 0,
+  activeRoomEpoch = null,
+  activeSpeakerEpoch = null,
+  liveSessionActive = true,
   overrideVrmUrl,
   forceNoWebGL = false,
   onRetry3D,
@@ -85,6 +107,7 @@ export function AvatarPlayer({
   onEngineStateChange,
   onClipProgress,
   onClipComplete,
+  onSequenceCueChange,
   allowCharacterSwitch = true,
   className = "",
 }: AvatarPlayerProps) {
@@ -262,6 +285,14 @@ export function AvatarPlayer({
             clipLoop={clipLoop}
             seekTargetMs={seekTargetMs}
             seekNonce={seekNonce}
+            cueSequence={cueSequence}
+            cueClipsById={cueClipsById}
+            externalTimeMs={externalTimeMs}
+            transitionOverrideMs={transitionOverrideMs}
+            serverClockOffsetMs={serverClockOffsetMs}
+            activeRoomEpoch={activeRoomEpoch}
+            activeSpeakerEpoch={activeSpeakerEpoch}
+            liveSessionActive={liveSessionActive}
             overrideUrl={overrideVrmUrl}
             reloadNonce={reloadNonce}
             forceNoWebGL={forceNoWebGL}
@@ -269,6 +300,7 @@ export function AvatarPlayer({
             onDiagnostics={onDiagnostics}
             onClipProgress={onClipProgress}
             onClipComplete={onClipComplete}
+            onSequenceCueChange={onSequenceCueChange}
           />
 
           {engineState === "loading" && !isFallback ? (
@@ -328,13 +360,20 @@ export function AvatarPlayer({
         </div>
       ) : null}
 
-      {avatarEnabled && activeClip && !isFallback ? (
+      {avatarEnabled && (activeClip || cueSequence) && !isFallback ? (
         <div className="flex min-w-0 items-center justify-between gap-2 border-t border-[#e3dce7] bg-[#f9f7fa] px-4 py-1.5 text-xs text-[#333333] sm:px-5">
           <span className="min-w-0 flex-1 truncate font-semibold">
-            Klip aktif: {activeClip.label ?? activeClip.clip_id}
+            {cueSequence
+              ? `Urutan aktif: ${cueSequence.cues.length} cue (${cueSequence.id})`
+              : `Klip aktif: ${activeClip?.label ?? activeClip?.clip_id}`}
           </span>
           <span className="shrink-0 font-mono text-[11px] text-[#595959]">
-            {Math.round(activeClip.duration_ms)} ms
+            {Math.round(
+              cueSequence
+                ? cueSequence.total_duration_ms
+                : (activeClip?.duration_ms ?? 0)
+            )}{" "}
+            ms
           </span>
         </div>
       ) : null}
