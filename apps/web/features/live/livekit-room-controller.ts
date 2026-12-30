@@ -12,6 +12,7 @@ import {
   Room,
   RoomEvent,
   Track,
+  type LocalTrack,
   type LocalTrackPublication,
   type RemoteParticipant,
   type RemoteTrack,
@@ -24,6 +25,14 @@ export type LiveKitConnectionStatus =
   | "connected"
   | "reconnecting"
   | "error"
+
+export interface LocalMediaState {
+  cameraTrack: LocalTrack | null
+  screenTrack: LocalTrack | null
+  cameraEnabled: boolean
+  micEnabled: boolean
+  screenEnabled: boolean
+}
 
 export interface RemoteMediaParticipant {
   identity: string
@@ -40,6 +49,10 @@ export interface LiveKitRoomAdapter {
   readonly remoteParticipants: Map<string, RemoteParticipant>
   readonly localParticipant: {
     identity: string
+    trackPublications?: Map<string, LocalTrackPublication>
+    isCameraEnabled?: boolean
+    isMicrophoneEnabled?: boolean
+    isScreenShareEnabled?: boolean
     setCameraEnabled: (
       enabled: boolean,
       options?: { deviceId?: string }
@@ -70,6 +83,7 @@ export interface LiveKitRoomControllerCallbacks {
   onRemoteParticipantsChange?: (
     participants: readonly RemoteMediaParticipant[]
   ) => void
+  onLocalMediaChange?: (localMedia: LocalMediaState) => void
   onDataReceived?: (params: {
     payload: Uint8Array
     participantIdentity: string | null
@@ -88,7 +102,54 @@ export interface LiveKitRoomController {
   publishChatPacket: (payload: Uint8Array) => Promise<boolean>
   getConnectionStatus: () => LiveKitConnectionStatus
   getRemoteParticipants: () => readonly RemoteMediaParticipant[]
+  getLocalMediaState: () => LocalMediaState
   dispose: () => Promise<void>
+}
+
+export const EMPTY_LOCAL_MEDIA_STATE: LocalMediaState = {
+  cameraTrack: null,
+  screenTrack: null,
+  cameraEnabled: false,
+  micEnabled: false,
+  screenEnabled: false,
+}
+
+export function extractLocalMediaState(
+  localParticipant: LiveKitRoomAdapter["localParticipant"] | null | undefined
+): LocalMediaState {
+  if (!localParticipant) return EMPTY_LOCAL_MEDIA_STATE
+  let cameraTrack: LocalTrack | null = null
+  let screenTrack: LocalTrack | null = null
+  let cameraEnabled = Boolean(localParticipant.isCameraEnabled)
+  let micEnabled = Boolean(localParticipant.isMicrophoneEnabled)
+  let screenEnabled = Boolean(localParticipant.isScreenShareEnabled)
+
+  const pubs = localParticipant.trackPublications
+  if (pubs) {
+    for (const pub of pubs.values()) {
+      if (pub.source === Track.Source.Camera) {
+        cameraEnabled = !pub.isMuted && Boolean(pub.track)
+        if (!pub.isMuted && pub.track) {
+          cameraTrack = pub.track
+        }
+      } else if (pub.source === Track.Source.Microphone) {
+        micEnabled = !pub.isMuted && Boolean(pub.track)
+      } else if (pub.source === Track.Source.ScreenShare) {
+        screenEnabled = !pub.isMuted && Boolean(pub.track)
+        if (!pub.isMuted && pub.track) {
+          screenTrack = pub.track
+        }
+      }
+    }
+  }
+
+  return {
+    cameraTrack,
+    screenTrack,
+    cameraEnabled,
+    micEnabled,
+    screenEnabled,
+  }
 }
 
 const LOOPBACK_HOSTS = new Set(["localhost", "127.0.0.1", "::1"])
@@ -193,6 +254,14 @@ export function createLiveKitRoomController(
     )
   }
 
+  function emitLocalMedia(): void {
+    if (!room) {
+      callbacks.onLocalMediaChange?.(EMPTY_LOCAL_MEDIA_STATE)
+      return
+    }
+    callbacks.onLocalMediaChange?.(extractLocalMediaState(room.localParticipant))
+  }
+
   function detachListeners(target: LiveKitRoomAdapter): void {
     for (const [event, listener] of boundListeners) {
       target.off(event, listener)
@@ -204,6 +273,7 @@ export function createLiveKitRoomController(
     const onParticipantsChanged = () => {
       if (room !== target) return
       emitRemoteParticipants()
+      emitLocalMedia()
     }
 
     const onReconnecting = () => {
@@ -215,6 +285,7 @@ export function createLiveKitRoomController(
       if (room !== target) return
       setStatus("connected")
       emitRemoteParticipants()
+      emitLocalMedia()
       callbacks.onReconnected?.()
     }
 
@@ -224,6 +295,7 @@ export function createLiveKitRoomController(
       room = null
       setStatus("disconnected")
       callbacks.onRemoteParticipantsChange?.([])
+      callbacks.onLocalMediaChange?.(EMPTY_LOCAL_MEDIA_STATE)
       callbacks.onDisconnected?.()
     }
 
@@ -249,6 +321,8 @@ export function createLiveKitRoomController(
       [RoomEvent.ParticipantDisconnected, onParticipantsChanged],
       [RoomEvent.TrackSubscribed, onParticipantsChanged],
       [RoomEvent.TrackUnsubscribed, onParticipantsChanged],
+      [RoomEvent.LocalTrackPublished, onParticipantsChanged],
+      [RoomEvent.LocalTrackUnpublished, onParticipantsChanged],
       [RoomEvent.TrackMuted, onParticipantsChanged],
       [RoomEvent.TrackUnmuted, onParticipantsChanged],
       [RoomEvent.Reconnecting, onReconnecting],
@@ -274,6 +348,7 @@ export function createLiveKitRoomController(
       // Ignore cleanup errors during disconnect
     }
     callbacks.onRemoteParticipantsChange?.([])
+    callbacks.onLocalMediaChange?.(EMPTY_LOCAL_MEDIA_STATE)
   }
 
   async function connect(params: {
@@ -310,6 +385,7 @@ export function createLiveKitRoomController(
       }
       setStatus("connected")
       emitRemoteParticipants()
+      emitLocalMedia()
       return true
     } catch (error) {
       if (room === nextRoom) {
@@ -342,6 +418,7 @@ export function createLiveKitRoomController(
         enabled,
         enabled && deviceId ? { deviceId } : undefined
       )
+      emitLocalMedia()
       return true
     } catch {
       return false
@@ -358,6 +435,7 @@ export function createLiveKitRoomController(
         enabled,
         enabled && deviceId ? { deviceId } : undefined
       )
+      emitLocalMedia()
       return true
     } catch {
       return false
@@ -368,6 +446,7 @@ export function createLiveKitRoomController(
     if (!room || status !== "connected") return false
     try {
       await room.localParticipant.setScreenShareEnabled(enabled)
+      emitLocalMedia()
       return true
     } catch {
       return false
@@ -405,6 +484,8 @@ export function createLiveKitRoomController(
     getConnectionStatus: () => status,
     getRemoteParticipants: () =>
       room ? extractRemoteMediaParticipants(room.remoteParticipants) : [],
+    getLocalMediaState: () =>
+      room ? extractLocalMediaState(room.localParticipant) : EMPTY_LOCAL_MEDIA_STATE,
     dispose,
   }
 }

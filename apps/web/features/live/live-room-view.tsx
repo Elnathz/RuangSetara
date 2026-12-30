@@ -24,7 +24,6 @@ import {
   CopyIcon,
   Dialog,
   HandRaiseIcon,
-  MaximizeIcon,
   MicIcon,
   MicOffIcon,
   PhoneOffIcon,
@@ -50,6 +49,7 @@ import {
   refreshAccountSession,
   subscribeAccountSession,
 } from "@/features/auth/account-session"
+import type { SequenceCueChangeEvent } from "@/features/avatar/vrm-engine"
 import {
   CHAT_RATE_LIMIT_COUNT,
   CHAT_RATE_LIMIT_WINDOW_MS,
@@ -69,6 +69,29 @@ import {
   type LiveRole,
   type LiveTranslationStatus,
 } from "@/features/live/contracts"
+import { LiveAvatarStage } from "@/features/live/live-avatar-stage"
+import {
+  createLiveDataChannelSession,
+  type LiveDataChannelSession,
+  type LiveDataChannelState,
+} from "@/features/live/live-datachannel"
+import { LiveMediaStage } from "@/features/live/live-media-stage"
+import {
+  LIVE_CHAT_TOPIC,
+  decodeLiveChatPacket,
+  encodeLiveChatPacket,
+  resolveLiveAvatarPresentation,
+  shouldAdvanceLiveQueueOnCueEvent,
+  toLiveSnapshotSyncInput,
+} from "@/features/live/live-room-bridge-helpers"
+import {
+  EMPTY_LOCAL_MEDIA_STATE,
+  createLiveKitRoomController,
+  type LiveKitConnectionStatus,
+  type LiveKitRoomController,
+  type LocalMediaState,
+  type RemoteMediaParticipant,
+} from "@/features/live/livekit-room-controller"
 import {
   acknowledgeRepeatRequest,
   clearMeetingJoinTicket,
@@ -78,15 +101,17 @@ import {
   endMeeting,
   getMeetingSnapshot,
   isUuidString,
+  joinMeeting,
   leaveMeeting,
   loadMeetingJoinTicket,
   resolveMeetingByCode,
+  saveMeetingJoinTicket,
+  setMeetingActiveSpeaker,
   setMeetingHandRaise,
   type ServerHandRaiseEntry,
   type ServerMeetingSnapshot,
   type ServerRepeatItem,
   type ServerSnapshotParticipant,
-  type ServerSnapshotSegment,
   type StoredMeetingJoinTicket,
 } from "@/features/live/meetings-api"
 import {
@@ -105,6 +130,10 @@ import {
   loadPrejoinSelection,
   useMediaDevices,
 } from "@/features/live/use-media-devices"
+import {
+  createStudioClipCache,
+  type StudioClipCacheSnapshot,
+} from "@/features/studio/studio-player-sync"
 
 type SideTab = "chat" | "participants" | "repeat"
 
@@ -121,14 +150,12 @@ function formatNowTime(): string {
   return `${hh}.${mm}`
 }
 
-function getInitials(name: string): string {
-  const parts = name
-    .trim()
-    .split(/\s+/)
-    .filter(Boolean)
-  if (parts.length === 0) return "RS"
-  if (parts.length === 1) return parts[0].slice(0, 2).toUpperCase()
-  return `${parts[0][0]}${parts[1][0]}`.toUpperCase()
+const EMPTY_LIVE_CLIP_SNAPSHOT: StudioClipCacheSnapshot = {
+  clipsById: {},
+  statusByClipId: {},
+  loadingClipIds: [],
+  missingClipIds: [],
+  mismatchClipIds: [],
 }
 
 export function LiveRoomView({
@@ -137,8 +164,6 @@ export function LiveRoomView({
   initialRole = "host",
 }: LiveRoomViewProps) {
   const router = useRouter()
-  const localVideoRef = useRef<HTMLVideoElement>(null)
-  const screenVideoRef = useRef<HTMLVideoElement>(null)
   const isServerMeeting = isUuidString(meetingId)
 
   const session = useSyncExternalStore(
@@ -209,47 +234,80 @@ export function LiveRoomView({
   const [serverRoster, setServerRoster] = useState<ServerSnapshotParticipant[]>(
     []
   )
+  const serverRosterRef = useRef<ServerSnapshotParticipant[]>([])
   const [serverRaisedHands, setServerRaisedHands] = useState<
     ServerHandRaiseEntry[]
-  >([])
-  const [serverActiveSpeakerId, setServerActiveSpeakerId] = useState<
-    string | null
-  >(null)
-  const [serverRecentSegments, setServerRecentSegments] = useState<
-    ServerSnapshotSegment[]
   >([])
   const [snapshotSyncNotice, setSnapshotSyncNotice] = useState<string | null>(
     null
   )
 
-  const latestServerSegment =
-    serverRecentSegments.length > 0
-      ? serverRecentSegments[serverRecentSegments.length - 1]
-      : null
-  const activeSegment = useMemo(() => {
-    if (isServerMeeting && latestServerSegment) {
-      const speakerMember = serverRoster.find(
-        (member) =>
-          member.id.toLowerCase() ===
-          latestServerSegment.speaker_id.toLowerCase()
-      )
-      return {
-        segment_id: latestServerSegment.segment_id,
-        text_id: latestServerSegment.text_id,
-        speaker_name: speakerMember?.display_name ?? "Pembicara Aktif",
-      }
-    }
-    return previewSamples.segment
-  }, [
-    isServerMeeting,
-    latestServerSegment,
-    previewSamples.segment,
-    serverRoster,
-  ])
+  // LiveKit WebRTC + DataChannel Live v1 + 3D Avatar clip cache state (S2-12)
+  const liveKitControllerRef = useRef<LiveKitRoomController | null>(null)
+  const dcSessionRef = useRef<LiveDataChannelSession | null>(null)
+  const liveClipCacheRef = useRef(createStudioClipCache())
+  const [livekitStatus, setLivekitStatus] = useState<LiveKitConnectionStatus>(
+    "disconnected"
+  )
+  const [livekitError, setLivekitError] = useState<string | null>(null)
+  const [remoteMediaParticipants, setRemoteMediaParticipants] = useState<
+    readonly RemoteMediaParticipant[]
+  >([])
+  const [localLiveKitMedia, setLocalLiveKitMedia] = useState<LocalMediaState>(
+    EMPTY_LOCAL_MEDIA_STATE
+  )
+  const [dcState, setDcState] = useState<LiveDataChannelState | null>(null)
+  const [liveClipSnapshot, setLiveClipSnapshot] =
+    useState<StudioClipCacheSnapshot>(EMPTY_LIVE_CLIP_SNAPSHOT)
+  const [avatarEngineFallback, setAvatarEngineFallback] = useState(false)
+  const [speakerActionBusyId, setSpeakerActionBusyId] = useState<string | null>(
+    null
+  )
+  const [speakerNotice, setSpeakerNotice] = useState<string | null>(null)
+
+  const serverActiveSpeakerId = dcState?.activeSpeakerId ?? null
+  const activeSequenceCues = dcState?.activeSequence?.cues ?? null
+  const activeSequenceClipStatuses = useMemo(() => {
+    if (!activeSequenceCues) return []
+    return activeSequenceCues.map(
+      (cue) => liveClipSnapshot.statusByClipId[cue.clip_id]
+    )
+  }, [activeSequenceCues, liveClipSnapshot.statusByClipId])
+
+  const livePresentation = useMemo(
+    () =>
+      resolveLiveAvatarPresentation({
+        isServerMeeting,
+        dcState,
+        roster: serverRoster,
+        fallbackStatus: translationStatus,
+        fallbackSegment: previewSamples.segment,
+        activeSequenceClipStatuses,
+        avatarEngineFallback,
+      }),
+    [
+      activeSequenceClipStatuses,
+      avatarEngineFallback,
+      dcState,
+      isServerMeeting,
+      previewSamples.segment,
+      serverRoster,
+      translationStatus,
+    ]
+  )
+
+  const activeSegment = useMemo(
+    () => ({
+      segment_id: livePresentation.subtitleSegmentId ?? previewSamples.segment.segment_id,
+      text_id: livePresentation.subtitleText ?? previewSamples.segment.text_id,
+      speaker_name: livePresentation.subtitleSpeakerName,
+    }),
+    [livePresentation, previewSamples.segment]
+  )
 
   const [sampleContextId, setSampleContextId] = useState(meetingMeta.contextId)
-  const [chatMessages, setChatMessages] = useState<LiveChatMessage[]>(
-    () => previewSamples.chat
+  const [chatMessages, setChatMessages] = useState<LiveChatMessage[]>(() =>
+    isServerMeeting ? [] : previewSamples.chat
   )
   const [chatDraft, setChatDraft] = useState("")
   const [chatError, setChatError] = useState<string | null>(null)
@@ -260,8 +318,8 @@ export function LiveRoomView({
   )
   if (sampleContextId !== meetingMeta.contextId) {
     setSampleContextId(meetingMeta.contextId)
-    setChatMessages(previewSamples.chat)
     if (!isServerMeeting) {
+      setChatMessages(previewSamples.chat)
       setRepeatRequests(previewSamples.repeatRequests)
     }
   }
@@ -351,18 +409,154 @@ export function LiveRoomView({
   const selfUserId =
     session.profile?.id ?? joinTicket?.identity ?? null
 
+  const getDcSession = useCallback(() => {
+    if (!dcSessionRef.current) {
+      dcSessionRef.current = createLiveDataChannelSession({
+        roomId: meetingId,
+      })
+    }
+    return dcSessionRef.current
+  }, [meetingId])
+
+  const prefetchAbortRef = useRef<AbortController | null>(null)
+  const mountedRef = useRef(true)
+
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+      prefetchAbortRef.current?.abort()
+      prefetchAbortRef.current = null
+    }
+  }, [])
+
+  const syncMergedLiveClipSnapshot = useCallback((state: LiveDataChannelState) => {
+    const cache = liveClipCacheRef.current
+    const clipsById: Record<
+      string,
+      NonNullable<StudioClipCacheSnapshot["clipsById"][string]>
+    > = {}
+    const statusByClipId: Record<
+      string,
+      StudioClipCacheSnapshot["statusByClipId"][string]
+    > = {}
+    const loadingSet = new Set<string>()
+    const missingSet = new Set<string>()
+    const mismatchSet = new Set<string>()
+
+    const collectForLibrary = (libVer: string, clipIds: string[]) => {
+      if (!libVer || clipIds.length === 0) return
+      const snap = cache.getSnapshot(libVer)
+      for (const clipId of clipIds) {
+        const clip = snap.clipsById[clipId]
+        if (clip) clipsById[clipId] = clip
+        const status = snap.statusByClipId[clipId]
+        if (status) {
+          statusByClipId[clipId] = status
+          if (status === "loading") loadingSet.add(clipId)
+          if (status === "missing") missingSet.add(clipId)
+          if (status === "rig_mismatch") mismatchSet.add(clipId)
+        }
+      }
+    }
+
+    if (state.activeSequence?.library_version) {
+      collectForLibrary(
+        state.activeSequence.library_version,
+        state.activeSequence.cues.map((c) => c.clip_id)
+      )
+    }
+    for (const item of state.visualQueue) {
+      collectForLibrary(
+        item.libraryVersion,
+        item.sequence.cues.map((c) => c.clip_id)
+      )
+    }
+
+    setLiveClipSnapshot({
+      clipsById,
+      statusByClipId,
+      loadingClipIds: Array.from(loadingSet),
+      missingClipIds: Array.from(missingSet),
+      mismatchClipIds: Array.from(mismatchSet),
+    })
+  }, [])
+
+  const tryConsumeReadyHeadPlan = useCallback(() => {
+    if (!mountedRef.current) return
+    const dc = dcSessionRef.current
+    if (!dc) return
+    const current = dc.getState()
+    if (
+      current.activeSequence ||
+      current.visualQueue.length === 0 ||
+      current.needsSnapshotResync
+    ) {
+      syncMergedLiveClipSnapshot(current)
+      return
+    }
+    const head = current.visualQueue[0]
+    const headSnap = liveClipCacheRef.current.getSnapshot(head.libraryVersion)
+    const headSettled = head.sequence.cues.every((c) => {
+      const st = headSnap.statusByClipId[c.clip_id]
+      return st !== undefined && st !== "loading"
+    })
+    if (headSettled) {
+      dc.consumeNextQueuedSequence(Date.now())
+      const nextState = dc.getState()
+      setDcState(nextState)
+      setTranslationStatus(nextState.status)
+      syncMergedLiveClipSnapshot(nextState)
+    } else {
+      syncMergedLiveClipSnapshot(current)
+    }
+  }, [syncMergedLiveClipSnapshot])
+
+  const prefetchAndDrainVisualQueue = useCallback(() => {
+    if (!isServerMeeting || !mountedRef.current) return
+    const dc = getDcSession()
+    const current = dc.getState()
+    const queue = current.visualQueue
+
+    if (queue.length > 0) {
+      const controller = new AbortController()
+      prefetchAbortRef.current?.abort()
+      prefetchAbortRef.current = controller
+      const cache = liveClipCacheRef.current
+
+      for (const item of queue) {
+        const clipIds = item.sequence.cues.map((c) => c.clip_id)
+        if (clipIds.length > 0) {
+          void cache
+            .ensureClips(item.libraryVersion, clipIds, controller.signal)
+            .then(() => {
+              if (!mountedRef.current || controller.signal.aborted) return
+              tryConsumeReadyHeadPlan()
+            })
+        }
+      }
+    }
+
+    tryConsumeReadyHeadPlan()
+  }, [getDcSession, isServerMeeting, tryConsumeReadyHeadPlan])
+
   const applyServerSnapshot = useCallback(
     (snapshot: ServerMeetingSnapshot) => {
       setServerSnapshotLoaded(true)
       setSnapshotSyncNotice(null)
-      setConnectionState("connected")
+      serverRosterRef.current = snapshot.participants
       setServerRoster(snapshot.participants)
       if (Array.isArray(snapshot.raised_hands)) {
         setServerRaisedHands(snapshot.raised_hands)
       }
-      setServerActiveSpeakerId(snapshot.active_speaker_id)
-      setServerRecentSegments(snapshot.recent_segments)
-      setTranslationStatus(snapshot.status)
+
+      const nextDcState = getDcSession().applySnapshot(
+        toLiveSnapshotSyncInput(snapshot),
+        Date.now()
+      )
+      setDcState(nextDcState)
+      setTranslationStatus(nextDcState.status)
+      prefetchAndDrainVisualQueue()
 
       const selfMember = selfUserId
         ? snapshot.participants.find(
@@ -419,7 +613,7 @@ export function LiveRoomView({
         )
       }
     },
-    [selfUserId]
+    [getDcSession, prefetchAndDrainVisualQueue, selfUserId]
   )
 
   const handleTerminalServerState = useCallback(
@@ -430,6 +624,7 @@ export function LiveRoomView({
         | { kind: "room_ended" }
     ) => {
       stopAllMediaRef.current({ lock: true })
+      void liveKitControllerRef.current?.disconnect()
       clearMeetingJoinTicket(meetingId)
       if (outcome.kind === "redirect_login") {
         router.replace(
@@ -507,6 +702,139 @@ export function LiveRoomView({
     return () => window.clearInterval(id)
   }, [repeatCooldownUntilMs])
 
+  const usingLiveKitMedia = isServerMeeting && livekitStatus === "connected"
+  const effectiveMicEnabled = usingLiveKitMedia
+    ? localLiveKitMedia.micEnabled
+    : media.micEnabled
+  const effectiveCameraEnabled = usingLiveKitMedia
+    ? localLiveKitMedia.cameraEnabled
+    : media.cameraEnabled
+  const effectiveScreenActive = usingLiveKitMedia
+    ? localLiveKitMedia.screenEnabled
+    : Boolean(media.screenStream)
+
+  // Periodic 500ms tick for DataChannel 8s caption deadline and 6s bot watchdog / 20s warmup
+  useEffect(() => {
+    if (!isServerMeeting || sessionEnded || ejectedMessage) return
+    const timer = window.setInterval(() => {
+      const dc = dcSessionRef.current
+      if (!dc) return
+      const res = dc.tick(Date.now())
+      if (res.changed) {
+        setDcState(res.state)
+        setTranslationStatus(res.state.status)
+      }
+    }, 500)
+    return () => window.clearInterval(timer)
+  }, [ejectedMessage, isServerMeeting, sessionEnded])
+
+  // LiveKit WebRTC room lifecycle (connect with joinTicket, handle DataChannel bot & chat packets, reconnect cleanly)
+  useEffect(() => {
+    if (!isServerMeeting || sessionEnded || ejectedMessage || !joinTicket) {
+      return
+    }
+    let cancelled = false
+
+    // Release any pre-existing preview getUserMedia tracks before LiveKit captures camera/mic
+    stopAllMediaRef.current()
+
+    const controller = createLiveKitRoomController({
+      onConnectionStatusChange: (nextStatus, errorMessage) => {
+        if (cancelled) return
+        setLivekitStatus(nextStatus)
+        setLivekitError(errorMessage ?? null)
+        if (nextStatus === "connected") {
+          setConnectionState("connected")
+        } else if (nextStatus === "connecting" || nextStatus === "reconnecting") {
+          setConnectionState("reconnecting")
+        } else {
+          setConnectionState("disconnected")
+        }
+      },
+      onRemoteParticipantsChange: (remotes) => {
+        if (cancelled) return
+        setRemoteMediaParticipants(remotes)
+      },
+      onLocalMediaChange: (local) => {
+        if (cancelled) return
+        setLocalLiveKitMedia(local)
+      },
+      onReconnected: () => {
+        if (cancelled) return
+        void fetchSnapshotOnce()
+      },
+      onDataReceived: ({ payload, participantIdentity, topic }) => {
+        if (cancelled) return
+        const dc = getDcSession()
+        if (topic === LIVE_CHAT_TOPIC) {
+          const decoded = decodeLiveChatPacket({
+            payload,
+            publisherIdentity: participantIdentity,
+            roster: serverRosterRef.current,
+            botIdentity: dc.getState().botIdentity,
+          })
+          if (decoded) {
+            setChatMessages((prev) =>
+              prev.some((m) => m.id === decoded.id) ? prev : [...prev, decoded]
+            )
+          }
+          return
+        }
+        const ingested = dc.ingestPacket(
+          payload,
+          participantIdentity,
+          Date.now()
+        )
+        setDcState(ingested.state)
+        setTranslationStatus(ingested.state.status)
+        if (ingested.needsSnapshotResync) {
+          void fetchSnapshotOnce()
+        }
+        prefetchAndDrainVisualQueue()
+      },
+    })
+
+    liveKitControllerRef.current = controller
+
+    void controller
+      .connect({
+        url: joinTicket.livekit_url,
+        token: joinTicket.token,
+      })
+      .then((connected) => {
+        if (!connected || cancelled) return
+        const savedPrejoin = loadPrejoinSelection()
+        if (savedPrejoin?.cameraEnabled) {
+          void controller.setCameraEnabled(
+            true,
+            savedPrejoin.videoDeviceId || undefined
+          )
+        }
+        if (savedPrejoin?.micEnabled) {
+          void controller.setMicEnabled(
+            true,
+            savedPrejoin.audioDeviceId || undefined
+          )
+        }
+      })
+
+    return () => {
+      cancelled = true
+      if (liveKitControllerRef.current === controller) {
+        liveKitControllerRef.current = null
+      }
+      void controller.dispose()
+    }
+  }, [
+    ejectedMessage,
+    fetchSnapshotOnce,
+    getDcSession,
+    isServerMeeting,
+    joinTicket,
+    prefetchAndDrainVisualQueue,
+    sessionEnded,
+  ])
+
   const effectiveParticipants = useMemo(() => {
     if (!isServerMeeting) return participants
     return mergeServerRosterWithHands({
@@ -514,13 +842,13 @@ export function LiveRoomView({
       raisedHands: serverRaisedHands,
       selfUserId,
       activeSpeakerId: serverActiveSpeakerId,
-      selfMicEnabled: media.micEnabled,
-      selfCameraEnabled: media.cameraEnabled,
+      selfMicEnabled: effectiveMicEnabled,
+      selfCameraEnabled: effectiveCameraEnabled,
     })
   }, [
+    effectiveCameraEnabled,
+    effectiveMicEnabled,
     isServerMeeting,
-    media.cameraEnabled,
-    media.micEnabled,
     participants,
     selfUserId,
     serverActiveSpeakerId,
@@ -550,40 +878,81 @@ export function LiveRoomView({
         return
       }
 
-      if (!code) return
-      const res = await resolveMeetingByCode(code)
-      if (!active) return
-      if (!res.ok) {
-        if (res.status === 401 || res.code === "AUTH_REQUIRED") {
-          router.replace(
-            buildLoginRedirectHref(
-              `/live/${encodeURIComponent(meetingId)}?code=${encodeURIComponent(code)}`
-            )
-          )
+      // Direct link / page reload without sessionStorage ticket: resolve metadata & request fresh LiveKit join token
+      let resolvedTitle = "Pertemuan RuangSetara Live"
+      let resolvedCode =
+        (code ?? "").trim().toUpperCase() || meetingId.slice(0, 8).toUpperCase()
+
+      if (code) {
+        const res = await resolveMeetingByCode(code)
+        if (!active) return
+        if (!res.ok) {
+          if (res.status === 401 || res.code === "AUTH_REQUIRED") {
+            handleTerminalServerState({ kind: "redirect_login" })
+          }
+          return
         }
+        resolvedTitle = res.data.title
+        resolvedCode = res.data.code
+        setServerMeta({
+          title: res.data.title,
+          code: res.data.code,
+          contextId: res.data.context_id,
+          role: res.data.role,
+        })
+        setRole(res.data.role)
+        if (res.data.status === "ended" || res.data.status === "cancelled") {
+          setSessionEnded(true)
+          return
+        }
+      }
+
+      const joinRes = await joinMeeting(meetingId)
+      if (!active) return
+      if (!joinRes.ok) {
+        if (joinRes.status === 401 || joinRes.code === "AUTH_REQUIRED") {
+          handleTerminalServerState({ kind: "redirect_login" })
+          return
+        }
+        if (joinRes.code === "ROOM_EJECTED") {
+          handleTerminalServerState({
+            kind: "ejected",
+            message: joinRes.message,
+          })
+          return
+        }
+        if (joinRes.code === "ROOM_NOT_ACTIVE") {
+          handleTerminalServerState({ kind: "room_ended" })
+          return
+        }
+        setLivekitError(joinRes.message)
         return
       }
-      setServerMeta({
-        title: res.data.title,
-        code: res.data.code,
-        contextId: res.data.context_id,
-        role: res.data.role,
-      })
-      setRole(res.data.role)
-      setParticipants((prev) =>
-        prev.map((p) => (p.isSelf ? { ...p, role: res.data.role } : p))
-      )
-      if (res.data.status === "ended" || res.data.status === "cancelled") {
-        setSessionEnded(true)
+
+      const freshTicket: StoredMeetingJoinTicket = {
+        ...joinRes.data,
+        code: resolvedCode,
+        title: resolvedTitle,
+        issued_at_ms: Date.now(),
       }
+      saveMeetingJoinTicket(freshTicket)
+      setJoinTicket(freshTicket)
+      setServerMeta({
+        title: resolvedTitle,
+        code: resolvedCode,
+        contextId: joinRes.data.context_id,
+        role: joinRes.data.role,
+      })
+      setRole(joinRes.data.role)
     })
 
     return () => {
       active = false
     }
-  }, [code, isServerMeeting, meetingId, router])
+  }, [code, handleTerminalServerState, isServerMeeting, meetingId])
 
   useEffect(() => {
+    if (isServerMeeting) return
     const saved = loadPrejoinSelection()
     if (!saved) return
     if (saved.cameraEnabled || saved.micEnabled) {
@@ -594,19 +963,7 @@ export function LiveRoomView({
         audioDeviceId: saved.audioDeviceId || undefined,
       })
     }
-  }, [])
-
-  useEffect(() => {
-    if (localVideoRef.current) {
-      localVideoRef.current.srcObject = media.cameraStream
-    }
-  }, [media.cameraStream])
-
-  useEffect(() => {
-    if (screenVideoRef.current) {
-      screenVideoRef.current.srcObject = media.screenStream
-    }
-  }, [media.screenStream])
+  }, [isServerMeeting])
 
   const selfParticipant = useMemo(
     () => effectiveParticipants.find((p) => p.isSelf) ?? effectiveParticipants[0],
@@ -641,18 +998,106 @@ export function LiveRoomView({
         )
       : 0
   const hasContextSegmentAvailable = isServerMeeting
-    ? Boolean(latestServerSegment?.segment_id)
+    ? Boolean(livePresentation.subtitleSegmentId)
     : translationStatus !== "idle" && Boolean(activeSegment?.segment_id)
 
-  const statusMeta = LIVE_STATUS_META[translationStatus]
+  const statusMeta = LIVE_STATUS_META[livePresentation.effectiveStatus]
   const displayName =
     session.profile?.display_name || prefs.displayName || "Pengguna Contoh"
-  const activeVrmFile =
-    preferredAvatar === "character_2"
-      ? "bisindo-female.vrm"
-      : "bisindo-male.vrm"
-  const activeVrmLabel =
-    preferredAvatar === "character_2" ? "Wanita" : "Pria"
+
+  const handleToggleMic = useCallback(async () => {
+    if (usingLiveKitMedia && liveKitControllerRef.current) {
+      const ok = await liveKitControllerRef.current.setMicEnabled(
+        !effectiveMicEnabled,
+        media.selectedMicId || undefined
+      )
+      if (!ok) {
+        setLiveAnnouncement(
+          "Gagal mengubah status mikrofon pada koneksi LiveKit. Periksa izin browser Anda."
+        )
+      }
+      return
+    }
+    await media.toggleMic()
+  }, [effectiveMicEnabled, media, usingLiveKitMedia])
+
+  const handleToggleCamera = useCallback(async () => {
+    if (usingLiveKitMedia && liveKitControllerRef.current) {
+      const ok = await liveKitControllerRef.current.setCameraEnabled(
+        !effectiveCameraEnabled,
+        media.selectedCameraId || undefined
+      )
+      if (!ok) {
+        setLiveAnnouncement(
+          "Gagal mengubah status kamera pada koneksi LiveKit. Periksa izin browser Anda."
+        )
+      }
+      return
+    }
+    await media.toggleCamera()
+  }, [effectiveCameraEnabled, media, usingLiveKitMedia])
+
+  const handleToggleScreenShare = useCallback(async () => {
+    if (usingLiveKitMedia && liveKitControllerRef.current) {
+      const ok = await liveKitControllerRef.current.setScreenShareEnabled(
+        !effectiveScreenActive
+      )
+      if (!ok && !effectiveScreenActive) {
+        setLiveAnnouncement(
+          "Berbagi layar dibatalkan atau tidak diizinkan oleh browser."
+        )
+      }
+      return
+    }
+    await media.toggleScreenShare()
+  }, [effectiveScreenActive, media, usingLiveKitMedia])
+
+  const handleAvatarSequenceCueChange = useCallback(
+    (event: SequenceCueChangeEvent) => {
+      if (!isServerMeeting) return
+      if (!shouldAdvanceLiveQueueOnCueEvent(event)) return
+      const dc = dcSessionRef.current
+      if (!dc) return
+      const next = dc.clearActiveSequence()
+      setDcState(next)
+      setTranslationStatus(next.status)
+      prefetchAndDrainVisualQueue()
+    },
+    [isServerMeeting, prefetchAndDrainVisualQueue]
+  )
+
+  async function handleSetActiveSpeaker(targetId: string | null) {
+    if (!isServerMeeting || role !== "host" || speakerActionBusyId) return
+    setSpeakerNotice(null)
+    setSpeakerActionBusyId(targetId ?? "__clear__")
+    const res = await setMeetingActiveSpeaker(meetingId, targetId)
+    setSpeakerActionBusyId(null)
+
+    if (!res.ok) {
+      if (res.status === 401 || res.code === "AUTH_REQUIRED") {
+        handleTerminalServerState({ kind: "redirect_login" })
+        return
+      }
+      if (res.code === "ROOM_EJECTED") {
+        handleTerminalServerState({ kind: "ejected", message: res.message })
+        return
+      }
+      if (res.code === "ROOM_NOT_ACTIVE") {
+        handleTerminalServerState({ kind: "room_ended" })
+        return
+      }
+      setSpeakerNotice(res.message)
+      setLiveAnnouncement(res.message)
+      return
+    }
+
+    setLiveAnnouncement(
+      targetId
+        ? "Giliran pembicara aktif diperbarui."
+        : "Giliran pembicara aktif dicabut."
+    )
+    void fetchSnapshotOnce()
+  }
 
   function updateVisualPreference(
     patch: Partial<{
@@ -822,8 +1267,8 @@ export function LiveRoomView({
     }
 
     const targetSegmentId =
-      mode === "context" && latestServerSegment?.segment_id
-        ? latestServerSegment.segment_id
+      mode === "context" && livePresentation.subtitleSegmentId
+        ? livePresentation.subtitleSegmentId
         : null
     const nowMs = Date.now()
     const guard = resolveRepeatSubmitGuard({
@@ -1005,9 +1450,10 @@ export function LiveRoomView({
     }
 
     chatTimestampsRef.current = [...recent, now]
+    const messageId = `chat-${now}-${Math.random().toString(36).slice(2, 7)}`
     const message: LiveChatMessage = {
-      id: `chat-${now}`,
-      senderId: "self-user",
+      id: messageId,
+      senderId: selfUserId ?? "self-user",
       senderName: displayName,
       senderRole: role,
       text: trimmed,
@@ -1015,6 +1461,17 @@ export function LiveRoomView({
     }
     setChatMessages((prev) => [...prev, message])
     setChatDraft("")
+
+    if (usingLiveKitMedia && liveKitControllerRef.current) {
+      const packet = encodeLiveChatPacket({
+        id: messageId,
+        text: trimmed,
+        sentAtIso: new Date(now).toISOString(),
+      })
+      if (packet) {
+        void liveKitControllerRef.current.publishChatPacket(packet)
+      }
+    }
   }
 
   async function handleConfirmEject() {
@@ -1056,7 +1513,8 @@ export function LiveRoomView({
   }
 
   function handleForceExitToLive() {
-    media.stopAllMedia()
+    media.stopAllMedia({ lock: true })
+    void liveKitControllerRef.current?.disconnect()
     if (isServerMeeting) {
       clearMeetingJoinTicket(meetingId)
     }
@@ -1071,8 +1529,9 @@ export function LiveRoomView({
     setLeaving(true)
     setEndError(null)
     setLeaveError(null)
-    // Always stop local camera, microphone, and screen share immediately.
-    media.stopAllMedia()
+    // Always stop local camera, microphone, screen share, and LiveKit session immediately.
+    media.stopAllMedia({ lock: true })
+    await liveKitControllerRef.current?.disconnect()
 
     if (isServerMeeting) {
       const res = await leaveMeeting(meetingId)
@@ -1126,19 +1585,58 @@ export function LiveRoomView({
       }
       clearMeetingJoinTicket(meetingId)
     }
-    media.stopAllMedia()
+    media.stopAllMedia({ lock: true })
+    await liveKitControllerRef.current?.disconnect()
     setEnding(false)
     setEndDialogOpen(false)
     setSessionEnded(true)
   }
 
-  function handleReconnect() {
+  async function handleReconnect() {
+    if (!isServerMeeting) {
+      setConnectionState("reconnecting")
+      setLiveAnnouncement("Menyambung ulang ke ruang pertemuan...")
+      window.setTimeout(() => {
+        setConnectionState("connected")
+        setLiveAnnouncement("Koneksi ke ruang pertemuan kembali tersambung.")
+      }, 500)
+      return
+    }
+
     setConnectionState("reconnecting")
-    setLiveAnnouncement("Menyambung ulang ke ruang pertemuan...")
-    window.setTimeout(() => {
-      setConnectionState("connected")
-      setLiveAnnouncement("Koneksi ke ruang pertemuan kembali tersambung.")
-    }, 500)
+    setLivekitError(null)
+    setLiveAnnouncement("Meminta tiket baru dan menyambung ulang ke LiveKit...")
+    const joinRes = await joinMeeting(meetingId)
+    if (!joinRes.ok) {
+      if (joinRes.status === 401 || joinRes.code === "AUTH_REQUIRED") {
+        handleTerminalServerState({ kind: "redirect_login" })
+        return
+      }
+      if (joinRes.code === "ROOM_EJECTED") {
+        handleTerminalServerState({
+          kind: "ejected",
+          message: joinRes.message,
+        })
+        return
+      }
+      if (joinRes.code === "ROOM_NOT_ACTIVE") {
+        handleTerminalServerState({ kind: "room_ended" })
+        return
+      }
+      setConnectionState("disconnected")
+      setLivekitError(joinRes.message)
+      return
+    }
+
+    const freshTicket: StoredMeetingJoinTicket = {
+      ...joinRes.data,
+      code: meetingMeta.code,
+      title: meetingMeta.title,
+      issued_at_ms: Date.now(),
+    }
+    saveMeetingJoinTicket(freshTicket)
+    setJoinTicket(freshTicket)
+    void fetchSnapshotOnce()
   }
 
   function handleSwitchRole(nextRole: LiveRole) {
@@ -1219,10 +1717,6 @@ export function LiveRoomView({
           ? "lg:grid-cols-[minmax(0,1fr)_304px]"
           : "lg:grid-cols-1"
 
-  const hasActiveVideo = Boolean(
-    media.screenStream || (media.cameraEnabled && media.cameraStream)
-  )
-
   return (
     <div className="flex min-h-dvh flex-col bg-[#1b1822] text-white lg:h-dvh lg:overflow-hidden">
       {/* Compact Google Meet + Figma 497:1012 / 547:969 topbar */}
@@ -1300,15 +1794,20 @@ export function LiveRoomView({
                 ].join(" ")}
               />
               <span>
-                {connectionState === "connected"
-                  ? joinTicket
-                    ? "Tiket sesi siap · S2-12"
-                    : isServerMeeting
-                      ? "Sesi server"
-                      : "Pratinjau lokal"
-                  : connectionState === "reconnecting"
-                    ? "Menyambung..."
-                    : "Terputus"}
+                {!isServerMeeting
+                  ? connectionState === "connected"
+                    ? "Pratinjau lokal"
+                    : connectionState === "reconnecting"
+                      ? "Menyambung..."
+                      : "Terputus"
+                  : livekitStatus === "connected"
+                    ? "LiveKit terhubung"
+                    : livekitStatus === "connecting" ||
+                        livekitStatus === "reconnecting"
+                      ? "Menyambung LiveKit..."
+                      : livekitStatus === "error"
+                        ? "LiveKit terganggu"
+                        : "Menunggu LiveKit"}
               </span>
             </span>
 
@@ -1432,7 +1931,7 @@ export function LiveRoomView({
             </p>
             <button
               type="button"
-              onClick={handleReconnect}
+              onClick={() => void handleReconnect()}
               className="inline-flex min-h-8 items-center gap-1.5 rounded-full bg-white px-3.5 text-[11px] font-bold text-[#991b1b] hover:bg-[#fee2e2]"
             >
               <RefreshIcon className="h-3.5 w-3.5" />
@@ -1446,6 +1945,27 @@ export function LiveRoomView({
           >
             <strong className="font-bold">Menyambung ulang ke ruang pertemuan...</strong>{" "}
             Memulihkan koneksi dan status penerjemahan terbaru.
+          </div>
+        ) : null}
+
+        {livekitError && connectionState !== "connected" ? (
+          <div
+            role="alert"
+            className="flex shrink-0 flex-wrap items-center justify-between gap-2 rounded-[14px] border border-[#f87171]/40 bg-[#3a1820] px-4 py-2 text-[12px] text-[#fee2e2]"
+          >
+            <span>
+              <strong className="font-bold text-[#fecaca]">
+                Kendala sambungan LiveKit:
+              </strong>{" "}
+              {livekitError}
+            </span>
+            <button
+              type="button"
+              onClick={() => void handleReconnect()}
+              className="min-h-8 cursor-pointer rounded-full bg-white px-3 text-[11px] font-bold text-[#991b1b] hover:bg-[#fee2e2]"
+            >
+              Sambung ulang
+            </button>
           </div>
         ) : null}
 
@@ -1546,122 +2066,41 @@ export function LiveRoomView({
         <div
           className={`grid flex-1 gap-3 lg:min-h-0 lg:overflow-hidden ${desktopGridClass}`}
         >
-          {/* Column 1: Stage (fills remaining height) + Compact Subtitle Strip */}
+          {/* Column 1: LiveKit Media Stage + Compact Subtitle Strip */}
           <div className="flex min-w-0 flex-col gap-2.5 lg:min-h-0 lg:overflow-hidden">
-            {/* Main Stage: aspect-video on mobile, viewport-locked flex-1 on desktop */}
-            <section
-              aria-label="Area materi dan pembicara"
-              className="relative flex aspect-video w-full flex-col overflow-hidden rounded-[20px] border border-[#2e283b] bg-[#14111a] lg:aspect-auto lg:min-h-0 lg:flex-1"
-            >
-              {media.screenStream ? (
-                <>
-                  <video
-                    ref={screenVideoRef}
-                    autoPlay
-                    playsInline
-                    muted
-                    className="absolute inset-0 h-full w-full bg-black object-contain"
-                  />
-                  <div className="absolute left-3.5 top-3.5 z-10 inline-flex items-center gap-2 rounded-full bg-[#1b1822]/90 px-3 py-1.5 text-[12px] font-semibold text-white backdrop-blur-sm">
-                    <ScreenShareIcon className="h-3.5 w-3.5 text-[#f8dcff]" />
-                    <span>Anda sedang berbagi layar</span>
-                  </div>
-                </>
-              ) : media.cameraEnabled && media.cameraStream ? (
-                <video
-                  ref={localVideoRef}
-                  autoPlay
-                  playsInline
-                  muted
-                  className="absolute inset-0 h-full w-full scale-x-[-1] object-cover"
-                />
-              ) : (
-                /* Honest local preview stage when neither screen share nor camera is active */
-                <div className="flex h-full w-full flex-col justify-between bg-white p-5 text-[#1e1e24] sm:p-7">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <span className="rounded-full bg-[#f4f1f8] px-3 py-1 text-[11px] font-semibold text-[#52525b]">
-                      Pratinjau area materi (belum berbagi layar)
-                    </span>
-                    <span className="rounded-full bg-[#f8dcff] px-3 py-1 text-[11px] font-bold text-[#6f0d82]">
-                      {contextMeta.label}
-                    </span>
-                  </div>
-
-                  <div className="my-auto space-y-4 py-3">
-                    <div className="space-y-1.5">
-                      <h2 className="font-display text-[22px] font-bold leading-[1.2] tracking-[-0.02em] text-[#1e1e24] sm:text-[30px]">
-                        {meetingMeta.title}
-                      </h2>
-                      <p className="max-w-xl text-[13px] leading-relaxed text-[#6b6b76] sm:text-[14px]">
-                        {contextMeta.hint}
-                      </p>
-                    </div>
-
-                    {meetingMeta.contextId === "ipa_wujud" ? (
-                      <div className="flex flex-wrap items-center gap-2.5 pt-1 text-[13px] font-bold">
-                        <span className="rounded-[12px] bg-[#f8dcff] px-5 py-2.5 text-[#6f0d82]">
-                          Padat
-                        </span>
-                        <span aria-hidden="true" className="text-[#6b6b76]">
-                          →
-                        </span>
-                        <span className="rounded-[12px] bg-[#fdfb95] px-5 py-2.5 text-[#4a4300]">
-                          Cair
-                        </span>
-                        <span aria-hidden="true" className="text-[#6b6b76]">
-                          →
-                        </span>
-                        <span className="rounded-[12px] bg-[#dbeafe] px-5 py-2.5 text-[#1d4ed8]">
-                          Gas
-                        </span>
-                      </div>
-                    ) : null}
-
-                    <p className="text-[13px] font-semibold text-[#6f0d82]">
-                      {translationStatus === "idle"
-                        ? "Mode pratinjau lokal · Belum ada ucapan aktif. Buka 'Uji kondisi' untuk mensimulasikan subtitle & status terjemahan."
-                        : `Contoh pratinjau (${contextMeta.shortLabel}): ${activeSegment.text_id}`}
-                    </p>
-                  </div>
-
-                  <div className="flex flex-col gap-2.5 sm:flex-row sm:items-center sm:justify-between">
-                    <div className="inline-flex w-fit items-center gap-2.5 rounded-full bg-[#1b1822] py-1.5 pl-2 pr-4 text-white">
-                      <span
-                        aria-hidden="true"
-                        className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-[#9312aa] text-[11px] font-bold text-white"
-                      >
-                        {getInitials(displayName)}
-                      </span>
-                      <span className="truncate text-[12px] font-semibold">
-                        {displayName} · {role === "host" ? "Host / Pembicara aktif" : "Peserta"}
-                      </span>
-                    </div>
-                    <span className="text-[11px] text-[#6b6b76]">
-                      Aktifkan kamera atau Bagikan layar di bilah bawah
-                    </span>
-                  </div>
-                </div>
-              )}
-
-              {/* Floating Google Meet speaker pill on bottom-left when live video/screen is active */}
-              {hasActiveVideo ? (
-                <div className="absolute bottom-3.5 left-3.5 z-10 inline-flex max-w-[calc(100%-28px)] items-center gap-2.5 rounded-full border border-[#3d354d] bg-[#1b1822]/90 py-1.5 pl-2 pr-4 text-white shadow-lg backdrop-blur-sm">
-                  <span
-                    aria-hidden="true"
-                    className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-[#9312aa] text-[11px] font-bold text-white"
-                  >
-                    {getInitials(displayName)}
-                  </span>
-                  <span className="truncate text-[12px] font-semibold text-white">
-                    {displayName}
-                  </span>
-                  <span className="shrink-0 text-[11px] text-[#d8d0dc]">
-                    · {media.micEnabled ? "Mikrofon aktif" : "Mikrofon mati"}
-                    {selfHandRaised ? " · Angkat tangan" : ""}
-                  </span>
-                </div>
-              ) : null}
-            </section>
+            <LiveMediaStage
+              isServerMeeting={isServerMeeting}
+              livekitStatus={livekitStatus}
+              meetingTitle={meetingMeta.title}
+              contextId={meetingMeta.contextId}
+              contextLabel={contextMeta.label}
+              contextShortLabel={contextMeta.shortLabel}
+              contextHint={contextMeta.hint}
+              role={role}
+              displayName={displayName}
+              selfMicEnabled={effectiveMicEnabled}
+              selfHandRaised={selfHandRaised}
+              activeSpeakerId={serverActiveSpeakerId}
+              botIdentity={dcState?.botIdentity ?? null}
+              roster={serverRoster}
+              localMedia={localLiveKitMedia}
+              fallbackLocalCameraStream={
+                !usingLiveKitMedia && media.cameraEnabled
+                  ? media.cameraStream
+                  : null
+              }
+              fallbackLocalScreenStream={
+                !usingLiveKitMedia ? media.screenStream : null
+              }
+              remoteParticipants={remoteMediaParticipants}
+              previewCaptionHint={
+                !isServerMeeting
+                  ? translationStatus === "idle"
+                    ? "Mode pratinjau lokal · Belum ada ucapan aktif. Buka 'Uji kondisi' untuk mensimulasikan subtitle & status terjemahan."
+                    : `Contoh pratinjau (${contextMeta.shortLabel}): ${activeSegment.text_id}`
+                  : null
+              }
+            />
 
             {/* Compact single-strip Subtitle bar matching Figma 497:1012 */}
             {captionsEnabled ? (
@@ -1682,13 +2121,13 @@ export function LiveRoomView({
                     ].join(" ")}
                   >
                     <span className="font-semibold text-[#f8dcff]">
-                      {activeSegment.speaker_name}:
+                      {livePresentation.subtitleSpeakerName}:
                     </span>{" "}
-                    {translationStatus === "idle"
-                      ? "Menunggu ucapan pembicara aktif..."
-                      : translationStatus === "disrupted"
+                    {livePresentation.subtitleText
+                      ? `"${livePresentation.subtitleText}"`
+                      : livePresentation.isDisrupted
                         ? "Layanan terjemahan sedang terganggu. Audio, video, dan chat tetap berjalan."
-                        : `"${activeSegment.text_id}"`}
+                        : "Menunggu ucapan pembicara aktif..."}
                   </p>
                 </div>
 
@@ -1710,106 +2149,31 @@ export function LiveRoomView({
             ) : null}
           </div>
 
-          {/* Column 2: Sleek Visual BISINDO 3D Panel matching Figma 497:1012 */}
-          {avatarEnabled ? (
-            <section
-              aria-label="Panel avatar 3D BISINDO"
-              className="flex min-w-0 flex-col gap-2.5 rounded-[20px] border border-[#322b40] bg-[#262130] p-3 lg:min-h-0 lg:overflow-hidden"
-            >
-              {/* Top status badge row */}
-              <div className="flex shrink-0 items-center justify-between gap-2">
-                <StatusBadge
-                  tone={statusMeta.tone}
-                  label={statusMeta.label}
-                />
-                <span className="text-[11px] font-semibold text-[#cfc6d8]">
-                  Slot VRM 3D (S1-16)
-                </span>
-              </div>
-
-              {/* Honest S1-16 VRM slot placeholder until PR #19 & S2-12 are mounted */}
-              <div
-                data-vrm-model={activeVrmFile}
-                className="flex min-h-[240px] flex-1 flex-col items-center justify-center gap-3 rounded-[16px] bg-[#1b1822] p-5 text-center lg:min-h-0"
-              >
-                <span
-                  aria-hidden="true"
-                  className="flex h-[74px] w-[74px] items-center justify-center rounded-full bg-[#f8dcff] text-[#9312aa] shadow-[0_8px_24px_rgba(147,18,170,0.28)]"
-                >
-                  <AccessibilityIcon className="h-9 w-9" />
-                </span>
-
-                <div className="space-y-1">
-                  <p className="text-[14px] font-bold text-white">
-                    {translationStatus === "disrupted"
-                      ? "Visual isyarat terganggu"
-                      : "Slot pemutar avatar 3D VRM (S1-16)"}
-                  </p>
-                  <p className="text-[11px] font-semibold text-[#f8dcff]">
-                    Model terpilih: {activeVrmLabel} · Mode pratinjau lokal
-                  </p>
-                  <p className="max-w-[230px] text-[12px] leading-relaxed text-[#cfc6d8]">
-                    {statusMeta.helper}
-                  </p>
-                </div>
-              </div>
-
-              {/* Single compact footer row matching Figma 497:1012: Wanita | Pria + Perbesar */}
-              <div className="flex shrink-0 items-center justify-between gap-2">
-                <div
-                  role="group"
-                  aria-label="Pilih karakter avatar BISINDO"
-                  className="inline-flex rounded-full bg-[#1b1822] p-0.5"
-                >
-                  {(
-                    [
-                      { id: "character_2" as const, label: "Wanita" },
-                      { id: "character_1" as const, label: "Pria" },
-                    ] as const
-                  ).map((opt) => {
-                    const selected = preferredAvatar === opt.id
-                    return (
-                      <button
-                        key={opt.id}
-                        type="button"
-                        aria-pressed={selected}
-                        onClick={() =>
-                          updateVisualPreference({ preferredAvatar: opt.id })
-                        }
-                        className={[
-                          "min-h-9 rounded-full px-3.5 text-[12px] font-bold transition-colors",
-                          selected
-                            ? "bg-[#9312aa] text-white"
-                            : "text-[#d8d0dc] hover:text-white",
-                        ].join(" ")}
-                      >
-                        {opt.label}
-                      </button>
-                    )
-                  })}
-                </div>
-
-                <button
-                  type="button"
-                  aria-pressed={avatarSize === "large"}
-                  onClick={() =>
-                    updateVisualPreference({
-                      avatarSize: avatarSize === "large" ? "normal" : "large",
-                    })
-                  }
-                  className={[
-                    "inline-flex min-h-9 items-center gap-1.5 rounded-full px-3 text-[12px] font-semibold transition-colors",
-                    avatarSize === "large"
-                      ? "bg-[#f8dcff] text-[#6f0d82]"
-                      : "bg-[#1b1822] text-[#e6deed] hover:bg-[#332c40]",
-                  ].join(" ")}
-                >
-                  <MaximizeIcon className="h-3.5 w-3.5" />
-                  <span>{avatarSize === "large" ? "Normal" : "Perbesar"}</span>
-                </button>
-              </div>
-            </section>
-          ) : null}
+          {/* Column 2: Real 3D VRM Avatar Stage (S2-12) */}
+          <LiveAvatarStage
+            avatarId={preferredAvatar}
+            avatarSize={avatarSize}
+            enabled={avatarEnabled}
+            cueSequence={isServerMeeting ? (dcState?.activeSequence ?? null) : null}
+            cueClipsById={liveClipSnapshot.clipsById}
+            serverClockOffsetMs={dcState?.serverClockOffsetMs ?? 0}
+            activeRoomEpoch={dcState?.roomEpoch ?? null}
+            activeSpeakerEpoch={dcState?.speakerEpoch ?? null}
+            liveSessionActive={
+              isServerMeeting && !sessionEnded && !ejectedMessage
+            }
+            presentation={livePresentation}
+            onSelectAvatar={(nextId) =>
+              updateVisualPreference({ preferredAvatar: nextId })
+            }
+            onToggleAvatarSize={() =>
+              updateVisualPreference({
+                avatarSize: avatarSize === "large" ? "normal" : "large",
+              })
+            }
+            onEngineFallbackChange={setAvatarEngineFallback}
+            onSequenceCueChange={handleAvatarSequenceCueChange}
+          />
 
           {/* Column 3: Crisp White Side Drawer (internally scrollable, pinned tabs & input) */}
           {sidePanelOpen ? (
@@ -2023,6 +2387,14 @@ export function LiveRoomView({
                   <p className="text-[12px] text-[#52525b]">
                     Maksimal {MAX_LIVE_PARTICIPANTS} peserta bersamaan termasuk host.
                   </p>
+                  {speakerNotice ? (
+                    <div
+                      role="status"
+                      className="rounded-[12px] border border-[#fcd34d] bg-[#fef3c7] px-3 py-2 text-[11px] font-medium text-[#92400e]"
+                    >
+                      {speakerNotice}
+                    </div>
+                  ) : null}
                   {isServerMeeting && !serverSnapshotLoaded ? (
                     <p
                       role="status"
@@ -2036,36 +2408,70 @@ export function LiveRoomView({
                     </p>
                   ) : (
                     <ul className="space-y-2">
-                      {effectiveParticipants.map((person) => (
-                        <li
-                          key={person.id}
-                          className="flex items-center justify-between gap-2 rounded-[14px] border border-[#ece7f2] bg-[#faf8fc] p-3"
-                        >
-                          <div className="min-w-0 space-y-0.5">
-                            <p className="truncate text-[13px] font-semibold text-[#1e1e24]">
-                              {person.displayName}
-                            </p>
-                            <p className="text-[11px] text-[#52525b]">
-                              {person.role === "host" ? "Host" : "Peserta"}
-                              {person.isSpeaking ? " · Berbicara" : ""}
-                              {person.handRaised ? " · Angkat tangan" : ""}
-                            </p>
-                          </div>
+                      {effectiveParticipants.map((person) => {
+                        const isCurrentFloor =
+                          Boolean(serverActiveSpeakerId) &&
+                          serverActiveSpeakerId?.toLowerCase() ===
+                            person.id.toLowerCase()
+                        const isSpeakerBusy =
+                          speakerActionBusyId === person.id ||
+                          (isCurrentFloor &&
+                            speakerActionBusyId === "__clear__")
+                        return (
+                          <li
+                            key={person.id}
+                            className="space-y-2 rounded-[14px] border border-[#ece7f2] bg-[#faf8fc] p-3"
+                          >
+                            <div className="flex items-center justify-between gap-2">
+                              <div className="min-w-0 space-y-0.5">
+                                <p className="truncate text-[13px] font-semibold text-[#1e1e24]">
+                                  {person.displayName}
+                                </p>
+                                <p className="text-[11px] text-[#52525b]">
+                                  {person.role === "host" ? "Host" : "Peserta"}
+                                  {person.isSpeaking ? " · Pembicara aktif" : ""}
+                                  {person.handRaised ? " · Angkat tangan" : ""}
+                                </p>
+                              </div>
+                            </div>
 
-                          {role === "host" && !person.isSelf ? (
-                            <Button
-                              variant="outline"
-                              size="sm"
-                              onClick={() => {
-                                setEjectError(null)
-                                setEjectTarget(person)
-                              }}
-                            >
-                              Keluarkan
-                            </Button>
-                          ) : null}
-                        </li>
-                      ))}
+                            {role === "host" ? (
+                              <div className="flex flex-wrap gap-1.5">
+                                {isServerMeeting ? (
+                                  <Button
+                                    variant={isCurrentFloor ? "soft" : "outline"}
+                                    size="sm"
+                                    disabled={Boolean(speakerActionBusyId)}
+                                    onClick={() =>
+                                      void handleSetActiveSpeaker(
+                                        isCurrentFloor ? null : person.id
+                                      )
+                                    }
+                                  >
+                                    {isSpeakerBusy
+                                      ? "Menyimpan..."
+                                      : isCurrentFloor
+                                        ? "Cabut giliran"
+                                        : "Beri giliran"}
+                                  </Button>
+                                ) : null}
+                                {!person.isSelf ? (
+                                  <Button
+                                    variant="outline"
+                                    size="sm"
+                                    onClick={() => {
+                                      setEjectError(null)
+                                      setEjectTarget(person)
+                                    }}
+                                  >
+                                    Keluarkan
+                                  </Button>
+                                ) : null}
+                              </div>
+                            ) : null}
+                          </li>
+                        )
+                      })}
                     </ul>
                   )}
                 </div>
@@ -2276,18 +2682,18 @@ export function LiveRoomView({
             <div className="flex flex-wrap items-center gap-2">
               <button
                 type="button"
-                aria-pressed={Boolean(media.screenStream)}
-                onClick={() => void media.toggleScreenShare()}
+                aria-pressed={effectiveScreenActive}
+                onClick={() => void handleToggleScreenShare()}
                 className={[
                   "inline-flex min-h-10 items-center gap-1.5 rounded-full px-3.5 text-[12px] font-semibold",
-                  media.screenStream
+                  effectiveScreenActive
                     ? "bg-[#9312aa] text-white"
                     : "border border-[#453c57] bg-[#1b1822] text-white",
                 ].join(" ")}
               >
                 <ScreenShareIcon className="h-4 w-4" />
                 <span>
-                  {media.screenStream ? "Hentikan Layar" : "Bagikan layar"}
+                  {effectiveScreenActive ? "Hentikan Layar" : "Bagikan layar"}
                 </span>
               </button>
 
@@ -2350,16 +2756,16 @@ export function LiveRoomView({
         <div className="grid grid-cols-6 gap-1.5 px-2 py-2 md:hidden">
           <button
             type="button"
-            aria-pressed={media.micEnabled}
-            onClick={() => void media.toggleMic()}
+            aria-pressed={effectiveMicEnabled}
+            onClick={() => void handleToggleMic()}
             className={[
               "flex min-h-11 flex-col items-center justify-center gap-0.5 rounded-[12px] px-1 text-[11px] font-semibold",
-              media.micEnabled
+              effectiveMicEnabled
                 ? "bg-[#9312aa] text-white"
                 : "bg-white text-[#1e1e24]",
             ].join(" ")}
           >
-            {media.micEnabled ? (
+            {effectiveMicEnabled ? (
               <MicIcon className="h-4 w-4" />
             ) : (
               <MicOffIcon className="h-4 w-4" />
@@ -2369,16 +2775,16 @@ export function LiveRoomView({
 
           <button
             type="button"
-            aria-pressed={media.cameraEnabled}
-            onClick={() => void media.toggleCamera()}
+            aria-pressed={effectiveCameraEnabled}
+            onClick={() => void handleToggleCamera()}
             className={[
               "flex min-h-11 flex-col items-center justify-center gap-0.5 rounded-[12px] px-1 text-[11px] font-semibold",
-              media.cameraEnabled
+              effectiveCameraEnabled
                 ? "bg-[#9312aa] text-white"
                 : "bg-[#262130] text-white",
             ].join(" ")}
           >
-            {media.cameraEnabled ? (
+            {effectiveCameraEnabled ? (
               <VideoLiveIcon className="h-4 w-4" />
             ) : (
               <CameraOffIcon className="h-4 w-4" />
@@ -2452,19 +2858,19 @@ export function LiveRoomView({
         <div className="mx-auto hidden min-h-[70px] max-w-[1600px] flex-wrap items-center justify-center gap-2 px-3 py-2.5 md:flex lg:gap-2.5 lg:px-5">
           <button
             type="button"
-            aria-pressed={media.micEnabled}
+            aria-pressed={effectiveMicEnabled}
             aria-label={
-              media.micEnabled ? "Matikan mikrofon" : "Nyalakan mikrofon"
+              effectiveMicEnabled ? "Matikan mikrofon" : "Nyalakan mikrofon"
             }
-            onClick={() => void media.toggleMic()}
+            onClick={() => void handleToggleMic()}
             className={[
               "flex h-[44px] w-[44px] shrink-0 items-center justify-center rounded-full transition-colors",
-              media.micEnabled
+              effectiveMicEnabled
                 ? "bg-[#9312aa] text-white hover:bg-[#7b0f8f]"
                 : "bg-white text-[#1e1e24] hover:bg-[#f4eff6]",
             ].join(" ")}
           >
-            {media.micEnabled ? (
+            {effectiveMicEnabled ? (
               <MicIcon className="h-5 w-5" />
             ) : (
               <MicOffIcon className="h-5 w-5" />
@@ -2473,19 +2879,19 @@ export function LiveRoomView({
 
           <button
             type="button"
-            aria-pressed={media.cameraEnabled}
+            aria-pressed={effectiveCameraEnabled}
             aria-label={
-              media.cameraEnabled ? "Matikan kamera" : "Nyalakan kamera"
+              effectiveCameraEnabled ? "Matikan kamera" : "Nyalakan kamera"
             }
-            onClick={() => void media.toggleCamera()}
+            onClick={() => void handleToggleCamera()}
             className={[
               "flex h-[44px] w-[44px] shrink-0 items-center justify-center rounded-full transition-colors",
-              media.cameraEnabled
+              effectiveCameraEnabled
                 ? "bg-[#9312aa] text-white hover:bg-[#7b0f8f]"
                 : "bg-[#262130] text-white hover:bg-[#352e42]",
             ].join(" ")}
           >
-            {media.cameraEnabled ? (
+            {effectiveCameraEnabled ? (
               <VideoLiveIcon className="h-5 w-5" />
             ) : (
               <CameraOffIcon className="h-5 w-5" />
@@ -2494,18 +2900,18 @@ export function LiveRoomView({
 
           <button
             type="button"
-            aria-pressed={Boolean(media.screenStream)}
-            onClick={() => void media.toggleScreenShare()}
+            aria-pressed={effectiveScreenActive}
+            onClick={() => void handleToggleScreenShare()}
             className={[
               "inline-flex min-h-[42px] shrink-0 items-center gap-1.5 rounded-full px-3 text-[12px] font-semibold transition-colors lg:gap-2 lg:px-4 lg:text-[13px]",
-              media.screenStream
+              effectiveScreenActive
                 ? "bg-[#9312aa] text-white hover:bg-[#7b0f8f]"
                 : "bg-[#262130] text-white hover:bg-[#352e42]",
             ].join(" ")}
           >
             <ScreenShareIcon className="h-4 w-4" />
             <span>
-              {media.screenStream ? "Hentikan layar" : "Bagikan layar"}
+              {effectiveScreenActive ? "Hentikan layar" : "Bagikan layar"}
             </span>
           </button>
 
