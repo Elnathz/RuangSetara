@@ -305,10 +305,14 @@ class LiveKitBridge:
         self._cancel_switch()
         self._release_mic()
 
-    def _release_mic(self):
+    def _discard_draft(self):
+        # The recognition loop awaits cancellation before starting another inference.
         if self._draft_task and not self._draft_task.cancelling():
             self._draft_task.cancel()
         self._draft = self._draft_result = None
+
+    def _release_mic(self):
+        self._discard_draft()
         self._visual_ends.clear()
         self._ready_turn = None
         # Keep the pending speaker's deadline if the previous microphone goes away.
@@ -351,7 +355,7 @@ class LiveKitBridge:
                 if speech:
                     trailing.clear()  # An internal pause is already part of the segment.
                     if attempts and quiet_ms and self._draft is not None:
-                        self._draft = self._draft_result = None
+                        self._discard_draft()
                     spoken_end = self._clock()
                     quiet_ms = 0
                 elif spoken_end is None:
@@ -394,7 +398,7 @@ class LiveKitBridge:
                     if self._jobs.full():
                         dropped, _ = self._jobs.get_nowait()
                         if dropped == self._draft:
-                            self._draft = self._draft_result = None
+                            self._discard_draft()
                     self._jobs.put_nowait((segment_to_send, spoken_end))
                 if segment or quiet_ms >= END_SILENCE_MS:
                     attempts = 0

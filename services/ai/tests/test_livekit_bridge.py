@@ -169,6 +169,38 @@ def test_retry_draft_once_after_a_false_endpoint(monkeypatch):
     asyncio.run(scenario())
 
 
+def test_resumed_speech_cancels_stuck_draft_before_final(monkeypatch):
+    async def scenario():
+        started, cleaned = asyncio.Event(), asyncio.Event()
+        calls = []
+
+        async def recognize(pcm):
+            calls.append(pcm)
+            if len(calls) == 1:
+                started.set()
+                try:
+                    await asyncio.Event().wait()
+                finally:
+                    await asyncio.sleep(0)
+                    cleaned.set()
+            assert cleaned.is_set()
+            return "full"
+
+        room, bridge = setup_bridge(monkeypatch, recognize)
+        async with bridge:
+            bridge.set_floor("A")
+            track = room.connect_mic("A")
+            track.send(SOUND * 15 + QUIET * 15)
+            await asyncio.wait_for(started.wait(), 1)
+            track.send(SOUND * 20 + QUIET * 30)
+            event = await asyncio.wait_for(room.packets.get(), 1)
+            assert event["data"]["text_id"] == "full"
+            assert calls == [SOUND * 15, SOUND * 15 + QUIET * 15 + SOUND * 20]
+            assert room.packets.empty()
+
+    asyncio.run(scenario())
+
+
 def test_new_segment_cannot_invalidate_previous_final(monkeypatch):
     async def scenario():
         started, release = asyncio.Event(), asyncio.Event()
