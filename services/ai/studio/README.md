@@ -9,8 +9,16 @@ Jika klip tidak disetujui atau durasinya melewati ucapan berikutnya atau akhir
 media, subtitle tetap tampil sebagai `text_only`. Audio tanpa subtitle
 menghasilkan `NoSpeechError`. Worker memetakan error itu ke `NO_SPEECH`.
 
-Versi ini diuji lokal dengan Whisper Base ID. Worker yang kelak memanggil fungsi
-ini menangani normalisasi media, status job, dan penyimpanan manifest.
+Pemanggil wajib mengirim fungsi transkripsi asinkron. Untuk Small ID Q8,
+gunakan `transcribe=worker.studio` dari instance `SpeechWorker` yang juga
+dipakai oleh bot Live. Isi `engine_version` sesuai model yang digunakan.
+Tanpa callback, fungsi menolak permintaan sebelum membaca WAV.
+
+Jalankan Studio pada tugas terpisah. Jangan menunggu hasil Studio dari
+dalam blok `worker.live_session()` karena sesi itu menahan akses Studio
+sampai keluar. Penguncian ini hanya berlaku di satu proses. Antrean server
+tetap mengatur prioritas lintas proses. Pemanggil menangani normalisasi
+media, status job, dan penyimpanan manifest.
 
 Jalankan dari `services/ai` untuk memeriksa kontrak waktu dan fallback.
 

@@ -42,6 +42,17 @@ def manifest(path, *, clip_ms=900, review="approved", variant="local", following
     ))
 
 
+async def unexpected_stt(_pcm):
+    pytest.fail("This input should never reach STT")
+
+
+def test_studio_requires_explicit_transcriber(tmp_path):
+    with pytest.raises(TypeError, match="transcribe"):
+        manifest(tmp_path / "missing.wav")
+    with pytest.raises(TypeError, match="transcribe"):
+        manifest(tmp_path / "missing.wav", transcribe=None)
+
+
 @pytest.mark.parametrize(
     ("clip_ms", "review", "mode", "end_ms"),
     [(900, "approved", "supported", 1000),
@@ -57,8 +68,7 @@ def test_studio_cue_stops_at_next_subtitle(tmp_path, monkeypatch, clip_ms, revie
         assert pcm == SPEECH * 15
         return next(texts)
 
-    monkeypatch.setattr(local, "transcribe", transcribe)
-    result = manifest(path, clip_ms=clip_ms, review=review)
+    result = manifest(path, clip_ms=clip_ms, review=review, transcribe=transcribe)
     assert result["schema_version"] == 1
     assert result["asset_id"] == str(ASSET_ID)
     assert result["context_id"] == "math_bangun_datar"
@@ -109,7 +119,7 @@ def test_studio_fits_whole_sequence_or_none(tmp_path, monkeypatch, duration):
 
 def test_reject_blank_variant_before_open(tmp_path):
     with pytest.raises(ValueError, match="variant"):
-        manifest(tmp_path / "missing.wav", variant=" ")
+        manifest(tmp_path / "missing.wav", variant=" ", transcribe=unexpected_stt)
 
 
 def test_silent_scan_yields_to_other_tasks(tmp_path, monkeypatch):
@@ -128,7 +138,7 @@ def test_silent_scan_yields_to_other_tasks(tmp_path, monkeypatch):
 
     monkeypatch.setattr(local, "new_vad", lambda: detect)
     with pytest.raises(NoSpeechError):
-        manifest(path)
+        manifest(path, transcribe=unexpected_stt)
     assert "resumed" in ticks
 
 
@@ -140,26 +150,20 @@ def test_studio_cue_cannot_use_padding_past_end_of_media(tmp_path, monkeypatch):
         assert len(pcm) == FRAME_BYTES * 16
         return "2"
 
-    monkeypatch.setattr(local, "transcribe", transcribe)
-    result = manifest(path, clip_ms=311)
+    result = manifest(path, clip_ms=311, transcribe=transcribe)
     segment, = result["segments"]
     assert result["duration_ms"] == segment["end_ms"] == 310
     assert segment["mode"] == "text_only"
     assert segment["cues"] == []
 
 
-def test_silent_studio_audio_has_no_manifest(tmp_path, monkeypatch):
+def test_silent_studio_audio_has_no_manifest(tmp_path):
     path = write_wav(tmp_path / "silent.wav", QUIET * 50)
-
-    async def transcribe(_pcm):
-        pytest.fail("Silent audio should never reach STT")
-
-    monkeypatch.setattr(local, "transcribe", transcribe)
     with pytest.raises(NoSpeechError):
-        manifest(path)
+        manifest(path, transcribe=unexpected_stt)
 
 
 def test_studio_rejects_non_normalized_wav(tmp_path):
     path = write_wav(tmp_path / "wrong-rate.wav", QUIET * 2, rate=44100)
     with pytest.raises(ValueError, match="16 kHz"):
-        manifest(path)
+        manifest(path, transcribe=unexpected_stt)
