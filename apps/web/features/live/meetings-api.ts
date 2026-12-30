@@ -160,6 +160,7 @@ export interface ServerMeetingSnapshot {
   status: LiveTranslationStatus
   reason: string | null
   participants: ServerSnapshotParticipant[]
+  raised_hands?: ServerHandRaiseEntry[]
   recent_segments: ServerSnapshotSegment[]
   repeat: {
     my_pending: ServerRepeatItem | null
@@ -471,6 +472,9 @@ export async function getMeetingSnapshot(
       participants: Array.isArray(res.data.participants)
         ? res.data.participants
         : [],
+      raised_hands: Array.isArray(res.data.raised_hands)
+        ? res.data.raised_hands
+        : undefined,
       recent_segments: Array.isArray(res.data.recent_segments)
         ? res.data.recent_segments
         : [],

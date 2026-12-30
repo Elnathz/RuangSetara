@@ -92,13 +92,14 @@ import {
 import {
   DEFAULT_SNAPSHOT_POLL_MS,
   REPEAT_COOLDOWN_FALLBACK_SECONDS,
+  createSnapshotPollCoordinator,
   generateClientRequestUuid,
   getRepeatStatusCopy,
   mergeServerRosterWithHands,
   reconcileServerRepeatState,
   resolveRepeatSubmitGuard,
-  resolveSnapshotPollOutcome,
   toLiveRepeatRequest,
+  type SnapshotPollCoordinator,
 } from "@/features/live/room-controls-helpers"
 import {
   loadPrejoinSelection,
@@ -269,7 +270,7 @@ export function LiveRoomView({
   )
   const myActiveRepeatRef = useRef<ServerRepeatItem | null>(null)
   const closedRepeatArchiveRef = useRef<LiveRepeatRequest[]>([])
-  const snapshotSeqRef = useRef(0)
+  const snapshotCoordinatorRef = useRef<SnapshotPollCoordinator | null>(null)
 
   const [repeatSubmitting, setRepeatSubmitting] = useState(false)
   const [repeatActionBusyId, setRepeatActionBusyId] = useState<string | null>(
@@ -356,6 +357,9 @@ export function LiveRoomView({
       setSnapshotSyncNotice(null)
       setConnectionState("connected")
       setServerRoster(snapshot.participants)
+      if (Array.isArray(snapshot.raised_hands)) {
+        setServerRaisedHands(snapshot.raised_hands)
+      }
       setServerActiveSpeakerId(snapshot.active_speaker_id)
       setServerRecentSegments(snapshot.recent_segments)
       setTranslationStatus(snapshot.status)
@@ -425,7 +429,7 @@ export function LiveRoomView({
         | { kind: "ejected"; message: string }
         | { kind: "room_ended" }
     ) => {
-      stopAllMediaRef.current()
+      stopAllMediaRef.current({ lock: true })
       clearMeetingJoinTicket(meetingId)
       if (outcome.kind === "redirect_login") {
         router.replace(
@@ -444,96 +448,51 @@ export function LiveRoomView({
     [code, meetingId, router]
   )
 
-  const fetchSnapshotOnce = useCallback(
-    async (signal?: AbortSignal): Promise<number | null> => {
-      if (!isServerMeeting) return null
-      const seq = ++snapshotSeqRef.current
-      const res = await getMeetingSnapshot(meetingId, { signal })
-      if (signal?.aborted || seq !== snapshotSeqRef.current) {
-        return null
-      }
-      const outcome = resolveSnapshotPollOutcome(res, DEFAULT_SNAPSHOT_POLL_MS)
-      if (outcome.action === "apply") {
-        applyServerSnapshot(outcome.snapshot)
-        return outcome.nextDelayMs
-      }
-      if (outcome.action === "redirect_login") {
-        handleTerminalServerState({ kind: "redirect_login" })
-        return null
-      }
-      if (outcome.action === "ejected") {
-        handleTerminalServerState({
-          kind: "ejected",
-          message: outcome.message,
-        })
-        return null
-      }
-      if (outcome.action === "room_ended") {
-        handleTerminalServerState({ kind: "room_ended" })
-        return null
-      }
-      setSnapshotSyncNotice(outcome.message)
-      return outcome.nextDelayMs
-    },
-    [
-      applyServerSnapshot,
-      handleTerminalServerState,
-      isServerMeeting,
-      meetingId,
-    ]
-  )
+  const fetchSnapshotOnce = useCallback(async (): Promise<void> => {
+    if (!isServerMeeting) return
+    const coordinator = snapshotCoordinatorRef.current
+    if (coordinator) {
+      await coordinator.runManualRefresh()
+    }
+  }, [isServerMeeting])
 
   useEffect(() => {
     if (!isServerMeeting || sessionEnded || ejectedMessage) return
-    let cancelled = false
-    let timerId: number | null = null
-    let currentController: AbortController | null = null
 
-    const scheduleNext = (delayMs: number) => {
-      if (cancelled) return
-      if (timerId !== null) window.clearTimeout(timerId)
-      timerId = window.setTimeout(() => {
-        void runPoll()
-      }, delayMs)
-    }
+    const coordinator = createSnapshotPollCoordinator({
+      baseIntervalMs: DEFAULT_SNAPSHOT_POLL_MS,
+      fetcher: (signal) => getMeetingSnapshot(meetingId, { signal }),
+      onApply: applyServerSnapshot,
+      onNotice: (message) => setSnapshotSyncNotice(message),
+      onTerminal: handleTerminalServerState,
+      isVisible: () =>
+        typeof document === "undefined" ||
+        document.visibilityState !== "hidden",
+      setTimer: (fn, delayMs) => window.setTimeout(fn, delayMs),
+      clearTimer: (handle) => window.clearTimeout(handle as number),
+    })
 
-    const runPoll = async () => {
-      if (cancelled) return
-      if (
-        typeof document !== "undefined" &&
-        document.visibilityState === "hidden"
-      ) {
-        return
-      }
-      currentController?.abort()
-      const controller = new AbortController()
-      currentController = controller
-      const nextDelay = await fetchSnapshotOnce(controller.signal)
-      if (!cancelled && nextDelay !== null) {
-        scheduleNext(nextDelay)
-      }
-    }
+    snapshotCoordinatorRef.current = coordinator
+    const handleVisibility = () => coordinator.handleVisibilityChange()
 
-    const handleVisibility = () => {
-      if (
-        typeof document !== "undefined" &&
-        document.visibilityState === "visible" &&
-        !cancelled
-      ) {
-        void runPoll()
-      }
-    }
-
-    void runPoll()
+    void coordinator.start()
     document.addEventListener("visibilitychange", handleVisibility)
 
     return () => {
-      cancelled = true
       document.removeEventListener("visibilitychange", handleVisibility)
-      currentController?.abort()
-      if (timerId !== null) window.clearTimeout(timerId)
+      coordinator.dispose()
+      if (snapshotCoordinatorRef.current === coordinator) {
+        snapshotCoordinatorRef.current = null
+      }
     }
-  }, [ejectedMessage, fetchSnapshotOnce, isServerMeeting, sessionEnded])
+  }, [
+    applyServerSnapshot,
+    ejectedMessage,
+    handleTerminalServerState,
+    isServerMeeting,
+    meetingId,
+    sessionEnded,
+  ])
 
   useEffect(() => {
     if (repeatCooldownUntilMs <= 0) return

@@ -312,3 +312,181 @@ export function getRepeatStatusCopy(status: LiveRepeatRequest["status"]): {
       }
   }
 }
+
+export type SnapshotFetchStepResult =
+  | { kind: "applied"; nextDelayMs: number }
+  | { kind: "retry"; nextDelayMs: number }
+  | { kind: "stale"; nextDelayMs: number }
+  | { kind: "aborted" }
+  | { kind: "terminal" }
+
+export type SnapshotTerminalOutcome =
+  | { kind: "redirect_login" }
+  | { kind: "ejected"; message: string }
+  | { kind: "room_ended" }
+
+export interface SnapshotPollCoordinatorOptions {
+  baseIntervalMs?: number
+  fetcher: (signal?: AbortSignal) => Promise<ApiResult<ServerMeetingSnapshot>>
+  onApply: (snapshot: ServerMeetingSnapshot) => void
+  onNotice: (message: string) => void
+  onTerminal: (outcome: SnapshotTerminalOutcome) => void
+  isVisible?: () => boolean
+  setTimer?: (fn: () => void, delayMs: number) => unknown
+  clearTimer?: (handle: unknown) => void
+}
+
+export interface SnapshotPollCoordinator {
+  start: () => Promise<SnapshotFetchStepResult>
+  runPoll: () => Promise<SnapshotFetchStepResult>
+  runManualRefresh: () => Promise<SnapshotFetchStepResult>
+  handleVisibilityChange: () => void
+  dispose: () => void
+  isStopped: () => boolean
+  hasScheduledTimer: () => boolean
+}
+
+/**
+ * Koordinator polling snapshot tunggal (PR #35 review #2):
+ * - Memisahkan respons kedaluwarsa (`stale`) dari status terminal (`terminal`).
+ * - Memastikan tepat satu penjadwal timer tetap aktif meski polling berkala dan
+ *   refresh manual setelah aksi saling tumpang tindih pada urutan respons mana pun.
+ */
+export function createSnapshotPollCoordinator(
+  options: SnapshotPollCoordinatorOptions
+): SnapshotPollCoordinator {
+  const baseIntervalMs = options.baseIntervalMs ?? DEFAULT_SNAPSHOT_POLL_MS
+  const isVisible = options.isVisible ?? (() => true)
+  const setTimer =
+    options.setTimer ??
+    ((fn: () => void, delayMs: number) => setTimeout(fn, delayMs))
+  const clearTimer =
+    options.clearTimer ??
+    ((handle: unknown) => clearTimeout(handle as ReturnType<typeof setTimeout>))
+
+  let stopped = false
+  let latestSeq = 0
+  let highestAppliedSeq = 0
+  let lastDelayMs = baseIntervalMs
+  let timerHandle: unknown = null
+  let activePollController: AbortController | null = null
+
+  function clearScheduledTimer(): void {
+    if (timerHandle !== null) {
+      clearTimer(timerHandle)
+      timerHandle = null
+    }
+  }
+
+  function scheduleSingleTimer(delayMs: number): void {
+    if (stopped || !isVisible()) return
+    clearScheduledTimer()
+    timerHandle = setTimer(() => {
+      timerHandle = null
+      void runPoll()
+    }, delayMs)
+  }
+
+  async function executeFetch(
+    _source: "poll" | "manual",
+    signal?: AbortSignal
+  ): Promise<SnapshotFetchStepResult> {
+    if (stopped) return { kind: "terminal" }
+    const seq = ++latestSeq
+
+    const res = await options.fetcher(signal)
+    if (stopped) {
+      return { kind: "terminal" }
+    }
+    if (signal?.aborted) {
+      return { kind: "aborted" }
+    }
+
+    // Stale response (superseded by a newer request): never apply old data,
+    // and never kill the polling schedule; keep a single timer alive.
+    if (seq < latestSeq || seq <= highestAppliedSeq) {
+      if (timerHandle === null && !stopped && isVisible()) {
+        scheduleSingleTimer(lastDelayMs)
+      }
+      return { kind: "stale", nextDelayMs: lastDelayMs }
+    }
+
+    const outcome = resolveSnapshotPollOutcome(res, baseIntervalMs)
+    if (outcome.action === "redirect_login") {
+      stopped = true
+      clearScheduledTimer()
+      activePollController?.abort()
+      options.onTerminal({ kind: "redirect_login" })
+      return { kind: "terminal" }
+    }
+    if (outcome.action === "ejected") {
+      stopped = true
+      clearScheduledTimer()
+      activePollController?.abort()
+      options.onTerminal({ kind: "ejected", message: outcome.message })
+      return { kind: "terminal" }
+    }
+    if (outcome.action === "room_ended") {
+      stopped = true
+      clearScheduledTimer()
+      activePollController?.abort()
+      options.onTerminal({ kind: "room_ended" })
+      return { kind: "terminal" }
+    }
+
+    if (outcome.action === "apply") {
+      highestAppliedSeq = seq
+      lastDelayMs = outcome.nextDelayMs
+      options.onApply(outcome.snapshot)
+      scheduleSingleTimer(outcome.nextDelayMs)
+      return { kind: "applied", nextDelayMs: outcome.nextDelayMs }
+    }
+
+    lastDelayMs = outcome.nextDelayMs
+    options.onNotice(outcome.message)
+    scheduleSingleTimer(outcome.nextDelayMs)
+    return { kind: "retry", nextDelayMs: outcome.nextDelayMs }
+  }
+
+  async function runPoll(): Promise<SnapshotFetchStepResult> {
+    if (stopped) return { kind: "terminal" }
+    if (!isVisible()) return { kind: "aborted" }
+    clearScheduledTimer()
+    activePollController?.abort()
+    const controller = new AbortController()
+    activePollController = controller
+    return executeFetch("poll", controller.signal)
+  }
+
+  async function runManualRefresh(): Promise<SnapshotFetchStepResult> {
+    if (stopped) return { kind: "terminal" }
+    return executeFetch("manual")
+  }
+
+  function handleVisibilityChange(): void {
+    if (stopped) return
+    if (isVisible()) {
+      void runPoll()
+    } else {
+      clearScheduledTimer()
+      activePollController?.abort()
+    }
+  }
+
+  function dispose(): void {
+    stopped = true
+    clearScheduledTimer()
+    activePollController?.abort()
+    activePollController = null
+  }
+
+  return {
+    start: runPoll,
+    runPoll,
+    runManualRefresh,
+    handleVisibilityChange,
+    dispose,
+    isStopped: () => stopped,
+    hasScheduledTimer: () => timerHandle !== null,
+  }
+}

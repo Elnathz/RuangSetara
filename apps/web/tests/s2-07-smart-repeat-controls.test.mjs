@@ -48,6 +48,7 @@ const {
 } = await import("../features/live/meetings-api.ts")
 const {
   DEFAULT_SNAPSHOT_POLL_MS,
+  createSnapshotPollCoordinator,
   generateClientRequestUuid,
   getRepeatStatusCopy,
   mergeServerRosterWithHands,
@@ -55,6 +56,9 @@ const {
   resolveRepeatSubmitGuard,
   resolveSnapshotPollOutcome,
 } = await import("../features/live/room-controls-helpers.ts")
+const { createMediaLifecycleGuard } = await import(
+  "../features/live/media-lifecycle-guard.ts"
+)
 
 function jsonResponse(body, status = 200, extraHeaders = {}) {
   return new Response(JSON.stringify(body), {
@@ -491,4 +495,240 @@ test("two-account Smart Repeat lifecycle (pending -> acknowledged -> closed), du
   )
   assert.equal(backoff.action, "backoff")
   assert.equal(backoff.nextDelayMs, 9000)
+})
+
+test("PR #35 review #1: pending getUserMedia and getDisplayMedia resolving after stopAllMedia/eject/unmount immediately stop all late tracks", async () => {
+  const guard = createMediaLifecycleGuard()
+
+  // Simulate prejoin camera+mic getUserMedia still pending when snapshot ejects user
+  const camToken = guard.beginCameraRequest()
+  assert.ok(camToken)
+  const screenToken = guard.beginScreenRequest()
+  assert.ok(screenToken)
+
+  // Ejection locks and invalidates all pending media requests before permissions resolve
+  guard.invalidateAll({ lock: true })
+  assert.equal(guard.isLockedOrDisposed(), true)
+  assert.equal(guard.beginCameraRequest(), null)
+  assert.equal(guard.beginScreenRequest(), null)
+
+  let camVideoStopped = 0
+  let camAudioStopped = 0
+  const lateCamStream = {
+    getTracks: () => [
+      { stop: () => { camVideoStopped += 1 } },
+      { stop: () => { camAudioStopped += 1 } },
+    ],
+  }
+
+  let screenVideoStopped = 0
+  const lateScreenStream = {
+    getTracks: () => [{ stop: () => { screenVideoStopped += 1 } }],
+  }
+
+  const camResult = guard.commitCameraStream(camToken, lateCamStream)
+  assert.equal(camResult.accepted, false)
+  assert.equal(camVideoStopped, 1)
+  assert.equal(camAudioStopped, 1)
+
+  const screenResult = guard.commitScreenStream(screenToken, lateScreenStream)
+  assert.equal(screenResult.accepted, false)
+  assert.equal(screenVideoStopped, 1)
+
+  // Also test unmount (dispose) while screen share is pending on a fresh guard
+  const guard2 = createMediaLifecycleGuard()
+  const screenToken2 = guard2.beginScreenRequest()
+  guard2.dispose()
+  let stoppedOnUnmount = 0
+  const lateScreen2 = {
+    getTracks: () => [{ stop: () => { stoppedOnUnmount += 1 } }],
+  }
+  assert.equal(guard2.commitScreenStream(screenToken2, lateScreen2).accepted, false)
+  assert.equal(stoppedOnUnmount, 1)
+})
+
+test("PR #35 review #2: snapshot poll coordinator keeps exactly one timer alive across both poll/manual-refresh completion orders and stops only on terminal state", async () => {
+  function makeSnapshotResult(speakerId) {
+    return {
+      ok: true,
+      status: 200,
+      requestId: "r-ok",
+      data: {
+        room_id: MEETING_ID,
+        context_id: "ipa_wujud",
+        bot_identity: null,
+        server_now: "2026-12-30T09:20:00Z",
+        room_epoch: 1,
+        speaker_epoch: 0,
+        last_seq: null,
+        active_speaker_id: speakerId,
+        status: "disrupted",
+        reason: "bot_error",
+        participants: [
+          { id: HOST_ID, display_name: "Pengajar", role: "host" },
+          { id: PARTICIPANT_ID, display_name: "Peserta A", role: "participant" },
+        ],
+        raised_hands: [
+          {
+            user_id: PARTICIPANT_ID,
+            display_name: "Peserta A",
+            raised: true,
+            updated_at: "2026-12-30T09:20:00Z",
+          },
+        ],
+        recent_segments: [],
+        repeat: { my_pending: null, host_queue: [] },
+      },
+    }
+  }
+
+  // Order A: Poll #1 starts -> Manual Refresh #2 resolves FIRST -> Stale Poll #1 resolves SECOND
+  {
+    const resolvers = []
+    const appliedSpeakers = []
+    const activeTimers = new Set()
+    let nextTimerId = 1
+
+    const coordinator = createSnapshotPollCoordinator({
+      baseIntervalMs: 4000,
+      fetcher: () => new Promise((resolve) => resolvers.push(resolve)),
+      onApply: (snap) => appliedSpeakers.push(snap.active_speaker_id),
+      onNotice: () => {},
+      onTerminal: () => {},
+      setTimer: (fn) => {
+        const id = nextTimerId++
+        activeTimers.add(id)
+        void fn
+        return id
+      },
+      clearTimer: (id) => {
+        activeTimers.delete(id)
+      },
+    })
+
+    const pollPromise = coordinator.runPoll()
+    const manualPromise = coordinator.runManualRefresh()
+    assert.equal(resolvers.length, 2)
+
+    // Manual refresh (#2) finishes first
+    resolvers[1](makeSnapshotResult(HOST_ID))
+    const manualRes = await manualPromise
+    assert.equal(manualRes.kind, "applied")
+    assert.equal(activeTimers.size, 1)
+
+    // Older poll (#1) finishes second -> stale, NOT terminal, single timer stays alive!
+    resolvers[0](makeSnapshotResult(PARTICIPANT_ID))
+    const pollRes = await pollPromise
+    assert.equal(pollRes.kind, "stale")
+    assert.deepEqual(appliedSpeakers, [HOST_ID])
+    assert.equal(activeTimers.size, 1)
+    assert.equal(coordinator.hasScheduledTimer(), true)
+    assert.equal(coordinator.isStopped(), false)
+    coordinator.dispose()
+  }
+
+  // Order B: Poll #1 starts -> Manual Refresh #2 starts -> Poll #1 resolves FIRST -> Manual Refresh #2 resolves SECOND
+  {
+    const resolvers = []
+    const appliedSpeakers = []
+    const activeTimers = new Set()
+    let nextTimerId = 1
+
+    const coordinator = createSnapshotPollCoordinator({
+      baseIntervalMs: 4000,
+      fetcher: () => new Promise((resolve) => resolvers.push(resolve)),
+      onApply: (snap) => appliedSpeakers.push(snap.active_speaker_id),
+      onNotice: () => {},
+      onTerminal: () => {},
+      setTimer: (fn) => {
+        const id = nextTimerId++
+        activeTimers.add(id)
+        void fn
+        return id
+      },
+      clearTimer: (id) => {
+        activeTimers.delete(id)
+      },
+    })
+
+    const pollPromise = coordinator.runPoll()
+    const manualPromise = coordinator.runManualRefresh()
+
+    // Poll #1 finishes first while manual #2 is still in flight -> stale, timer stays alive
+    resolvers[0](makeSnapshotResult(PARTICIPANT_ID))
+    const pollRes = await pollPromise
+    assert.equal(pollRes.kind, "stale")
+    assert.deepEqual(appliedSpeakers, [])
+    assert.equal(activeTimers.size, 1)
+
+    // Manual #2 finishes second -> applied, still exactly 1 timer scheduled
+    resolvers[1](makeSnapshotResult(HOST_ID))
+    const manualRes = await manualPromise
+    assert.equal(manualRes.kind, "applied")
+    assert.deepEqual(appliedSpeakers, [HOST_ID])
+    assert.equal(activeTimers.size, 1)
+
+    // Terminal ROOM_EJECTED stops coordinator and clears timers
+    const termPromise = coordinator.runManualRefresh()
+    resolvers[2]({
+      ok: false,
+      status: 403,
+      code: "ROOM_EJECTED",
+      message: "Dikeluarkan oleh host.",
+      retryable: false,
+      requestId: "r-term",
+    })
+    const termRes = await termPromise
+    assert.equal(termRes.kind, "terminal")
+    assert.equal(activeTimers.size, 0)
+    assert.equal(coordinator.isStopped(), true)
+  }
+})
+
+test("PR #35 review #3: getMeetingSnapshot preserves shared raised_hands from server so host sees participant hand-raise without pressing a button", async () => {
+  const snap = await getMeetingSnapshot(MEETING_ID, {
+    fetchImpl: async () =>
+      jsonResponse({
+        data: {
+          room_id: MEETING_ID,
+          context_id: "ipa_wujud",
+          bot_identity: null,
+          server_now: "2026-12-30T09:20:00Z",
+          room_epoch: 1,
+          speaker_epoch: 0,
+          last_seq: null,
+          active_speaker_id: HOST_ID,
+          status: "disrupted",
+          reason: "bot_error",
+          participants: [
+            { id: HOST_ID, display_name: "Pengajar", role: "host" },
+            { id: PARTICIPANT_ID, display_name: "Peserta A", role: "participant" },
+          ],
+          raised_hands: [
+            {
+              user_id: PARTICIPANT_ID,
+              display_name: "Peserta A",
+              raised: true,
+              updated_at: "2026-12-30T09:20:00Z",
+            },
+          ],
+          recent_segments: [],
+          repeat: { my_pending: null, host_queue: [] },
+        },
+        request_id: "r-snap-hands",
+      }),
+  })
+  assert.equal(snap.ok, true)
+  assert.equal(snap.data.raised_hands?.length, 1)
+
+  const hostRoster = mergeServerRosterWithHands({
+    participants: snap.data.participants,
+    raisedHands: snap.data.raised_hands ?? [],
+    selfUserId: HOST_ID,
+    activeSpeakerId: HOST_ID,
+    selfMicEnabled: true,
+    selfCameraEnabled: true,
+  })
+  assert.equal(hostRoster[0].handRaised, false)
+  assert.equal(hostRoster[1].handRaised, true)
 })
