@@ -41,6 +41,9 @@ jobs:
           test -z "$(git status --porcelain)"
           git checkout develop
           git merge --ff-only "$1"
+          if [ -x /usr/local/bin/ruangsetara-db-backup.sh ]; then
+            /usr/local/bin/ruangsetara-db-backup.sh
+          fi
           docker compose --env-file .env -f infrastructure/compose.yml config --quiet
           docker compose --env-file .env -f infrastructure/compose.yml up -d --build --wait
           docker compose --env-file .env -f infrastructure/compose.yml ps
