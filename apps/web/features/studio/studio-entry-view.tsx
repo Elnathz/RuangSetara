@@ -1,271 +1,677 @@
 "use client"
 
-import { useMemo, useState, type ChangeEvent } from "react"
+import Link from "next/link"
+import { useRouter } from "next/navigation"
+import { useEffect, useState, type FormEvent } from "react"
 import { AppShell } from "@/components/layout/app-shell"
 import {
   Alert,
   Button,
-  Card,
   Dialog,
   EmptyState,
+  ErrorState,
   InputField,
-  StatusBadge,
-  UploadIcon,
+  LoadingState,
+  TextareaField,
 } from "@/components/ui"
+import { getLearningContextMeta } from "@/features/live/contracts"
 import {
-  FIXTURE_STUDIO_ASSETS,
-  type FixtureStudioAsset,
-} from "@/features/fixtures/non-private-samples"
+  formatDurationHuman,
+  formatFileSizeMb,
+  type StudioAssetStatus,
+} from "./contracts"
+import {
+  buildStudioLoginRedirectHref,
+  deleteStudioAsset,
+  formatStudioDateLabel,
+  getStudioDisplayStatusMeta,
+  listStudioAssets,
+  patchStudioAsset,
+  retryStudioAsset,
+  validateStudioMetadataInput,
+  type ServerStudioAssetListItem,
+} from "./studio-api"
 
-const MAX_UPLOAD_BYTES = 150_000_000
-const ALLOWED_EXTENSIONS = ["mp4", "mp3", "wav"] as const
+type CollectionStatusFilter =
+  | "all"
+  | "ready"
+  | "processing"
+  | "queued"
+  | "failed"
 
-type StatusFilter = "Semua" | FixtureStudioAsset["status"]
+const FILTER_OPTIONS: ReadonlyArray<{
+  id: CollectionStatusFilter
+  label: string
+}> = [
+  { id: "all", label: "Semua" },
+  { id: "ready", label: "Siap diputar" },
+  { id: "processing", label: "Diproses" },
+  { id: "queued", label: "Menunggu" },
+  { id: "failed", label: "Gagal" },
+]
 
 export function StudioEntryView() {
-  const [assets, setAssets] = useState<FixtureStudioAsset[]>(FIXTURE_STUDIO_ASSETS)
+  const router = useRouter()
+
   const [query, setQuery] = useState("")
-  const [statusFilter, setStatusFilter] = useState<StatusFilter>("Semua")
-  const [fileFeedback, setFileFeedback] = useState<{
-    tone: "success" | "error"
+  const [debouncedQuery, setDebouncedQuery] = useState("")
+  const [filter, setFilter] = useState<CollectionStatusFilter>("all")
+  const [reloadNonce, setReloadNonce] = useState(0)
+
+  const [assets, setAssets] = useState<ServerStudioAssetListItem[]>([])
+  const [loadError, setLoadError] = useState<string | null>(null)
+  const [loadedKey, setLoadedKey] = useState<string | null>(null)
+
+  // Edit metadata dialog (PATCH /api/v1/studio/assets/[id])
+  const [editTarget, setEditTarget] = useState<ServerStudioAssetListItem | null>(
+    null
+  )
+  const [editTitle, setEditTitle] = useState("")
+  const [editTopic, setEditTopic] = useState("")
+  const [editDescription, setEditDescription] = useState("")
+  const [editError, setEditError] = useState<string | null>(null)
+  const [editSaving, setEditSaving] = useState(false)
+
+  // Delete confirmation dialog (DELETE /api/v1/studio/assets/[id])
+  const [deleteTarget, setDeleteTarget] =
+    useState<ServerStudioAssetListItem | null>(null)
+  const [deleting, setDeleting] = useState(false)
+  const [deleteError, setDeleteError] = useState<string | null>(null)
+
+  // Retry busy tracking
+  const [retryingId, setRetryingId] = useState<string | null>(null)
+
+  const [actionNotice, setActionNotice] = useState<{
+    tone: "info" | "success" | "warning" | "error"
     title: string
     description: string
   } | null>(null)
-  const [deleteTarget, setDeleteTarget] = useState<FixtureStudioAsset | null>(null)
 
-  const filteredAssets = useMemo(() => {
-    const q = query.trim().toLowerCase()
-    return assets.filter((asset) => {
-      const matchStatus = statusFilter === "Semua" || asset.status === statusFilter
-      const matchQuery =
-        !q ||
-        asset.title.toLowerCase().includes(q) ||
-        asset.topic.toLowerCase().includes(q)
-      return matchStatus && matchQuery
+  // Debounce search input without synchronous setState in effect
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      setDebouncedQuery(query.trim())
+    }, 250)
+    return () => window.clearTimeout(timer)
+  }, [query])
+
+  const requestKey = `${filter}|${debouncedQuery}|${reloadNonce}`
+  const isInitialLoading = loadedKey === null && !loadError
+  const isRefreshing = loadedKey !== null && loadedKey !== requestKey
+
+  useEffect(() => {
+    const controller = new AbortController()
+    const apiStatus: StudioAssetStatus | "" = filter === "all" ? "" : filter
+
+    void listStudioAssets(
+      { search: debouncedQuery, status: apiStatus },
+      { signal: controller.signal }
+    ).then((res) => {
+      if (controller.signal.aborted || (!res.ok && res.code === "ABORTED")) {
+        return
+      }
+      if (!res.ok) {
+        if (res.status === 401 || res.code === "AUTH_REQUIRED") {
+          router.replace(buildStudioLoginRedirectHref("/studio"))
+          return
+        }
+        setLoadError(res.message)
+        setLoadedKey(requestKey)
+        return
+      }
+      setAssets(res.data)
+      setLoadError(null)
+      setLoadedKey(requestKey)
     })
-  }, [assets, query, statusFilter])
 
-  function handleFileChange(event: ChangeEvent<HTMLInputElement>) {
-    const file = event.target.files?.[0]
-    if (!file) {
-      setFileFeedback(null)
+    return () => {
+      controller.abort()
+    }
+  }, [debouncedQuery, filter, reloadNonce, requestKey, router])
+
+  function handleRetryLoad() {
+    setLoadError(null)
+    setReloadNonce((prev) => prev + 1)
+  }
+
+  function openEditDialog(asset: ServerStudioAssetListItem) {
+    setEditTarget(asset)
+    setEditTitle(asset.title)
+    setEditTopic(asset.topic ?? "")
+    setEditDescription(asset.description ?? "")
+    setEditError(null)
+  }
+
+  async function handleSaveEdit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    if (!editTarget) return
+    setEditError(null)
+
+    const validated = validateStudioMetadataInput({
+      title: editTitle,
+      topic: editTopic,
+      description: editDescription,
+    })
+    if (!validated.ok) {
+      setEditError(validated.message)
       return
     }
 
-    const ext = file.name.split(".").pop()?.toLowerCase() ?? ""
-    if (!ALLOWED_EXTENSIONS.includes(ext as (typeof ALLOWED_EXTENSIONS)[number])) {
-      setFileFeedback({
-        tone: "error",
-        title: "Format file belum didukung",
-        description: `File "${file.name}" tidak berformat MP4, MP3, atau WAV. Pilih file lain yang memiliki ucapan berbahasa Indonesia.`,
-      })
+    setEditSaving(true)
+    const res = await patchStudioAsset(editTarget.asset_id, validated.data)
+    setEditSaving(false)
+
+    if (!res.ok) {
+      if (res.status === 401 || res.code === "AUTH_REQUIRED") {
+        router.replace(buildStudioLoginRedirectHref("/studio"))
+        return
+      }
+      setEditError(res.message)
       return
     }
 
-    if (file.size > MAX_UPLOAD_BYTES) {
-      const sizeMb = (file.size / 1_000_000).toFixed(1)
-      setFileFeedback({
-        tone: "error",
-        title: "Ukuran file melebihi batas 150 MB",
-        description: `Ukuran file terpilih ${sizeMb} MB. Potong atau perkecil materi hingga maksimal 150 MB dan 10 menit sebelum diunggah.`,
-      })
-      return
-    }
-
-    const sizeMb = Math.max(0.1, file.size / 1_000_000).toFixed(1)
-    setFileFeedback({
+    setAssets((prev) =>
+      prev.map((item) =>
+        item.asset_id === editTarget.asset_id
+          ? {
+              ...item,
+              title: res.data.title,
+              topic: res.data.topic,
+              description: res.data.description,
+              updated_at: res.data.updated_at,
+            }
+          : item
+      )
+    )
+    setActionNotice({
       tone: "success",
-      title: `File "${file.name}" lolos pemeriksaan awal (${sizeMb} MB)`,
-      description:
-        "Alur pengiriman file ke server, validasi durasi 10 menit, dan antrean penerjemahan Studio disambungkan pada WBS S2-05 dan S2-08.",
+      title: "Informasi materi diperbarui",
+      description: `Perubahan untuk "${res.data.title}" berhasil disimpan.`,
+    })
+    setEditTarget(null)
+  }
+
+  async function handleConfirmDelete() {
+    if (!deleteTarget) return
+    setDeleting(true)
+    setDeleteError(null)
+
+    const res = await deleteStudioAsset(deleteTarget.asset_id)
+    setDeleting(false)
+
+    if (!res.ok) {
+      if (res.status === 401 || res.code === "AUTH_REQUIRED") {
+        router.replace(buildStudioLoginRedirectHref("/studio"))
+        return
+      }
+      setDeleteError(res.message)
+      return
+    }
+
+    const deletedTitle = deleteTarget.title
+    setAssets((prev) =>
+      prev.map((item) =>
+        item.asset_id === deleteTarget.asset_id
+          ? { ...item, status: res.data.status, can_retry: false }
+          : item
+      )
+    )
+    setDeleteTarget(null)
+    setActionNotice({
+      tone: "info",
+      title: "Penghapusan materi dijadwalkan",
+      description: `"${deletedTitle}" ditandai sedang dihapus dari koleksi pribadi Anda.`,
     })
   }
 
-  function handleConfirmDelete() {
-    if (!deleteTarget) return
-    setAssets((prev) => prev.filter((item) => item.id !== deleteTarget.id))
-    setDeleteTarget(null)
+  async function handleRetryAsset(asset: ServerStudioAssetListItem) {
+    if (!asset.can_retry || retryingId) return
+    setActionNotice(null)
+    setRetryingId(asset.asset_id)
+    const res = await retryStudioAsset(asset.asset_id)
+    setRetryingId(null)
+
+    if (!res.ok) {
+      if (res.status === 401 || res.code === "AUTH_REQUIRED") {
+        router.replace(buildStudioLoginRedirectHref("/studio"))
+        return
+      }
+      setActionNotice({
+        tone: "error",
+        title: "Belum dapat memulai proses ulang",
+        description:
+          res.status === 404
+            ? "Endpoint proses ulang Studio belum tersedia pada server ini."
+            : res.message,
+      })
+      return
+    }
+
+    setAssets((prev) =>
+      prev.map((item) =>
+        item.asset_id === asset.asset_id
+          ? { ...item, status: res.data.status, can_retry: false }
+          : item
+      )
+    )
+    setActionNotice({
+      tone: "success",
+      title: "Pemrosesan ulang dijadwalkan",
+      description: `"${asset.title}" kembali masuk antrean pemrosesan Studio.`,
+    })
   }
+
+  const hasActiveFilter = filter !== "all" || debouncedQuery.length > 0
 
   return (
     <AppShell
-      title="RuangSetara Studio"
-      subtitle="Olah video atau audio berbahasa Indonesia menjadi materi dengan subtitle dan avatar BISINDO."
+      title="Koleksi Materi Pribadi"
+      breadcrumb="Studio / Koleksi Pribadi"
+      hidePageHeader
+      activeNav="/studio"
+      actions={
+        <Link
+          href="/studio/upload"
+          className="inline-flex min-h-10 items-center gap-2 rounded-full bg-[#9312aa] px-4 text-[12px] font-semibold text-white shadow-[0_2px_4px_0_rgba(147,18,170,0.08),0_6px_16px_-2px_rgba(147,18,170,0.16)] transition-colors hover:bg-[#7b0e8f]"
+        >
+          {/* eslint-disable-next-line @next/next/no-img-element */}
+          <img
+            src="/images/app/icon-plus.svg"
+            alt=""
+            aria-hidden="true"
+            width={16}
+            height={16}
+            className="h-4 w-4 shrink-0"
+          />
+          <span>Olah materi baru</span>
+        </Link>
+      }
     >
-      <div className="space-y-6 sm:space-y-8">
-        <Alert
-          tone="info"
-          title="Rangka halaman Studio (WBS S1-15)"
-          description="Daftar materi di bawah adalah contoh non-pribadi. Pengunggahan nyata ke server, antrean proses, dan pemutar sinkron akan dilengkapi pada WBS S2-08 dan S2-13."
-        />
-
-        {/* Upload check card */}
-        <Card padding="lg" radius="large" className="grid gap-6 lg:grid-cols-12">
-          <div className="space-y-3 lg:col-span-7">
-            <h2 className="font-display text-2xl font-semibold text-[#333333]">
-              Pilih file video atau audio
-            </h2>
-            <p className="text-sm leading-relaxed text-[#595959]">
-              Pastikan Anda memiliki hak atau izin untuk memproses materi. File disimpan pribadi secara bawaan dan tidak dibagikan otomatis.
+      <div className="space-y-6">
+        {/* Header matching Figma 497:1189 */}
+        <header className="flex flex-wrap items-start justify-between gap-4">
+          <div className="space-y-1">
+            <h1 className="text-[26px] font-bold tracking-[-0.015em] text-[#1e1e24] sm:text-[28px]">
+              Koleksi Materi Pribadi
+            </h1>
+            <p className="text-[13px] leading-relaxed text-[#6b6b76]">
+              Semua video dan audio tersimpan pribadi. Hanya akun Anda yang dapat membukanya.
             </p>
-
-            <div className="relative space-y-2">
-              <input
-                id="studio-file-check"
-                type="file"
-                accept=".mp4,.mp3,.wav,video/mp4,audio/mpeg,audio/wav"
-                onChange={handleFileChange}
-                className="peer sr-only"
-              />
-              <label
-                htmlFor="studio-file-check"
-                className="flex min-h-28 flex-col items-center justify-center gap-2 rounded-2xl border-2 border-dashed border-[#d69be2] bg-[#fdf4ff] px-4 py-6 text-center transition-colors hover:bg-[#f8d3ff] peer-focus-visible:border-[#9317a8] peer-focus-visible:bg-[#f8d3ff] peer-focus-visible:outline peer-focus-visible:outline-3 peer-focus-visible:outline-offset-2 peer-focus-visible:outline-[#9317a8]"
-              >
-                <UploadIcon className="h-6 w-6 text-[#9317a8]" />
-                <span className="text-sm font-semibold text-[#333333]">
-                  Pilih file MP4, MP3, atau WAV dari perangkat
-                </span>
-                <span className="text-xs text-[#595959]">
-                  Maksimal 150 MB dan durasi 10 menit per file
-                </span>
-              </label>
-            </div>
-
-            {fileFeedback ? (
-              <Alert
-                tone={fileFeedback.tone}
-                title={fileFeedback.title}
-                description={fileFeedback.description}
-              />
-            ) : null}
           </div>
 
-          <div className="space-y-3 rounded-2xl bg-[#f9f7fa] p-5 lg:col-span-5">
-            <h3 className="text-sm font-semibold text-[#333333]">
-              Ketentuan pengolahan Studio P0
-            </h3>
-            <ul className="space-y-2 text-xs leading-relaxed text-[#595959]">
-              <li>Format yang didukung: video MP4 serta audio MP3 dan WAV berbahasa Indonesia.</li>
-              <li>Batas per file: 150 MB dan durasi maksimal 10 menit.</li>
-              <li>Satu pekerjaan aktif per akun; pekerjaan lain menunggu giliran.</li>
-              <li>Bagian ucapan tanpa padanan isyarat tetap ditampilkan sebagai subtitle dengan avatar pada posisi netral.</li>
-            </ul>
-          </div>
-        </Card>
+          <span className="inline-flex items-center rounded-full bg-[#fdfb95] px-3.5 py-1.5 text-[11px] font-semibold text-[#4a4300]">
+            Batas: 150 MB / 10 menit per file
+          </span>
+        </header>
 
-        {/* Private collection preview */}
-        <section aria-label="Koleksi Studio pribadi" className="space-y-4">
-          <div className="flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between">
-            <div className="sm:w-80">
-              <InputField
-                id="studio-search"
-                label="Cari materi di koleksi pribadi"
-                placeholder="Cari berdasarkan judul atau topik..."
-                value={query}
-                onChange={(event) => setQuery(event.target.value)}
-              />
-            </div>
+        {actionNotice ? (
+          <Alert
+            tone={actionNotice.tone}
+            title={actionNotice.title}
+            description={actionNotice.description}
+          />
+        ) : null}
 
-            <div className="flex flex-wrap gap-2" role="group" aria-label="Filter status materi">
-              {(["Semua", "Siap diputar", "Sedang diproses", "Gagal"] as const).map(
-                (status) => {
-                  const active = statusFilter === status
-                  return (
-                    <button
-                      key={status}
-                      type="button"
-                      aria-pressed={active}
-                      onClick={() => setStatusFilter(status)}
-                      className={[
-                        "min-h-11 rounded-full border px-4 text-xs font-semibold transition-colors",
-                        active
-                          ? "border-[#9317a8] bg-[#9317a8] text-white"
-                          : "border-[#c7c7c7] bg-white text-[#333333] hover:bg-[#fdf4ff]",
-                      ].join(" ")}
-                    >
-                      {status}
-                    </button>
-                  )
-                }
-              )}
-            </div>
+        {/* Search & Filter Row matching Figma 497:1195 */}
+        <section
+          aria-label="Cari dan saring koleksi materi"
+          className="flex flex-col gap-3 md:flex-row md:items-center"
+        >
+          <div className="min-w-0 flex-1">
+            <label htmlFor="studio-collection-search" className="sr-only">
+              Cari judul materi atau topik
+            </label>
+            <input
+              id="studio-collection-search"
+              type="search"
+              value={query}
+              onChange={(event) => setQuery(event.target.value)}
+              placeholder="Cari judul materi atau topik..."
+              className="min-h-11 w-full rounded-full border border-transparent bg-white px-4 text-[13px] text-[#1e1e24] placeholder:text-[#6b6b76] shadow-[0_2px_6px_rgba(36,18,54,0.04)] transition-colors focus:border-[#9312aa] focus-visible:outline-[3px] focus-visible:outline-offset-2 focus-visible:outline-[#9312aa]"
+            />
           </div>
 
-          {filteredAssets.length === 0 ? (
+          <div
+            role="group"
+            aria-label="Filter status materi Studio"
+            className="flex flex-wrap items-center gap-2"
+          >
+            {FILTER_OPTIONS.map((option) => {
+              const active = filter === option.id
+              return (
+                <button
+                  key={option.id}
+                  type="button"
+                  aria-pressed={active}
+                  onClick={() => setFilter(option.id)}
+                  className={[
+                    "min-h-11 rounded-full px-3.5 text-[12px] font-semibold transition-colors",
+                    active
+                      ? "bg-[#f8dcff] text-[#6f0d82]"
+                      : "bg-white text-[#52525b] hover:bg-[#fdf4ff] hover:text-[#1e1e24]",
+                  ].join(" ")}
+                >
+                  {option.label}
+                </button>
+              )
+            })}
+          </div>
+        </section>
+
+        {isRefreshing ? (
+          <p role="status" className="text-[12px] font-medium text-[#6b6b76]">
+            Memperbarui daftar koleksi Studio...
+          </p>
+        ) : null}
+
+        {/* Collection Grid matching Figma 497:1206 / 497:1207 */}
+        {isInitialLoading ? (
+          <LoadingState label="Memuat koleksi materi Studio..." rows={4} />
+        ) : loadError ? (
+          <ErrorState
+            title="Gagal memuat koleksi Studio"
+            description={loadError}
+            onRetry={handleRetryLoad}
+          />
+        ) : assets.length === 0 ? (
+          hasActiveFilter ? (
             <EmptyState
               title="Tidak ada materi yang cocok"
-              description="Ubah kata kunci pencarian atau pilih filter status lain untuk melihat koleksi Studio Anda."
+              description="Ubah kata kunci pencarian atau pilih filter status lain untuk melihat koleksi materi Anda."
               action={
                 <Button
                   variant="outline"
                   size="sm"
                   onClick={() => {
                     setQuery("")
-                    setStatusFilter("Semua")
+                    setDebouncedQuery("")
+                    setFilter("all")
                   }}
                 >
-                  Atur ulang pencarian
+                  Atur ulang filter
                 </Button>
               }
             />
           ) : (
-            <div className="space-y-3">
-              {filteredAssets.map((asset) => (
-                <Card
-                  key={asset.id}
-                  padding="md"
-                  className="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between"
+            <EmptyState
+              title="Koleksi Studio Anda masih kosong"
+              description="Unggah video MP4 atau audio MP3/WAV berbahasa Indonesia (maks. 150 MB dan 10 menit) untuk membuat subtitle dan visual BISINDO."
+              action={
+                <Link
+                  href="/studio/upload"
+                  className="inline-flex min-h-11 items-center justify-center rounded-full bg-[#9312aa] px-5 text-[13px] font-semibold text-white transition-colors hover:bg-[#7b0e8f]"
                 >
-                  <div className="min-w-0 space-y-1.5">
-                    <div className="flex flex-wrap items-center gap-2">
-                      <h3 className="text-sm font-semibold text-[#333333]">{asset.title}</h3>
-                      <StatusBadge tone={asset.statusTone} label={asset.status} />
+                  Olah materi pertama
+                </Link>
+              }
+            />
+          )
+        ) : (
+          <div className="grid gap-5 md:grid-cols-2">
+            {assets.map((asset) => {
+              const statusMeta = getStudioDisplayStatusMeta(asset.status)
+              const contextMeta = getLearningContextMeta(asset.context_id)
+              const mediaKind = asset.source_format === "MP4" ? "VIDEO" : "AUDIO"
+              const isDeleting = asset.status === "deleting"
+              const durationText =
+                typeof asset.duration_ms === "number" && asset.duration_ms > 0
+                  ? formatDurationHuman(asset.duration_ms / 1000)
+                  : null
+
+              return (
+                <article
+                  key={asset.asset_id}
+                  className="flex min-w-0 flex-col justify-between gap-3.5 rounded-[20px] bg-white p-5 shadow-[0_8px_18px_-3px_rgba(36,18,54,0.05),0_2px_4px_0_rgba(36,18,54,0.03)]"
+                >
+                  <div className="space-y-3.5">
+                    {/* Thumbnail card matching Figma Thumb */}
+                    <div
+                      className={`flex h-[120px] flex-col justify-between rounded-[14px] px-3.5 py-3 ${statusMeta.thumbBgClass}`}
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span className="inline-flex items-center rounded-full bg-white px-2.5 py-1 text-[10px] font-semibold tracking-[0.03em] text-[#1e1e24]">
+                          {mediaKind} · {asset.source_format}
+                        </span>
+                        <span
+                          className={`inline-flex items-center rounded-full px-2.5 py-1 text-[10px] font-semibold ${statusMeta.badgeClass}`}
+                        >
+                          {statusMeta.label}
+                        </span>
+                      </div>
+
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="inline-flex items-center rounded-full bg-white/90 px-2.5 py-0.5 text-[10px] font-semibold text-[#6f0d82]">
+                          Konteks: {contextMeta.shortLabel}
+                        </span>
+                        {asset.topic ? (
+                          <span className="truncate rounded-full bg-white/90 px-2.5 py-0.5 text-[10px] font-semibold text-[#52525b]">
+                            {asset.topic}
+                          </span>
+                        ) : null}
+                      </div>
                     </div>
-                    <p className="text-xs text-[#595959]">
-                      {asset.format} · Durasi {asset.durationLabel} · Topik: {asset.topic}
-                    </p>
-                    <p className="text-xs text-[#595959]">{asset.note}</p>
+
+                    {/* Metadata */}
+                    <div className="min-w-0 space-y-1">
+                      <h2 className="truncate text-[15px] font-bold text-[#1e1e24]">
+                        {asset.title}
+                      </h2>
+                      <p className="truncate text-[12px] text-[#6b6b76]">
+                        {durationText ? `${durationText} · ` : ""}
+                        {formatFileSizeMb(asset.bytes)} ·{" "}
+                        {formatStudioDateLabel(asset.created_at)}
+                      </p>
+                      {asset.description ? (
+                        <p className="line-clamp-2 text-[12px] leading-relaxed text-[#52525b]">
+                          {asset.description}
+                        </p>
+                      ) : null}
+                    </div>
                   </div>
 
-                  <div className="flex shrink-0 flex-wrap gap-2">
-                    <Button
-                      variant="outline"
-                      size="sm"
-                      onClick={() => setDeleteTarget(asset)}
-                    >
-                      Hapus contoh
-                    </Button>
+                  {/* Card Actions (P0 functional controls only) */}
+                  <div className="flex flex-wrap items-center gap-2 pt-0.5">
+                    {isDeleting ? (
+                      <span className="inline-flex min-h-11 flex-1 items-center justify-center rounded-full bg-[#f4f1f8] px-5 text-[12px] font-semibold text-[#52525b]">
+                        Sedang dihapus...
+                      </span>
+                    ) : asset.status === "ready" ? (
+                      <Link
+                        href={`/studio/${encodeURIComponent(asset.asset_id)}`}
+                        className="inline-flex min-h-11 flex-1 items-center justify-center rounded-full bg-[#9312aa] px-5 text-[12px] font-semibold text-white shadow-[0_2px_4px_0_rgba(147,18,170,0.08),0_6px_16px_-2px_rgba(147,18,170,0.16)] transition-colors hover:bg-[#7b0e8f]"
+                      >
+                        Putar materi
+                      </Link>
+                    ) : asset.status === "failed" ? (
+                      asset.can_retry ? (
+                        <button
+                          type="button"
+                          disabled={retryingId === asset.asset_id}
+                          onClick={() => void handleRetryAsset(asset)}
+                          className="inline-flex min-h-11 flex-1 items-center justify-center rounded-full border border-[#9312aa] bg-white px-5 text-[12px] font-semibold text-[#9312aa] transition-colors hover:bg-[#fdf4ff] disabled:opacity-60"
+                        >
+                          {retryingId === asset.asset_id
+                            ? "Menjadwalkan..."
+                            : "Coba lagi"}
+                        </button>
+                      ) : (
+                        <Link
+                          href={`/studio/${encodeURIComponent(asset.asset_id)}`}
+                          className="inline-flex min-h-11 flex-1 items-center justify-center rounded-full border border-[#e3dce7] bg-white px-5 text-[12px] font-semibold text-[#9312aa] transition-colors hover:bg-[#fdf4ff]"
+                        >
+                          Lihat detail gagal
+                        </Link>
+                      )
+                    ) : (
+                      <Link
+                        href={`/studio/${encodeURIComponent(asset.asset_id)}`}
+                        className="inline-flex min-h-11 flex-1 items-center justify-center rounded-full bg-[#f8dcff] px-5 text-[12px] font-semibold text-[#6f0d82] transition-colors hover:bg-[#f2c6ff]"
+                      >
+                        Lihat status
+                      </Link>
+                    )}
+
+                    {!isDeleting ? (
+                      <>
+                        <button
+                          type="button"
+                          onClick={() => openEditDialog(asset)}
+                          className="inline-flex min-h-11 shrink-0 items-center justify-center rounded-full border border-[#e3dce7] bg-white px-4 text-[12px] font-semibold text-[#1e1e24] transition-colors hover:bg-[#fdf4ff]"
+                        >
+                          Ubah
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setDeleteError(null)
+                            setDeleteTarget(asset)
+                          }}
+                          className="inline-flex min-h-11 shrink-0 items-center justify-center rounded-full border border-[#e3dce7] bg-white px-4 text-[12px] font-semibold text-[#1e1e24] transition-colors hover:border-[#fca5a5] hover:bg-[#fee2e2] hover:text-[#b91c1c]"
+                        >
+                          Hapus
+                        </button>
+                      </>
+                    ) : null}
                   </div>
-                </Card>
-              ))}
-            </div>
-          )}
-        </section>
+                </article>
+              )
+            })}
+          </div>
+        )}
       </div>
 
+      {/* Edit Metadata Dialog (PATCH /api/v1/studio/assets/[id]) */}
       <Dialog
-        open={Boolean(deleteTarget)}
-        onClose={() => setDeleteTarget(null)}
-        title="Hapus materi dari daftar pratinjau?"
-        description={
-          deleteTarget
-            ? `Materi "${deleteTarget.title}" akan dihapus dari daftar contoh lokal ini.`
-            : undefined
-        }
+        open={Boolean(editTarget)}
+        onClose={() => {
+          if (!editSaving) setEditTarget(null)
+        }}
+        title="Ubah informasi materi"
+        description="Anda dapat memperbarui judul, topik, dan deskripsi materi. Konteks materi BISINDO tetap terkunci."
         footer={
           <>
-            <Button variant="ghost" size="sm" onClick={() => setDeleteTarget(null)}>
+            <Button
+              variant="ghost"
+              size="sm"
+              disabled={editSaving}
+              onClick={() => setEditTarget(null)}
+            >
               Batal
             </Button>
-            <Button variant="danger" size="sm" onClick={handleConfirmDelete}>
-              Hapus materi
+            <Button
+              type="submit"
+              form="form-edit-studio-asset"
+              variant="primary"
+              size="sm"
+              disabled={editSaving}
+            >
+              {editSaving ? "Menyimpan..." : "Simpan perubahan"}
             </Button>
           </>
         }
       >
-        <p className="text-sm leading-relaxed text-[#595959]">
-          Pada versi terintegrasi, penghapusan materi oleh pemilik akan membatalkan pekerjaan terkait serta membersihkan file sumber, subtitle, dan data gerakan.
-        </p>
+        <form
+          id="form-edit-studio-asset"
+          onSubmit={(event) => void handleSaveEdit(event)}
+          noValidate
+          className="space-y-4"
+        >
+          {editError ? (
+            <Alert
+              tone="error"
+              title="Gagal memperbarui materi"
+              description={editError}
+            />
+          ) : null}
+
+          {editTarget ? (
+            <p className="rounded-xl bg-[#fdf4ff] px-3.5 py-2 text-xs font-semibold text-[#6f0d82]">
+              Konteks terkunci:{" "}
+              {getLearningContextMeta(editTarget.context_id).label}
+            </p>
+          ) : null}
+
+          <InputField
+            id="studio-edit-title"
+            label="Judul materi"
+            required
+            maxLength={120}
+            value={editTitle}
+            onChange={(event) => {
+              setEditTitle(event.target.value)
+              if (editError) setEditError(null)
+            }}
+          />
+
+          <InputField
+            id="studio-edit-topic"
+            label="Topik (opsional)"
+            maxLength={100}
+            value={editTopic}
+            onChange={(event) => {
+              setEditTopic(event.target.value)
+              if (editError) setEditError(null)
+            }}
+          />
+
+          <TextareaField
+            id="studio-edit-description"
+            label="Deskripsi singkat (opsional)"
+            rows={3}
+            maxLength={500}
+            value={editDescription}
+            onChange={(event) => {
+              setEditDescription(event.target.value)
+              if (editError) setEditError(null)
+            }}
+          />
+        </form>
+      </Dialog>
+
+      {/* Delete Confirmation Dialog (DELETE /api/v1/studio/assets/[id]) */}
+      <Dialog
+        open={Boolean(deleteTarget)}
+        onClose={() => {
+          if (!deleting) setDeleteTarget(null)
+        }}
+        title="Hapus materi dari koleksi?"
+        description={
+          deleteTarget
+            ? `Materi "${deleteTarget.title}" akan ditandai untuk dihapus secara permanen dari koleksi pribadi Anda.`
+            : undefined
+        }
+        footer={
+          <>
+            <Button
+              variant="ghost"
+              size="sm"
+              disabled={deleting}
+              onClick={() => setDeleteTarget(null)}
+            >
+              Batal
+            </Button>
+            <Button
+              variant="danger"
+              size="sm"
+              disabled={deleting}
+              onClick={() => void handleConfirmDelete()}
+            >
+              {deleting ? "Menghapus..." : "Hapus materi"}
+            </Button>
+          </>
+        }
+      >
+        {deleteError ? (
+          <Alert
+            tone="error"
+            title="Gagal menghapus materi"
+            description={deleteError}
+          />
+        ) : (
+          <p className="text-sm leading-relaxed text-[#6b6b76]">
+            Penghapusan oleh pemilik akan membatalkan pekerjaan terkait yang belum selesai dan membersihkan berkas sumber, subtitle, serta manifest gerakan.
+          </p>
+        )}
       </Dialog>
     </AppShell>
   )
