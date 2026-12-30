@@ -10,6 +10,7 @@ import pytest
 from livekit import rtc
 
 from live.session import bot_session
+from stt import local
 from translation.resolver import Clip, Rule
 
 ROOM, USER = UUID(int=1), UUID(int=2)
@@ -71,6 +72,31 @@ def setup(monkeypatch):
         library_version="lib",
     )
     return room, params
+
+
+def test_only_bot_uses_stricter_vad_with_fresh_state_per_microphone(setup, monkeypatch):
+    _, params = setup
+    make_vad = local.webrtcvad.Vad
+    modes = []
+
+    def record_mode(mode):
+        modes.append(mode)
+        return make_vad(mode)
+
+    monkeypatch.setattr(local.webrtcvad, "Vad", record_mode)
+
+    async def scenario():
+        async with bot_session(**params) as session:
+            first = session.bridge.new_vad()
+            second = session.bridge.new_vad()
+            assert first is not second
+            assert not first(bytes(640)) and not second(bytes(640))
+            with pytest.raises(ValueError):
+                first(bytes(639))
+        assert not local.new_vad()(bytes(640))
+        assert modes == [2, 2, 1]
+
+    asyncio.run(scenario())
 
 
 @pytest.mark.parametrize("context", CONTEXTS)

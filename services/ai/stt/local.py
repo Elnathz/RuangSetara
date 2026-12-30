@@ -34,9 +34,9 @@ WEIGHTS = WHISPER / "ggml-base-id-q8_0.bin"
 RATE = 16000
 
 
-def new_vad() -> Callable[[bytes], bool]:
+def new_vad(*, mode: int = 1) -> Callable[[bytes], bool]:
     """Keep WebRTC history local to the subscribed speaker."""
-    detector = webrtcvad.Vad(1)
+    detector = webrtcvad.Vad(mode)
 
     def detect(pcm: bytes) -> bool:
         if len(pcm) != FRAME_BYTES:
@@ -172,7 +172,7 @@ def wav_frames(path: Path) -> Iterator[bytes]:
 
 
 async def replay(path: Path) -> int:
-    """Feed a WAV through the same detector and segmenter as the Live worker."""
+    """Replay a WAV with the default offline detector and segmenter."""
     audio = LiveSegmenter()
     audio.select("local")
     detect = new_vad()
