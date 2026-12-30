@@ -264,6 +264,20 @@ export class SmartRepeatStore {
     }
   }
 
+  clearUser(roomId: string, userId: string): void {
+    const normalizedRoomId = normalizeId(roomId)
+    const normalizedUserId = normalizeId(userId)
+    const bucket = this.rooms.get(normalizedRoomId)
+    if (!bucket) return
+    bucket.requests = bucket.requests.filter(
+      (item) => item.requester_id !== normalizedUserId
+    )
+    bucket.lastCreatedByUser.delete(normalizedUserId)
+    if (bucket.requests.length === 0 && bucket.lastCreatedByUser.size === 0) {
+      this.rooms.delete(normalizedRoomId)
+    }
+  }
+
   clearRoom(roomId: string): void {
     this.rooms.delete(normalizeId(roomId))
   }

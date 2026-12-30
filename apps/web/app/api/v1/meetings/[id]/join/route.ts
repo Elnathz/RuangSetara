@@ -10,6 +10,7 @@ import {
   getLiveKitConfig,
 } from "@/lib/server/livekit"
 import { isValidUuid } from "@/lib/server/meeting-validation"
+import { mutationRateLimiter } from "@/lib/server/rate-limit"
 import {
   SupabaseConfigError,
   createSupabaseServerClient,
@@ -58,6 +59,20 @@ export async function POST(
         "AUTH_REQUIRED",
         "Silakan masuk untuk bergabung ke pertemuan.",
         { status: 401, requestId }
+      )
+    }
+
+    const rateCheck = mutationRateLimiter.check(`meetings_join:${user.id}`)
+    if (!rateCheck.allowed) {
+      return apiError(
+        "RATE_LIMITED",
+        "Terlalu banyak permintaan. Silakan tunggu sebentar.",
+        {
+          status: 429,
+          retryable: true,
+          requestId,
+          headers: { "Retry-After": String(rateCheck.retryAfterSeconds) },
+        }
       )
     }
 

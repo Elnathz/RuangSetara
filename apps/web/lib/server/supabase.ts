@@ -1,5 +1,5 @@
 import { createServerClient } from "@supabase/ssr"
-import type { SupabaseClient, User } from "@supabase/supabase-js"
+import { createClient, type SupabaseClient, type User } from "@supabase/supabase-js"
 import { cookies } from "next/headers"
 
 export class SupabaseConfigError extends Error {
@@ -36,6 +36,29 @@ function getSupabasePublicEnv(): { url: string; key: string } {
   }
 
   return { url, key }
+}
+
+function getSupabaseAdminEnv(): { url: string; secretKey: string } {
+  const url = process.env.SUPABASE_URL?.trim()
+  const secretKey = process.env.SUPABASE_SECRET_KEY?.trim()
+
+  if (!url || !secretKey) {
+    throw new SupabaseConfigError(
+      "SUPABASE_URL dan SUPABASE_SECRET_KEY belum dikonfigurasi pada server."
+    )
+  }
+
+  return { url, secretKey }
+}
+
+export function createSupabaseAdminClient(): SupabaseClient {
+  const { url, secretKey } = getSupabaseAdminEnv()
+  return createClient(url, secretKey, {
+    auth: {
+      persistSession: false,
+      autoRefreshToken: false,
+    },
+  })
 }
 
 export function shouldUseSecureCookies(): boolean {

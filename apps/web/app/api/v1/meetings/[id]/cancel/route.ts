@@ -5,6 +5,7 @@ import {
   isSameOriginRequest,
 } from "@/lib/server/api-response"
 import { isValidUuid } from "@/lib/server/meeting-validation"
+import { mutationRateLimiter } from "@/lib/server/rate-limit"
 import {
   SupabaseConfigError,
   createSupabaseServerClient,
@@ -43,6 +44,20 @@ export async function POST(
         status: 401,
         requestId,
       })
+    }
+
+    const rateCheck = mutationRateLimiter.check(`meetings_cancel:${user.id}`)
+    if (!rateCheck.allowed) {
+      return apiError(
+        "RATE_LIMITED",
+        "Terlalu banyak permintaan. Silakan tunggu sebentar.",
+        {
+          status: 429,
+          retryable: true,
+          requestId,
+          headers: { "Retry-After": String(rateCheck.retryAfterSeconds) },
+        }
+      )
     }
 
     const { data: existing, error: fetchError } = await supabase

@@ -4,6 +4,7 @@ import {
   isSameOriginRequest,
 } from "@/lib/server/api-response"
 import { isValidUuid } from "@/lib/server/meeting-validation"
+import { mutationRateLimiter } from "@/lib/server/rate-limit"
 import {
   SupabaseConfigError,
   createSupabaseServerClient,
@@ -42,6 +43,20 @@ export async function DELETE(
         "AUTH_REQUIRED",
         "Silakan masuk untuk menghapus riwayat pertemuan.",
         { status: 401, requestId }
+      )
+    }
+
+    const rateCheck = mutationRateLimiter.check(`meetings_history:${user.id}`)
+    if (!rateCheck.allowed) {
+      return apiError(
+        "RATE_LIMITED",
+        "Terlalu banyak permintaan. Silakan tunggu sebentar.",
+        {
+          status: 429,
+          retryable: true,
+          requestId,
+          headers: { "Retry-After": String(rateCheck.retryAfterSeconds) },
+        }
       )
     }
 

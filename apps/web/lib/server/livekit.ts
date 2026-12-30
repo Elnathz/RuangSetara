@@ -1,4 +1,9 @@
-import { AccessToken, RoomServiceClient } from "livekit-server-sdk"
+import {
+  AccessToken,
+  RoomServiceClient,
+  WebhookReceiver,
+  type WebhookEvent,
+} from "livekit-server-sdk"
 
 export class LiveKitConfigError extends Error {
   constructor(message: string) {
@@ -36,8 +41,14 @@ export function getLiveKitConfig(): LiveKitEnvConfig {
   return { url, httpUrl, apiKey, apiSecret }
 }
 
-export function buildProviderRoomName(meetingId: string): string {
-  return `rs-room-${meetingId}`
+/**
+ * @deprecated Prefer the authoritative `meetings.provider_room` returned by `start_meeting_with_lock`
+ * (which binds the room name to `room_epoch`: `rs-room-<meetingId>-e<epoch>`).
+ */
+export function buildProviderRoomName(meetingId: string, roomEpoch?: number): string {
+  return roomEpoch !== undefined
+    ? `rs-room-${meetingId}-e${roomEpoch}`
+    : `rs-room-${meetingId}`
 }
 
 export async function ensureLiveKitRoom(roomName: string): Promise<void> {
@@ -58,6 +69,60 @@ export async function deleteLiveKitRoom(roomName: string): Promise<void> {
   } catch {
     // Idempotent: room may already be closed or expired on the SFU.
   }
+}
+
+export function isLiveKitNotFoundError(err: unknown): boolean {
+  if (!err || typeof err !== "object") return false
+  const candidate = err as { status?: unknown; code?: unknown }
+  return candidate.status === 404 || candidate.code === "not_found"
+}
+
+export async function removeLiveKitParticipant(
+  roomName: string,
+  identity: string
+): Promise<void> {
+  const { httpUrl, apiKey, apiSecret } = getLiveKitConfig()
+  const client = new RoomServiceClient(httpUrl, apiKey, apiSecret)
+  try {
+    await client.removeParticipant(roomName, identity)
+  } catch (err) {
+    // Only treat missing participant/room as idempotent success; surface transient/auth errors.
+    if (isLiveKitNotFoundError(err)) {
+      return
+    }
+    throw err
+  }
+}
+
+/**
+ * Query LiveKit RoomService to confirm whether a participant identity is still
+ * present in the room (used to reconcile ambiguous null-SID / unseen-SID leaves).
+ */
+export async function isLiveKitParticipantPresent(
+  roomName: string,
+  identity: string
+): Promise<boolean> {
+  const { httpUrl, apiKey, apiSecret } = getLiveKitConfig()
+  const client = new RoomServiceClient(httpUrl, apiKey, apiSecret)
+  try {
+    await client.getParticipant(roomName, identity)
+    return true
+  } catch (err) {
+    if (isLiveKitNotFoundError(err)) {
+      return false
+    }
+    throw err
+  }
+}
+
+export async function verifyAndParseLiveKitWebhook(
+  rawBody: string,
+  authHeader: string,
+  credentials?: { apiKey: string; apiSecret: string }
+): Promise<WebhookEvent> {
+  const { apiKey, apiSecret } = credentials ?? getLiveKitConfig()
+  const receiver = new WebhookReceiver(apiKey, apiSecret)
+  return receiver.receive(rawBody, authHeader)
 }
 
 export async function createLiveKitJoinToken(params: {

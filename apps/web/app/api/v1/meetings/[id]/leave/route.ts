@@ -3,7 +3,10 @@ import {
   createRequestId,
   isSameOriginRequest,
 } from "@/lib/server/api-response"
+import { handRaiseStore } from "@/lib/server/hand-raise-store"
+import { smartRepeatStore } from "@/lib/server/repeat-store"
 import { isValidUuid } from "@/lib/server/meeting-validation"
+import { mutationRateLimiter } from "@/lib/server/rate-limit"
 import {
   SupabaseConfigError,
   createSupabaseServerClient,
@@ -44,6 +47,20 @@ export async function POST(
       })
     }
 
+    const rateCheck = mutationRateLimiter.check(`meetings_leave:${user.id}`)
+    if (!rateCheck.allowed) {
+      return apiError(
+        "RATE_LIMITED",
+        "Terlalu banyak permintaan. Silakan tunggu sebentar.",
+        {
+          status: 429,
+          retryable: true,
+          requestId,
+          headers: { "Retry-After": String(rateCheck.retryAfterSeconds) },
+        }
+      )
+    }
+
     const { error } = await supabase.rpc("leave_meeting_self", {
       p_meeting_id: id,
     })
@@ -55,6 +72,9 @@ export async function POST(
         requestId,
       })
     }
+
+    handRaiseStore.clearUser(id.toLowerCase(), user.id.toLowerCase())
+    smartRepeatStore.clearUser(id.toLowerCase(), user.id.toLowerCase())
 
     return new Response(null, {
       status: 204,
