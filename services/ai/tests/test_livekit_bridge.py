@@ -206,8 +206,10 @@ def test_turn_change_during_early_recognition(monkeypatch):
             assert not busy
             busy = True
             started.set()
-            await release.wait()
-            busy = False
+            try:
+                await release.wait()
+            finally:
+                busy = False
             return "old" if pcm == SOUND * 15 else "new"
 
         room, bridge = setup_bridge(monkeypatch, recognize)
@@ -221,6 +223,38 @@ def test_turn_change_during_early_recognition(monkeypatch):
             release.set()
             event = await asyncio.wait_for(room.packets.get(), 1)
             assert event["data"]["text_id"] == "new"
+            assert room.packets.empty()
+
+    asyncio.run(scenario())
+
+
+def test_revoked_draft_does_not_block_next_three_captions(monkeypatch):
+    async def scenario():
+        started, cancelled = asyncio.Event(), asyncio.Event()
+
+        async def recognize(pcm):
+            if pcm == SOUND * 15:
+                started.set()
+                try:
+                    await asyncio.Event().wait()
+                finally:
+                    await asyncio.sleep(0.025)  # Reap the old Whisper child.
+                    cancelled.set()
+            assert cancelled.is_set()
+            return str(len(pcm) // 640)
+
+        room, bridge = setup_bridge(monkeypatch, recognize)
+        async with bridge:
+            bridge.set_floor("A")
+            room.connect_mic("A").send(SOUND * 15 + QUIET * 15)
+            await asyncio.wait_for(started.wait(), 1)
+            bridge.set_floor("B")
+            track = room.connect_mic("B")
+            for count in (16, 17, 18):
+                track.send(SOUND * count + QUIET * 30)
+            for expected in ("16", "17", "18"):
+                event = await asyncio.wait_for(room.packets.get(), 1)
+                assert event["data"]["text_id"] == expected
             assert room.packets.empty()
 
     asyncio.run(scenario())

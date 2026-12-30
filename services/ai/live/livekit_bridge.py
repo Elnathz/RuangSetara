@@ -109,6 +109,7 @@ class LiveKitBridge:
         self._ready_turn: Turn | None = None
         self._jobs: asyncio.Queue[tuple[Segment, datetime | None]] = asyncio.Queue(maxsize=2)
         self._draft: Segment | None = None
+        self._draft_task: asyncio.Task | None = None
         self._draft_result: tuple[str | None, str | None] | None = None
         self._busy = False
         self._visual_ends: deque[datetime] = deque()
@@ -305,6 +306,8 @@ class LiveKitBridge:
         self._release_mic()
 
     def _release_mic(self):
+        if self._draft_task and not self._draft_task.cancelling():
+            self._draft_task.cancel()
         self._draft = self._draft_result = None
         self._visual_ends.clear()
         self._ready_turn = None
@@ -381,6 +384,14 @@ class LiveKitBridge:
                         self._jobs.put_nowait((segment_to_send, None))
                         continue
                     if self._jobs.full():
+                        # Bound the wait for the revoked draft to reap its child.
+                        if self._draft_task and self._draft_task.cancelling():
+                            await asyncio.wait([self._draft_task], timeout=0.1)
+                        else:
+                            await asyncio.sleep(0)
+                        if turn is not self.audio.turn or not self._authorized():
+                            break
+                    if self._jobs.full():
                         dropped, _ = self._jobs.get_nowait()
                         if dropped == self._draft:
                             self._draft = self._draft_result = None
@@ -423,7 +434,15 @@ class LiveKitBridge:
             try:
                 if spoken_end is None:
                     if self._draft is segment:
-                        result = await self._infer(segment)
+                        self._draft_task = asyncio.create_task(self._infer(segment))
+                        try:
+                            result = await self._draft_task
+                        except asyncio.CancelledError:
+                            if asyncio.current_task().cancelling():
+                                raise
+                            continue
+                        finally:
+                            self._draft_task = None
                         if self._draft is segment:
                             self._draft_result = result
                     continue
