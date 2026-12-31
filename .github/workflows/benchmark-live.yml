@@ -1,0 +1,59 @@
+name: Benchmark Whisper and Live 10
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+concurrency:
+  group: vps-benchmark
+  cancel-in-progress: false
+
+jobs:
+  benchmark:
+    if: github.ref == 'refs/heads/main'
+    environment: staging
+    runs-on: ubuntu-latest
+    timeout-minutes: 14
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Prepare synthetic speech and pinned Small ID model
+        working-directory: .github/benchmark
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq espeak-ng
+          espeak-ng -v id -s 135 -w a.wav 'Komputer digunakan untuk mengolah data.'
+          espeak-ng -v id -s 135 -w b.wav 'Monitor menampilkan gambar dan tulisan.'
+          curl -fsSL --retry 2 --max-time 150 -o ggml-small-id-q8_0.bin \
+            https://huggingface.co/maleo-ai/whisper-small-id/resolve/37a5b9a0fa5739e8e859984dabca44337a45fa55/ggml-small-id-q8_0.bin
+          sha256sum -c model.sha256
+      - name: Run disposable benchmark without deploying
+        working-directory: .github/benchmark
+        env:
+          HOST: ${{ secrets.STAGING_SSH_HOST }}
+          USERNAME: ${{ secrets.STAGING_SSH_USER }}
+          SSH_KEY: ${{ secrets.STAGING_SSH_KEY }}
+          KNOWN_HOSTS: ${{ secrets.STAGING_KNOWN_HOSTS }}
+        run: |
+          set -euo pipefail
+          umask 077
+          keydir=$(mktemp -d)
+          trap 'rm -f "$keydir/key" "$keydir/hosts"; rmdir "$keydir"' EXIT
+          printf '%s\n' "$SSH_KEY" > "$keydir/key"
+          printf '%s\n' "$KNOWN_HOSTS" > "$keydir/hosts"
+          unset SSH_KEY KNOWN_HOSTS
+          tar -cf - measure.py remote.sh a.wav b.wav model.sha256 ggml-small-id-q8_0.bin |
+            ssh -T -i "$keydir/key" -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=15 \
+              -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$keydir/hosts" "$USERNAME@$HOST" '
+                set -eu
+                test "$(hostname -s)" = ruangsetara
+                dir=$(mktemp -d /tmp/rs-bench.XXXXXXXX)
+                trap '\''rm -f "$dir"/measure.py "$dir"/remote.sh "$dir"/a.wav "$dir"/b.wav "$dir"/model.sha256 "$dir"/ggml-small-id-q8_0.bin; rmdir "$dir"'\'' EXIT
+                cd "$dir"
+                tar -xf -
+                chmod 644 a.wav b.wav ggml-small-id-q8_0.bin measure.py
+                timeout 360 bash remote.sh
+              ' | tee "$RUNNER_TEMP/metrics.log"
+          grep '^{' "$RUNNER_TEMP/metrics.log" >> "$GITHUB_STEP_SUMMARY"
