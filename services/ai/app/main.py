@@ -56,6 +56,8 @@ class StartLiveSessionRequest(BaseModel):
     bot_token: str = Field(min_length=10, max_length=4096)
     participants: list[UUID] = Field(default_factory=list, max_length=10)
     context_id: Literal["general", "ipa_wujud", "math_bangun_datar", "db_basic"] = "general"
+    attempt_id: str | None = Field(default=None, max_length=128)
+    provider_room: str | None = Field(default=None, max_length=256)
 
 
 class SetSpeakerFloorRequest(BaseModel):
@@ -80,6 +82,8 @@ async def start_live_session(payload: StartLiveSessionRequest) -> dict[str, obje
             bot_token=payload.bot_token,
             participants=payload.participants,
             context_id=payload.context_id,
+            attempt_id=payload.attempt_id,
+            provider_room=payload.provider_room,
         )
         return {"data": data}
     except ValueError as exc:
@@ -118,8 +122,13 @@ async def set_live_speaker(
 async def stop_live_session(
     room_id: UUID,
     room_epoch: int | None = Query(default=None, ge=1),
+    attempt_id: str | None = Query(default=None, max_length=128),
 ) -> dict[str, object]:
-    data = await live_manager.stop_session(room_id=room_id, room_epoch=room_epoch)
+    data = await live_manager.stop_session(
+        room_id=room_id,
+        room_epoch=room_epoch,
+        attempt_id=attempt_id,
+    )
     return {"data": data}
 
 

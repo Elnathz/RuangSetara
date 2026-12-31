@@ -45,22 +45,27 @@ test("createLiveKitBotToken issues subscribe-only + publishData JWT matching ser
   assert.equal(video.canPublishData, true)
 })
 
-test("validateSpeakerFloorInput accepts UUID or null and rejects extra fields or invalid UUID", () => {
+test("validateSpeakerFloorInput accepts UUID or null, optional room_epoch, and rejects extra fields or invalid values", () => {
   assert.deepEqual(validateSpeakerFloorInput({ speaker_id: null }), {
     ok: true,
     speakerId: null,
+    roomEpoch: null,
   })
   assert.deepEqual(
     validateSpeakerFloorInput({
       speaker_id: " 00000000-0000-4000-8000-ABCDEF000902 ",
+      room_epoch: 2,
     }),
     {
       ok: true,
       speakerId: "00000000-0000-4000-8000-abcdef000902",
+      roomEpoch: 2,
     }
   )
 
   assert.equal(validateSpeakerFloorInput({ speaker_id: "not-a-uuid" }).ok, false)
+  assert.equal(validateSpeakerFloorInput({ speaker_id: null, room_epoch: 0 }).ok, false)
+  assert.equal(validateSpeakerFloorInput({ speaker_id: null, room_epoch: "2" }).ok, false)
   assert.equal(
     validateSpeakerFloorInput({ speaker_id: null, role: "host" }).ok,
     false
@@ -224,12 +229,13 @@ test("normalizeLiveBridgeStatus enforces live-v1.md status enum and normalizes b
   })
 })
 
-test("startAiLiveSession sends DELETE stop reconciliation on timeout to prevent orphaned bots", async () => {
-  const calls: Array<{ method: string; url: string }> = []
+test("startAiLiveSession sends attempt-scoped DELETE stop reconciliation on timeout to prevent killing newer retries", async () => {
+  const calls: Array<{ method: string; url: string; body: string | null }> = []
   const mockFetch: typeof fetch = async (input, init) => {
     const method = init?.method ?? "GET"
     const url = String(input)
-    calls.push({ method, url })
+    const body = typeof init?.body === "string" ? init.body : null
+    calls.push({ method, url, body })
 
     if (method === "POST") {
       const err = new Error("The operation was aborted due to timeout")
@@ -247,6 +253,8 @@ test("startAiLiveSession sends DELETE stop reconciliation on timeout to prevent 
     {
       roomId: "00000000-0000-4000-8000-000000000901",
       roomEpoch: 3,
+      providerRoom: "rs-room-00000000-0000-4000-8000-000000000901-e1",
+      attemptId: "attempt-timeout-1",
       livekitUrl: TEST_URL,
       botToken: "header.payload.sig",
       participants: [],
@@ -264,10 +272,16 @@ test("startAiLiveSession sends DELETE stop reconciliation on timeout to prevent 
   assert.equal(res.ok, false)
   assert.equal(calls.length, 2)
   assert.equal(calls[0].method, "POST")
+  const postPayload = JSON.parse(calls[0].body ?? "{}") as Record<string, unknown>
+  assert.equal(postPayload.attempt_id, "attempt-timeout-1")
+  assert.equal(
+    postPayload.provider_room,
+    "rs-room-00000000-0000-4000-8000-000000000901-e1"
+  )
   assert.equal(calls[1].method, "DELETE")
   assert.ok(
     calls[1].url.endsWith(
-      "/internal/v1/live/sessions/00000000-0000-4000-8000-000000000901?room_epoch=3"
+      "/internal/v1/live/sessions/00000000-0000-4000-8000-000000000901?room_epoch=3&attempt_id=attempt-timeout-1"
     )
   )
 })

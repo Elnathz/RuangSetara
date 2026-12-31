@@ -116,6 +116,17 @@ export async function POST(
       )
     }
 
+    if (
+      validated.roomEpoch !== null &&
+      validated.roomEpoch !== meeting.room_epoch
+    ) {
+      return apiError(
+        "CONFLICT",
+        "Epoch ruang sudah berubah. Muat ulang snapshot sebelum mengganti pembicara.",
+        { status: 409, retryable: true, requestId }
+      )
+    }
+
     const { data: rosterRows, error: rosterError } = await supabase
       .rpc("get_meeting_roster", { p_meeting_id: meeting.id })
       .returns<{ id: string; display_name: string; role: string }[]>()

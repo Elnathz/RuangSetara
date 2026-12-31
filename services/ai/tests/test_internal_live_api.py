@@ -559,3 +559,190 @@ def test_livekit_bridge_snapshot_state_tracks_caption_plan_and_honest_status():
         assert rec["animation_plan"]["cues"][0]["clip_id"] == "halo"
 
     asyncio.run(scenario())
+
+
+def test_concurrent_identical_starts_coalesce_to_single_factory_call():
+    async def scenario():
+        room_id = uuid4()
+        factory_calls = 0
+        connect_started = asyncio.Event()
+        release_connect = asyncio.Event()
+
+        @asynccontextmanager
+        async def slow_connect_session(**kwargs):
+            nonlocal factory_calls
+            factory_calls += 1
+            connect_started.set()
+            await release_connect.wait()
+            yield _FakeSession(kwargs["room_id"], kwargs["room_epoch"])
+
+        manager = LiveBotManager(
+            session_factory=slow_connect_session,
+            catalog_loader=lambda: ((), {}, "v1"),
+        )
+
+        t1 = asyncio.create_task(
+            manager.start_session(
+                room_id=room_id,
+                room_epoch=1,
+                livekit_url="wss://livekit.example.invalid",
+                bot_token="header.payload.signature",
+                participants=[],
+                context_id="general",
+                attempt_id="att-1",
+            )
+        )
+        await asyncio.wait_for(connect_started.wait(), timeout=0.5)
+
+        t2 = asyncio.create_task(
+            manager.start_session(
+                room_id=room_id,
+                room_epoch=1,
+                livekit_url="wss://livekit.example.invalid",
+                bot_token="header.payload.signature",
+                participants=[],
+                context_id="general",
+                attempt_id="att-2",
+            )
+        )
+        await asyncio.sleep(0.02)
+        release_connect.set()
+
+        r1, r2 = await asyncio.wait_for(asyncio.gather(t1, t2), timeout=0.5)
+        assert factory_calls == 1
+        assert r1["room_epoch"] == 1
+        assert r2["room_epoch"] == 1
+        assert r1["status"] == "idle"
+        assert r2["status"] == "idle"
+        await manager.shutdown()
+
+    asyncio.run(scenario())
+
+
+def test_stale_room_epoch_rejected_without_stopping_active_session():
+    async def scenario():
+        room_id = uuid4()
+        sessions: list[_FakeSession] = []
+
+        @asynccontextmanager
+        async def fake_session(**kwargs):
+            sess = _FakeSession(kwargs["room_id"], kwargs["room_epoch"])
+            sessions.append(sess)
+            try:
+                yield sess
+            finally:
+                sess.invalidate()
+
+        manager = LiveBotManager(
+            session_factory=fake_session,
+            catalog_loader=lambda: ((), {}, "v1"),
+        )
+
+        res2 = await manager.start_session(
+            room_id=room_id,
+            room_epoch=2,
+            livekit_url="wss://livekit.example.invalid",
+            bot_token="header.payload.signature",
+            participants=[],
+            context_id="general",
+        )
+        assert res2["room_epoch"] == 2
+
+        try:
+            await manager.start_session(
+                room_id=room_id,
+                room_epoch=1,
+                livekit_url="wss://livekit.example.invalid",
+                bot_token="header.payload.signature",
+                participants=[],
+                context_id="general",
+            )
+            assert False, "Expected stale room_epoch=1 to raise ValueError"
+        except ValueError:
+            pass
+
+        # Active epoch=2 session must remain untouched and healthy
+        assert len(sessions) == 1
+        assert not sessions[0].invalidated.is_set()
+        status = await manager.get_status(room_id=room_id)
+        assert status["room_epoch"] == 2
+        assert status["status"] == "idle"
+        await manager.shutdown()
+
+    asyncio.run(scenario())
+
+
+def test_cross_manager_restart_and_delayed_attempt_delete_preserves_bot_b():
+    async def scenario():
+        room_id = uuid4()
+        provider_room = f"rs-room-{room_id}-e1"
+        seen_provider_rooms: list[str | None] = []
+
+        @asynccontextmanager
+        async def fake_session(**kwargs):
+            seen_provider_rooms.append(kwargs.get("provider_room"))
+            bridge = _FakeBridge(initial_seq=1, audio_ready=True)
+            sess = _FakeSession(kwargs["room_id"], kwargs["room_epoch"], bridge=bridge)
+            try:
+                yield sess
+            finally:
+                sess.invalidate()
+
+        # Process A (Manager A) runs epoch=1 with attempt_id="att-a"
+        manager_a = LiveBotManager(
+            session_factory=fake_session,
+            catalog_loader=lambda: ((), {}, "v1"),
+        )
+        res_a = await manager_a.start_session(
+            room_id=room_id,
+            room_epoch=1,
+            livekit_url="wss://livekit.example.invalid",
+            bot_token="header.payload.signature",
+            participants=[],
+            context_id="general",
+            attempt_id="att-a",
+            provider_room=provider_room,
+        )
+        assert res_a["room_epoch"] == 1
+        assert res_a["last_seq"] == 1
+
+        # Process replaced by a brand-new Manager B (zero shared memory) with bumped epoch=2
+        manager_b = LiveBotManager(
+            session_factory=fake_session,
+            catalog_loader=lambda: ((), {}, "v1"),
+        )
+        res_b = await manager_b.start_session(
+            room_id=room_id,
+            room_epoch=2,
+            livekit_url="wss://livekit.example.invalid",
+            bot_token="header.payload.signature",
+            participants=[],
+            context_id="general",
+            attempt_id="att-b",
+            provider_room=provider_room,
+        )
+        assert res_b["room_epoch"] == 2
+        assert res_b["last_seq"] == 1
+        assert seen_provider_rooms == [provider_room, provider_room]
+
+        # Delayed DELETE from old attempt A arrives AFTER bot B is active (both epoch=1 and even epoch=2)
+        del_old_epoch = await manager_b.stop_session(
+            room_id=room_id, room_epoch=1, attempt_id="att-a"
+        )
+        assert del_old_epoch["stopped"] is False
+
+        del_wrong_attempt = await manager_b.stop_session(
+            room_id=room_id, room_epoch=2, attempt_id="att-a"
+        )
+        assert del_wrong_attempt["stopped"] is False
+
+        # Bot B must remain alive and healthy
+        status_b = await manager_b.get_status(room_id=room_id)
+        assert status_b["room_epoch"] == 2
+        assert status_b["last_seq"] == 1
+        assert status_b["status"] == "listening"
+
+        await manager_a.shutdown()
+        await manager_b.shutdown()
+
+    asyncio.run(scenario())

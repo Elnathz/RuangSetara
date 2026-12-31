@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto"
 import { isValidUuid } from "./meeting-validation.ts"
 
 export type LiveTranslationStatus =
@@ -75,7 +76,7 @@ export interface AiClientConfig {
   startTimeoutMs?: number
 }
 
-const ALLOWED_SPEAKER_KEYS = new Set(["speaker_id"])
+const ALLOWED_SPEAKER_KEYS = new Set(["speaker_id", "room_epoch"])
 const LIVE_STATUS_SET = new Set<LiveTranslationStatus>([
   "idle",
   "listening",
@@ -126,7 +127,9 @@ export function normalizeLiveBridgeStatus(
 
 export function validateSpeakerFloorInput(
   raw: unknown
-): { ok: true; speakerId: string | null } | { ok: false; message: string } {
+):
+  | { ok: true; speakerId: string | null; roomEpoch: number | null }
+  | { ok: false; message: string } {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
     return { ok: false, message: "Format permintaan pembicara aktif tidak valid." }
   }
@@ -136,13 +139,24 @@ export function validateSpeakerFloorInput(
       return { ok: false, message: `Field '${key}' tidak diizinkan.` }
     }
   }
+  let roomEpoch: number | null = null
+  if (obj.room_epoch !== undefined && obj.room_epoch !== null) {
+    if (
+      typeof obj.room_epoch !== "number" ||
+      !Number.isInteger(obj.room_epoch) ||
+      obj.room_epoch < 1
+    ) {
+      return { ok: false, message: "room_epoch harus berupa bilangan bulat positif." }
+    }
+    roomEpoch = obj.room_epoch
+  }
   if (obj.speaker_id === null || obj.speaker_id === undefined) {
-    return { ok: true, speakerId: null }
+    return { ok: true, speakerId: null, roomEpoch }
   }
   if (typeof obj.speaker_id !== "string" || !isValidUuid(obj.speaker_id.trim())) {
     return { ok: false, message: "speaker_id harus berupa UUID valid atau null." }
   }
-  return { ok: true, speakerId: obj.speaker_id.trim().toLowerCase() }
+  return { ok: true, speakerId: obj.speaker_id.trim().toLowerCase(), roomEpoch }
 }
 
 function resolveAiClientConfig(override?: Partial<AiClientConfig>): AiClientConfig | null {
@@ -228,10 +242,13 @@ export async function startAiLiveSession(
     botToken: string
     participants: string[]
     contextId: string
+    attemptId?: string
+    providerRoom?: string
     requestId?: string
   },
   config?: Partial<AiClientConfig>
 ): Promise<AiBridgeResult<AiLiveSessionStatus>> {
+  const attemptId = params.attemptId?.trim() || randomUUID()
   const result = await aiInternalRequest<AiLiveSessionStatus>(
     "/internal/v1/live/sessions",
     {
@@ -243,6 +260,8 @@ export async function startAiLiveSession(
         bot_token: params.botToken,
         participants: params.participants,
         context_id: params.contextId,
+        attempt_id: attemptId,
+        ...(params.providerRoom ? { provider_room: params.providerRoom } : {}),
       },
       requestId: params.requestId,
       timeoutMs: config?.startTimeoutMs ?? 10_000,
@@ -251,11 +270,12 @@ export async function startAiLiveSession(
   )
 
   if (!result.ok && result.timedOut) {
-    // Reconcile/cancel any late-starting bot so web never leaves an orphaned bot in LiveKit.
+    // Reconcile/cancel only this specific attempt so a delayed DELETE never kills a newer retry.
     await stopAiLiveSession(
       {
         roomId: params.roomId,
         roomEpoch: params.roomEpoch,
+        attemptId,
         requestId: params.requestId,
       },
       config
@@ -295,14 +315,19 @@ export async function stopAiLiveSession(
   params: {
     roomId: string
     roomEpoch?: number
+    attemptId?: string
     requestId?: string
   },
   config?: Partial<AiClientConfig>
 ): Promise<AiBridgeResult<{ room_id: string; stopped: boolean }>> {
-  const qs =
-    typeof params.roomEpoch === "number"
-      ? `?room_epoch=${encodeURIComponent(String(params.roomEpoch))}`
-      : ""
+  const searchParams = new URLSearchParams()
+  if (typeof params.roomEpoch === "number") {
+    searchParams.set("room_epoch", String(params.roomEpoch))
+  }
+  if (params.attemptId) {
+    searchParams.set("attempt_id", params.attemptId)
+  }
+  const qs = searchParams.toString() ? `?${searchParams.toString()}` : ""
   return aiInternalRequest<{ room_id: string; stopped: boolean }>(
     `/internal/v1/live/sessions/${encodeURIComponent(params.roomId)}${qs}`,
     {

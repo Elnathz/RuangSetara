@@ -242,6 +242,24 @@ export async function POST(request: Request): Promise<Response> {
       }
     }
 
+    // Reconcile when the last human participant leaves while the AI bot is still in the room,
+    // so the bot disconnects promptly and does not hold the single global active room slot.
+    if (
+      eventType === "participant_left" &&
+      finalOutcome === "left" &&
+      row.meeting_id
+    ) {
+      const { count } = await adminSupabase
+        .from("meeting_members")
+        .select("user_id", { count: "exact", head: true })
+        .eq("meeting_id", row.meeting_id)
+        .in("state", ["joined", "reserved"])
+
+      if (count === 0) {
+        await stopAiLiveSession({ roomId: row.meeting_id, requestId })
+      }
+    }
+
     return apiSuccess(
       {
         event_id: eventId,

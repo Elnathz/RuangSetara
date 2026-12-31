@@ -20,6 +20,7 @@ import { isValidUuid } from "@/lib/server/meeting-validation"
 import { mutationRateLimiter } from "@/lib/server/rate-limit"
 import {
   SupabaseConfigError,
+  createSupabaseAdminClient,
   createSupabaseServerClient,
 } from "@/lib/server/supabase"
 
@@ -160,6 +161,10 @@ export async function POST(
 
     // Start internal AI translation bot (best-effort: media room stays active if AI is degraded, per TDD §7).
     // Distinguish idempotent retry (already healthy bot on the same room_epoch) from a genuine restart.
+    // On a genuine restart of an already-active meeting (e.g. AI process replaced), advance room_epoch
+    // in DB while keeping provider_room unchanged so connected human participants stay in LiveKit
+    // and clients cleanly reset seq/speaker_epoch per live-v1.md.
+    let effectiveRoomEpoch = row.room_epoch
     let translationStatus: "ready" | "disrupted" = "disrupted"
     try {
       let alreadyHealthy = false
@@ -176,6 +181,29 @@ export async function POST(
         ) {
           alreadyHealthy = true
           translationStatus = "ready"
+        } else {
+          const admin = createSupabaseAdminClient()
+          const nextEpoch = row.room_epoch + 1
+          const { data: bumped } = await admin
+            .from("meetings")
+            .update({ room_epoch: nextEpoch })
+            .eq("id", row.id)
+            .eq("status", "active")
+            .eq("room_epoch", row.room_epoch)
+            .select("room_epoch")
+            .maybeSingle<{ room_epoch: number }>()
+          if (bumped && typeof bumped.room_epoch === "number") {
+            effectiveRoomEpoch = bumped.room_epoch
+          } else {
+            const { data: current } = await admin
+              .from("meetings")
+              .select("room_epoch")
+              .eq("id", row.id)
+              .maybeSingle<{ room_epoch: number }>()
+            if (current && typeof current.room_epoch === "number") {
+              effectiveRoomEpoch = current.room_epoch
+            }
+          }
         }
       }
 
@@ -186,7 +214,8 @@ export async function POST(
         })
         const aiRes = await startAiLiveSession({
           roomId: row.id,
-          roomEpoch: row.room_epoch,
+          roomEpoch: effectiveRoomEpoch,
+          providerRoom: row.provider_room,
           livekitUrl: botCreds.livekitUrl,
           botToken: botCreds.token,
           participants: [user.id],
@@ -209,7 +238,7 @@ export async function POST(
       {
         id: row.id,
         status: row.status,
-        room_epoch: row.room_epoch,
+        room_epoch: effectiveRoomEpoch,
         context_id: row.context_id,
         started_at: row.started_at,
         translation_status: translationStatus,
