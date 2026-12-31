@@ -15,8 +15,15 @@ import {
   saveHighContrastPreference,
   subscribeHighContrast,
   subscribePreferences,
-  type AccessibilityPreferences,
 } from "@/features/auth/accessibility-preferences"
+import {
+  reconcileAccessibilityDraftAfterSave,
+  reconcileDisplayNameDraftAfterSave,
+  reconcileHighContrastDraftAfterSave,
+  resolveEffectiveSettings,
+  type AccessibilityDraft,
+  type AccessibilitySettingsFields,
+} from "@/features/auth/settings-draft"
 import {
   getAccountSessionSnapshot,
   getServerAccountSessionSnapshot,
@@ -119,17 +126,28 @@ export function SettingsForm() {
     ? serverProfileToPreferences(session.profile)
     : storedPrefs
 
-  const [draft, setDraft] = useState<AccessibilityPreferences | null>(null)
+  const [displayNameDraft, setDisplayNameDraft] = useState<string | null>(null)
+  const [accessibilityDraft, setAccessibilityDraft] =
+    useState<AccessibilityDraft>({})
   const [highContrastDraft, setHighContrastDraft] = useState<boolean | null>(
     null
   )
-  const prefs = draft ?? serverPrefs
-  const highContrast = highContrastDraft ?? storedHighContrast
 
-  const updatePrefs = (
-    updater: (prev: AccessibilityPreferences) => AccessibilityPreferences
+  const { prefs, highContrast } = resolveEffectiveSettings({
+    serverPrefs,
+    storedHighContrast,
+    drafts: {
+      displayNameDraft,
+      accessibilityDraft,
+      highContrastDraft,
+    },
+  })
+
+  const updateAccessibilityField = <K extends keyof AccessibilitySettingsFields>(
+    key: K,
+    value: AccessibilitySettingsFields[K]
   ) => {
-    setDraft((current) => updater(current ?? serverPrefs))
+    setAccessibilityDraft((current) => ({ ...current, [key]: value }))
   }
 
   const [nameError, setNameError] = useState<string | undefined>()
@@ -169,6 +187,7 @@ export function SettingsForm() {
 
     setNameError(undefined)
     setSavingProfile(true)
+    const displayNameSnapshotAtStart = displayNameDraft
     try {
       const result = await patchMyProfile({ displayName: trimmed })
       if (!result.ok) {
@@ -184,8 +203,8 @@ export function SettingsForm() {
         return
       }
 
-      setDraft((current) =>
-        current ? { ...current, displayName: result.data.display_name } : null
+      setDisplayNameDraft((current) =>
+        reconcileDisplayNameDraftAfterSave(current, displayNameSnapshotAtStart)
       )
       setStatusNotice({
         tone: "success",
@@ -201,6 +220,8 @@ export function SettingsForm() {
     event.preventDefault()
     setStatusNotice(null)
     setSavingPrefs(true)
+    const accessibilitySnapshotAtStart = { ...accessibilityDraft }
+    const highContrastSnapshotAtStart = highContrastDraft
     try {
       saveHighContrastPreference(highContrast)
       const result = await patchMyProfile({
@@ -224,8 +245,18 @@ export function SettingsForm() {
         return
       }
 
-      setDraft(null)
-      setHighContrastDraft(null)
+      setAccessibilityDraft((current) =>
+        reconcileAccessibilityDraftAfterSave(
+          current,
+          accessibilitySnapshotAtStart
+        )
+      )
+      setHighContrastDraft((current) =>
+        reconcileHighContrastDraftAfterSave(
+          current,
+          highContrastSnapshotAtStart
+        )
+      )
       setStatusNotice({
         tone: "success",
         title: "Preferensi aksesibilitas disimpan",
@@ -241,6 +272,8 @@ export function SettingsForm() {
     setStatusNotice(null)
     setNameError(undefined)
     setSavingPrefs(true)
+    const accessibilitySnapshotAtStart = { ...accessibilityDraft }
+    const highContrastSnapshotAtStart = highContrastDraft
     try {
       saveHighContrastPreference(false)
       const result = await patchMyProfile({
@@ -264,8 +297,18 @@ export function SettingsForm() {
         return
       }
 
-      setDraft(null)
-      setHighContrastDraft(null)
+      setAccessibilityDraft((current) =>
+        reconcileAccessibilityDraftAfterSave(
+          current,
+          accessibilitySnapshotAtStart
+        )
+      )
+      setHighContrastDraft((current) =>
+        reconcileHighContrastDraftAfterSave(
+          current,
+          highContrastSnapshotAtStart
+        )
+      )
       setStatusNotice({
         tone: "success",
         title: "Preferensi dikembalikan ke bawaan",
@@ -440,10 +483,7 @@ export function SettingsForm() {
                 maxLength={80}
                 value={prefs.displayName}
                 onChange={(event) => {
-                  updatePrefs((prev) => ({
-                    ...prev,
-                    displayName: event.target.value,
-                  }))
+                  setDisplayNameDraft(event.target.value)
                   if (nameError) setNameError(undefined)
                 }}
                 aria-invalid={nameError ? "true" : undefined}
@@ -522,7 +562,7 @@ export function SettingsForm() {
                 description="Langsung tampil setiap membuka Live atau pemutar Studio."
                 checked={prefs.avatarEnabled}
                 onToggle={(checked) =>
-                  updatePrefs((prev) => ({ ...prev, avatarEnabled: checked }))
+                  updateAccessibilityField("avatarEnabled", checked)
                 }
               />
 
@@ -532,7 +572,7 @@ export function SettingsForm() {
                 description="Tampilkan transkrip Bahasa Indonesia waktu nyata."
                 checked={prefs.captionsEnabled}
                 onToggle={(checked) =>
-                  updatePrefs((prev) => ({ ...prev, captionsEnabled: checked }))
+                  updateAccessibilityField("captionsEnabled", checked)
                 }
               />
 
@@ -554,10 +594,10 @@ export function SettingsForm() {
                 checked={prefs.avatarSize === "large"}
                 highlighted
                 onToggle={(checked) =>
-                  updatePrefs((prev) => ({
-                    ...prev,
-                    avatarSize: checked ? "large" : "normal",
-                  }))
+                  updateAccessibilityField(
+                    "avatarSize",
+                    checked ? "large" : "normal"
+                  )
                 }
               />
             </div>
@@ -590,10 +630,10 @@ export function SettingsForm() {
                         type="button"
                         aria-pressed={selected}
                         onClick={() =>
-                          updatePrefs((prev) => ({
-                            ...prev,
-                            preferredAvatar: option.value,
-                          }))
+                          updateAccessibilityField(
+                            "preferredAvatar",
+                            option.value
+                          )
                         }
                         className={[
                           "inline-flex min-h-11 items-center gap-1.5 rounded-full px-3.5 text-[12px] font-semibold transition-colors",
@@ -638,10 +678,7 @@ export function SettingsForm() {
                         type="button"
                         aria-pressed={selected}
                         onClick={() =>
-                          updatePrefs((prev) => ({
-                            ...prev,
-                            captionSize: option.value,
-                          }))
+                          updateAccessibilityField("captionSize", option.value)
                         }
                         className={[
                           "inline-flex min-h-11 items-center gap-1.5 rounded-full px-3.5 text-[12px] font-semibold transition-colors",
@@ -689,10 +726,7 @@ export function SettingsForm() {
                         type="button"
                         aria-pressed={selected}
                         onClick={() =>
-                          updatePrefs((prev) => ({
-                            ...prev,
-                            avatarSize: option.value,
-                          }))
+                          updateAccessibilityField("avatarSize", option.value)
                         }
                         className={[
                           "inline-flex min-h-11 items-center gap-1.5 rounded-full px-3.5 text-[12px] font-semibold transition-colors",
@@ -737,10 +771,7 @@ export function SettingsForm() {
                         type="button"
                         aria-pressed={selected}
                         onClick={() =>
-                          updatePrefs((prev) => ({
-                            ...prev,
-                            soundEnabled: option.value,
-                          }))
+                          updateAccessibilityField("soundEnabled", option.value)
                         }
                         className={[
                           "inline-flex min-h-11 items-center gap-1.5 rounded-full px-3.5 text-[12px] font-semibold transition-colors",
