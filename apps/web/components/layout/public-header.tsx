@@ -1,8 +1,14 @@
 "use client"
 
 import Link from "next/link"
-import { useEffect, useState } from "react"
+import { useEffect, useState, useSyncExternalStore } from "react"
 import { CloseIcon, MenuIcon } from "@/components/ui"
+import {
+  getAccountSessionSnapshot,
+  getServerAccountSessionSnapshot,
+  refreshAccountSession,
+  subscribeAccountSession,
+} from "@/features/auth/account-session"
 
 export interface PublicHeaderProps {
   showSectionLinks?: boolean
@@ -18,6 +24,17 @@ const sectionLinks = [
 export function PublicHeader({ showSectionLinks = false }: PublicHeaderProps) {
   const [mobileNavOpen, setMobileNavOpen] = useState(false)
   const [activeHref, setActiveHref] = useState("#beranda")
+  const session = useSyncExternalStore(
+    subscribeAccountSession,
+    getAccountSessionSnapshot,
+    getServerAccountSessionSnapshot
+  )
+  const isAuthenticated =
+    session.status === "authenticated" && Boolean(session.profile)
+
+  useEffect(() => {
+    void refreshAccountSession()
+  }, [])
 
   useEffect(() => {
     if (!showSectionLinks || typeof IntersectionObserver === "undefined") return
@@ -99,18 +116,37 @@ export function PublicHeader({ showSectionLinks = false }: PublicHeaderProps) {
 
         <div className="flex items-center gap-2.5">
           <div className="hidden items-center gap-2.5 sm:flex">
-            <Link
-              href="/login"
-              className="inline-flex min-h-11 items-center justify-center rounded-full bg-[#fdf4ff] px-5 text-[13px] font-semibold text-[#9312aa] shadow-[0_10px_22px_-4px_rgba(36,18,54,0.06),0_2px_6px_0_rgba(36,18,54,0.03)] transition-colors hover:bg-[#f8dcff]"
-            >
-              Masuk
-            </Link>
-            <Link
-              href="/register"
-              className="inline-flex min-h-11 items-center justify-center rounded-full bg-[#9312aa] px-[22px] text-[13px] font-semibold text-white shadow-[0_8px_20px_-4px_rgba(147,18,170,0.22)] transition-colors hover:bg-[#7b0e8f]"
-            >
-              Buat Akun
-            </Link>
+            {isAuthenticated ? (
+              <>
+                <Link
+                  href="/bantuan"
+                  className="inline-flex min-h-11 items-center justify-center rounded-full bg-[#fdf4ff] px-5 text-[13px] font-semibold text-[#9312aa] shadow-[0_10px_22px_-4px_rgba(36,18,54,0.06),0_2px_6px_0_rgba(36,18,54,0.03)] transition-colors hover:bg-[#f8dcff]"
+                >
+                  Bantuan
+                </Link>
+                <Link
+                  href="/dashboard"
+                  className="inline-flex min-h-11 items-center justify-center rounded-full bg-[#9312aa] px-[22px] text-[13px] font-semibold text-white shadow-[0_8px_20px_-4px_rgba(147,18,170,0.22)] transition-colors hover:bg-[#7b0e8f]"
+                >
+                  Buka Dashboard
+                </Link>
+              </>
+            ) : (
+              <>
+                <Link
+                  href="/login"
+                  className="inline-flex min-h-11 items-center justify-center rounded-full bg-[#fdf4ff] px-5 text-[13px] font-semibold text-[#9312aa] shadow-[0_10px_22px_-4px_rgba(36,18,54,0.06),0_2px_6px_0_rgba(36,18,54,0.03)] transition-colors hover:bg-[#f8dcff]"
+                >
+                  Masuk
+                </Link>
+                <Link
+                  href="/register"
+                  className="inline-flex min-h-11 items-center justify-center rounded-full bg-[#9312aa] px-[22px] text-[13px] font-semibold text-white shadow-[0_8px_20px_-4px_rgba(147,18,170,0.22)] transition-colors hover:bg-[#7b0e8f]"
+                >
+                  Buat Akun
+                </Link>
+              </>
+            )}
           </div>
 
           <button
@@ -158,20 +194,41 @@ export function PublicHeader({ showSectionLinks = false }: PublicHeaderProps) {
                 ))
               : null}
             <div className="grid grid-cols-2 gap-2.5 pt-3">
-              <Link
-                href="/login"
-                onClick={() => setMobileNavOpen(false)}
-                className="inline-flex min-h-11 items-center justify-center rounded-full bg-[#fdf4ff] px-4 text-sm font-semibold text-[#9312aa] hover:bg-[#f8dcff]"
-              >
-                Masuk
-              </Link>
-              <Link
-                href="/register"
-                onClick={() => setMobileNavOpen(false)}
-                className="inline-flex min-h-11 items-center justify-center rounded-full bg-[#9312aa] px-4 text-sm font-semibold text-white hover:bg-[#7b0e8f]"
-              >
-                Buat Akun
-              </Link>
+              {isAuthenticated ? (
+                <>
+                  <Link
+                    href="/bantuan"
+                    onClick={() => setMobileNavOpen(false)}
+                    className="inline-flex min-h-11 items-center justify-center rounded-full bg-[#fdf4ff] px-4 text-sm font-semibold text-[#9312aa] hover:bg-[#f8dcff]"
+                  >
+                    Bantuan
+                  </Link>
+                  <Link
+                    href="/dashboard"
+                    onClick={() => setMobileNavOpen(false)}
+                    className="inline-flex min-h-11 items-center justify-center rounded-full bg-[#9312aa] px-4 text-sm font-semibold text-white hover:bg-[#7b0e8f]"
+                  >
+                    Buka Dashboard
+                  </Link>
+                </>
+              ) : (
+                <>
+                  <Link
+                    href="/login"
+                    onClick={() => setMobileNavOpen(false)}
+                    className="inline-flex min-h-11 items-center justify-center rounded-full bg-[#fdf4ff] px-4 text-sm font-semibold text-[#9312aa] hover:bg-[#f8dcff]"
+                  >
+                    Masuk
+                  </Link>
+                  <Link
+                    href="/register"
+                    onClick={() => setMobileNavOpen(false)}
+                    className="inline-flex min-h-11 items-center justify-center rounded-full bg-[#9312aa] px-4 text-sm font-semibold text-white hover:bg-[#7b0e8f]"
+                  >
+                    Buat Akun
+                  </Link>
+                </>
+              )}
             </div>
           </div>
         </nav>

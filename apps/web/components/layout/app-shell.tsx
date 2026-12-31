@@ -12,8 +12,11 @@ import {
   VideoLiveIcon,
 } from "@/components/ui"
 import {
+  getHighContrastSnapshot,
   getPreferencesSnapshot,
+  getServerHighContrastSnapshot,
   getServerPreferencesSnapshot,
+  subscribeHighContrast,
   subscribePreferences,
 } from "@/features/auth/accessibility-preferences"
 import {
@@ -64,13 +67,15 @@ const sidebarItems: SidebarNavItem[] = [
     href: "/settings",
     label: "Pengaturan",
     icon: "/images/app/nav-pengaturan.svg",
+    activeIcon: "/images/app/nav-pengaturan-active.svg",
     matchPath: "/settings",
   },
   {
-    href: "/#aksesibilitas",
+    href: "/bantuan",
     label: "Bantuan",
     icon: "/images/app/nav-bantuan.svg",
-    matchPath: "/#aksesibilitas",
+    activeIcon: "/images/app/nav-bantuan-active.svg",
+    matchPath: "/bantuan",
   },
 ]
 
@@ -110,6 +115,11 @@ export function AppShell({
     getPreferencesSnapshot,
     getServerPreferencesSnapshot
   )
+  const highContrast = useSyncExternalStore(
+    subscribeHighContrast,
+    getHighContrastSnapshot,
+    getServerHighContrastSnapshot
+  )
   const session = useSyncExternalStore(
     subscribeAccountSession,
     getAccountSessionSnapshot,
@@ -119,6 +129,14 @@ export function AppShell({
   useEffect(() => {
     void refreshAccountSession()
   }, [])
+
+  useEffect(() => {
+    if (typeof document !== "undefined") {
+      document.documentElement.dataset.highContrast = highContrast
+        ? "true"
+        : "false"
+    }
+  }, [highContrast])
 
   const isAuthenticated = session.status === "authenticated" && Boolean(session.profile)
   const displayName =
@@ -162,7 +180,7 @@ export function AppShell({
   const accessibilityActive = prefs.avatarEnabled || prefs.captionsEnabled
   const accessibilityPillLabel =
     prefs.avatarEnabled && prefs.captionsEnabled
-      ? "Avatar & CC aktif"
+      ? "Aksesibilitas aktif"
       : prefs.captionsEnabled
         ? "Subtitle aktif"
         : prefs.avatarEnabled
@@ -189,7 +207,7 @@ export function AppShell({
       >
         <div className="flex flex-col gap-7">
           <Link
-            href="/"
+            href="/dashboard"
             className="inline-flex items-center gap-2.5 rounded-xl focus-visible:outline-offset-4"
           >
             {/* eslint-disable-next-line @next/next/no-img-element */}
@@ -197,11 +215,11 @@ export function AppShell({
               src="/images/app/icon-logo.svg"
               alt=""
               aria-hidden="true"
-              width={32}
-              height={32}
-              className="h-8 w-8 shrink-0"
+              width={30}
+              height={30}
+              className="h-[30px] w-[30px] shrink-0"
             />
-            <span className="text-[17px] font-bold tracking-[-0.01em] text-[#1e1e24]">
+            <span className="text-[16px] font-bold tracking-[-0.01em] text-[#1e1e24]">
               RuangSetara
             </span>
           </Link>

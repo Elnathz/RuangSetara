@@ -23,9 +23,13 @@ export const DEFAULT_PREFERENCES: AccessibilityPreferences = {
 
 const STORAGE_KEY = "ruangsetara.s1_15.accessibility_prefs.v1"
 const UPDATE_EVENT = "ruangsetara:accessibility-prefs-updated"
+const HIGH_CONTRAST_STORAGE_KEY = "ruangsetara.accessibility.high_contrast.v1"
+const HIGH_CONTRAST_UPDATE_EVENT = "ruangsetara:high-contrast-updated"
 
 let cachedRaw: string | null = null
 let cachedValue: AccessibilityPreferences = DEFAULT_PREFERENCES
+let cachedHighContrastRaw: string | null = null
+let cachedHighContrastValue = false
 
 function parsePreferences(raw: string | null): AccessibilityPreferences {
   if (!raw) return DEFAULT_PREFERENCES
@@ -107,6 +111,58 @@ export function saveLocalPreferences(prefs: AccessibilityPreferences): boolean {
     cachedRaw = raw
     cachedValue = prefs
     window.dispatchEvent(new Event(UPDATE_EVENT))
+    return true
+  } catch {
+    return false
+  }
+}
+
+export function getHighContrastSnapshot(): boolean {
+  if (typeof window === "undefined") return false
+  try {
+    const raw = window.localStorage.getItem(HIGH_CONTRAST_STORAGE_KEY)
+    if (raw !== cachedHighContrastRaw) {
+      cachedHighContrastRaw = raw
+      cachedHighContrastValue = raw === "1"
+    }
+    return cachedHighContrastValue
+  } catch {
+    return false
+  }
+}
+
+export function getServerHighContrastSnapshot(): boolean {
+  return false
+}
+
+export function subscribeHighContrast(listener: () => void): () => void {
+  if (typeof window === "undefined") {
+    return () => {}
+  }
+  const onStorage = (event: StorageEvent) => {
+    if (event.key === null || event.key === HIGH_CONTRAST_STORAGE_KEY) {
+      listener()
+    }
+  }
+  window.addEventListener("storage", onStorage)
+  window.addEventListener(HIGH_CONTRAST_UPDATE_EVENT, listener)
+  return () => {
+    window.removeEventListener("storage", onStorage)
+    window.removeEventListener(HIGH_CONTRAST_UPDATE_EVENT, listener)
+  }
+}
+
+export function saveHighContrastPreference(enabled: boolean): boolean {
+  if (typeof window === "undefined") return false
+  try {
+    const raw = enabled ? "1" : "0"
+    window.localStorage.setItem(HIGH_CONTRAST_STORAGE_KEY, raw)
+    cachedHighContrastRaw = raw
+    cachedHighContrastValue = enabled
+    if (typeof document !== "undefined") {
+      document.documentElement.dataset.highContrast = enabled ? "true" : "false"
+    }
+    window.dispatchEvent(new Event(HIGH_CONTRAST_UPDATE_EVENT))
     return true
   } catch {
     return false
