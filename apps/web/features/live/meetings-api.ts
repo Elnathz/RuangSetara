@@ -451,6 +451,41 @@ export async function endMeeting(
   )
 }
 
+export interface SetActiveSpeakerResponse {
+  meeting_id: string
+  room_epoch: number
+  active_speaker_id: string | null
+  speaker_epoch: number
+  accepted: boolean
+  status: string
+  reason: string | null
+}
+
+const VALID_LIVE_STATUS_SET = new Set<LiveTranslationStatus>([
+  "idle",
+  "listening",
+  "translating",
+  "signing",
+  "text_only",
+  "disrupted",
+])
+
+export function normalizeServerLiveStatus(
+  rawStatus: unknown,
+  activeSpeakerId: string | null
+): LiveTranslationStatus {
+  if (
+    typeof rawStatus === "string" &&
+    VALID_LIVE_STATUS_SET.has(rawStatus as LiveTranslationStatus)
+  ) {
+    return rawStatus as LiveTranslationStatus
+  }
+  if (rawStatus === "ready") {
+    return activeSpeakerId ? "listening" : "idle"
+  }
+  return "disrupted"
+}
+
 export async function getMeetingSnapshot(
   id: string,
   options?: { signal?: AbortSignal; fetchImpl?: typeof fetch }
@@ -464,10 +499,17 @@ export async function getMeetingSnapshot(
     }
   )
   if (!res.ok) return res
+  const activeSpeakerId =
+    typeof res.data.active_speaker_id === "string" &&
+    res.data.active_speaker_id.trim().length > 0
+      ? res.data.active_speaker_id.trim()
+      : null
   return {
     ...res,
     data: {
       ...res.data,
+      active_speaker_id: activeSpeakerId,
+      status: normalizeServerLiveStatus(res.data.status, activeSpeakerId),
       context_id: normalizeLearningContextId(res.data.context_id),
       participants: Array.isArray(res.data.participants)
         ? res.data.participants
@@ -575,6 +617,25 @@ export async function ejectMeetingParticipant(
     {
       method: "POST",
       body: { target_user_id: targetUserId.trim().toLowerCase() },
+      fetchImpl: options?.fetchImpl,
+    }
+  )
+}
+
+export async function setMeetingActiveSpeaker(
+  meetingId: string,
+  speakerId: string | null,
+  options?: { fetchImpl?: typeof fetch }
+): Promise<ApiResult<SetActiveSpeakerResponse>> {
+  const normalized =
+    speakerId && speakerId.trim().length > 0
+      ? speakerId.trim().toLowerCase()
+      : null
+  return apiRequest<SetActiveSpeakerResponse>(
+    `/api/v1/meetings/${encodeURIComponent(meetingId)}/speaker`,
+    {
+      method: "POST",
+      body: { speaker_id: normalized },
       fetchImpl: options?.fetchImpl,
     }
   )
