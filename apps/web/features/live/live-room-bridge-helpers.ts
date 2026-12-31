@@ -21,6 +21,11 @@ import type {
   LiveTurnIndicator,
 } from "./live-datachannel"
 import type {
+  LiveKitConnectionStatus,
+  LiveKitRoomController,
+  LocalMediaState,
+} from "./livekit-room-controller"
+import type {
   ServerMeetingSnapshot,
   ServerSnapshotParticipant,
   SetActiveSpeakerResponse,
@@ -415,6 +420,274 @@ export function updateMeetingMediaIntent(
     ...current,
     ...patch,
   }
+}
+
+export interface EffectiveLiveMediaState {
+  usingLiveKitMedia: boolean
+  micEnabled: boolean
+  cameraEnabled: boolean
+  screenActive: boolean
+  screenShareDisabled: boolean
+}
+
+/**
+ * Strictly separates server meeting media indicators from local preview
+ * `useMediaDevices` state so transport reconnects never read reset preview
+ * state or fall back to local getUserMedia controls.
+ */
+export function resolveEffectiveLiveMediaState(params: {
+  isServerMeeting: boolean
+  livekitStatus: LiveKitConnectionStatus
+  localLiveKitMedia: Pick<
+    LocalMediaState,
+    "micEnabled" | "cameraEnabled" | "screenEnabled"
+  >
+  serverMediaIntent: LiveMeetingMediaIntent | null
+  previewMedia: {
+    micEnabled: boolean
+    cameraEnabled: boolean
+    screenActive: boolean
+  }
+}): EffectiveLiveMediaState {
+  if (!params.isServerMeeting) {
+    return {
+      usingLiveKitMedia: false,
+      micEnabled: params.previewMedia.micEnabled,
+      cameraEnabled: params.previewMedia.cameraEnabled,
+      screenActive: params.previewMedia.screenActive,
+      screenShareDisabled: false,
+    }
+  }
+
+  const usingLiveKitMedia = params.livekitStatus === "connected"
+  if (usingLiveKitMedia) {
+    return {
+      usingLiveKitMedia: true,
+      micEnabled: params.localLiveKitMedia.micEnabled,
+      cameraEnabled: params.localLiveKitMedia.cameraEnabled,
+      screenActive: params.localLiveKitMedia.screenEnabled,
+      screenShareDisabled: false,
+    }
+  }
+
+  return {
+    usingLiveKitMedia: false,
+    micEnabled:
+      params.serverMediaIntent?.micEnabled ??
+      params.localLiveKitMedia.micEnabled,
+    cameraEnabled:
+      params.serverMediaIntent?.cameraEnabled ??
+      params.localLiveKitMedia.cameraEnabled,
+    screenActive: false,
+    screenShareDisabled: true,
+  }
+}
+
+export type LiveMediaToggleOutcome =
+  | {
+      route: "livekit"
+      ok: boolean
+      nextIntent: LiveMeetingMediaIntent
+      announcement: string | null
+    }
+  | {
+      route: "queued_for_reconnect"
+      ok: true
+      nextIntent: LiveMeetingMediaIntent
+      announcement: string
+    }
+  | {
+      route: "blocked_reconnecting"
+      ok: false
+      nextIntent: LiveMeetingMediaIntent
+      announcement: string
+    }
+  | {
+      route: "preview"
+      ok: true
+      nextIntent: LiveMeetingMediaIntent
+      announcement: null
+    }
+
+/**
+ * Coordinates mic/camera/screen toggle actions.
+ * On server meetings, preview `useMediaDevices` (`getUserMedia`/`getDisplayMedia`)
+ * is NEVER invoked, even during `reconnecting` or `disconnected`.
+ */
+export async function dispatchLiveMediaToggle(params: {
+  kind: "mic" | "camera" | "screen"
+  isServerMeeting: boolean
+  livekitStatus: LiveKitConnectionStatus
+  currentEnabled: boolean
+  deviceId?: string
+  intent: LiveMeetingMediaIntent
+  liveKitController: Pick<
+    LiveKitRoomController,
+    "setMicEnabled" | "setCameraEnabled" | "setScreenShareEnabled"
+  > | null
+  previewMedia: {
+    toggleMic: () => Promise<void>
+    toggleCamera: () => Promise<void>
+    toggleScreenShare: () => Promise<void>
+  }
+}): Promise<LiveMediaToggleOutcome> {
+  const nextEnabled = !params.currentEnabled
+
+  if (!params.isServerMeeting) {
+    if (params.kind === "mic") {
+      await params.previewMedia.toggleMic()
+      return {
+        route: "preview",
+        ok: true,
+        nextIntent: updateMeetingMediaIntent(params.intent, {
+          micEnabled: nextEnabled,
+          audioDeviceId: params.deviceId,
+        }),
+        announcement: null,
+      }
+    }
+    if (params.kind === "camera") {
+      await params.previewMedia.toggleCamera()
+      return {
+        route: "preview",
+        ok: true,
+        nextIntent: updateMeetingMediaIntent(params.intent, {
+          cameraEnabled: nextEnabled,
+          videoDeviceId: params.deviceId,
+        }),
+        announcement: null,
+      }
+    }
+    await params.previewMedia.toggleScreenShare()
+    return {
+      route: "preview",
+      ok: true,
+      nextIntent: params.intent,
+      announcement: null,
+    }
+  }
+
+  const connectedController =
+    params.livekitStatus === "connected" ? params.liveKitController : null
+
+  if (params.kind === "screen") {
+    if (!connectedController) {
+      return {
+        route: "blocked_reconnecting",
+        ok: false,
+        nextIntent: params.intent,
+        announcement:
+          "Berbagi layar tersedia kembali setelah koneksi ruang pulih.",
+      }
+    }
+    const ok = await connectedController.setScreenShareEnabled(nextEnabled)
+    return {
+      route: "livekit",
+      ok,
+      nextIntent: params.intent,
+      announcement:
+        !ok && nextEnabled
+          ? "Berbagi layar dibatalkan atau tidak diizinkan oleh browser."
+          : null,
+    }
+  }
+
+  if (!connectedController) {
+    const nextIntent =
+      params.kind === "mic"
+        ? updateMeetingMediaIntent(params.intent, {
+            micEnabled: nextEnabled,
+            audioDeviceId: params.deviceId,
+          })
+        : updateMeetingMediaIntent(params.intent, {
+            cameraEnabled: nextEnabled,
+            videoDeviceId: params.deviceId,
+          })
+    return {
+      route: "queued_for_reconnect",
+      ok: true,
+      nextIntent,
+      announcement:
+        params.kind === "mic"
+          ? "Pilihan mikrofon akan diterapkan otomatis saat koneksi ruang pulih."
+          : "Pilihan kamera akan diterapkan otomatis saat koneksi ruang pulih.",
+    }
+  }
+
+  let updatedIntent = params.intent
+  if (!nextEnabled) {
+    updatedIntent =
+      params.kind === "mic"
+        ? updateMeetingMediaIntent(params.intent, {
+            micEnabled: false,
+            audioDeviceId: params.deviceId,
+          })
+        : updateMeetingMediaIntent(params.intent, {
+            cameraEnabled: false,
+            videoDeviceId: params.deviceId,
+          })
+  }
+
+  const ok =
+    params.kind === "mic"
+      ? await connectedController.setMicEnabled(nextEnabled, params.deviceId)
+      : await connectedController.setCameraEnabled(nextEnabled, params.deviceId)
+
+  if (ok) {
+    updatedIntent =
+      params.kind === "mic"
+        ? updateMeetingMediaIntent(updatedIntent, {
+            micEnabled: nextEnabled,
+            audioDeviceId: params.deviceId,
+          })
+        : updateMeetingMediaIntent(updatedIntent, {
+            cameraEnabled: nextEnabled,
+            videoDeviceId: params.deviceId,
+          })
+  }
+
+  return {
+    route: "livekit",
+    ok,
+    nextIntent: updatedIntent,
+    announcement: ok
+      ? null
+      : params.kind === "mic"
+        ? "Gagal mengubah status mikrofon pada koneksi LiveKit. Periksa izin browser Anda."
+        : "Gagal mengubah status kamera pada koneksi LiveKit. Periksa izin browser Anda.",
+  }
+}
+
+/**
+ * Reconciles queued mic/camera intent to LiveKit after transport reconnect.
+ * Only touches tracks whose published state differs from the latest intent so
+ * unchanged muted devices never trigger unnecessary publish calls.
+ */
+export async function applyServerMediaIntentOnReconnect(params: {
+  controller: Pick<
+    LiveKitRoomController,
+    "getLocalMediaState" | "setMicEnabled" | "setCameraEnabled"
+  >
+  intent: LiveMeetingMediaIntent
+}): Promise<{ cameraApplied: boolean; micApplied: boolean }> {
+  const current = params.controller.getLocalMediaState()
+  let cameraApplied = false
+  let micApplied = false
+
+  if (current.cameraEnabled !== params.intent.cameraEnabled) {
+    cameraApplied = await params.controller.setCameraEnabled(
+      params.intent.cameraEnabled,
+      params.intent.videoDeviceId
+    )
+  }
+  if (current.micEnabled !== params.intent.micEnabled) {
+    micApplied = await params.controller.setMicEnabled(
+      params.intent.micEnabled,
+      params.intent.audioDeviceId
+    )
+  }
+
+  return { cameraApplied, micApplied }
 }
 
 /**

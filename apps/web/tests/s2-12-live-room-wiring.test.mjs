@@ -39,10 +39,13 @@ registerHooks({
 
 const { ConnectionState, RoomEvent, Track } = await import("livekit-client")
 const {
+  applyServerMediaIntentOnReconnect,
   decodeLiveChatPacket,
   dispatchLiveChatMessage,
+  dispatchLiveMediaToggle,
   encodeLiveChatPacket,
   evaluateSpeakerFloorResponse,
+  resolveEffectiveLiveMediaState,
   resolveLiveAvatarPresentation,
   resolveMeetingMediaIntent,
   shouldAdvanceLiveQueueOnCueEvent,
@@ -730,5 +733,258 @@ test("S2-12 PR #50 review #4: initial LiveKit connect failure transitions status
   const last = statusHistory[statusHistory.length - 1]
   assert.equal(last.status, "error")
   assert.match(last.err ?? "", /handshake refused/i)
+  await controller.dispose()
+})
+
+test("S2-12 PR #50 review #5: clicking mic/camera/screen during server reconnect never opens local getUserMedia and reconciles published LiveKit tracks on reconnect", async () => {
+  let getUserMediaCalls = 0
+  let getDisplayMediaCalls = 0
+  const openedLocalTracks = []
+
+  const previewMedia = {
+    micEnabled: false,
+    cameraEnabled: false,
+    screenActive: false,
+    toggleMic: async () => {
+      getUserMediaCalls += 1
+      openedLocalTracks.push({ kind: "audio", active: true })
+      previewMedia.micEnabled = !previewMedia.micEnabled
+    },
+    toggleCamera: async () => {
+      getUserMediaCalls += 1
+      openedLocalTracks.push({ kind: "video", active: true })
+      previewMedia.cameraEnabled = !previewMedia.cameraEnabled
+    },
+    toggleScreenShare: async () => {
+      getDisplayMediaCalls += 1
+      openedLocalTracks.push({ kind: "screen", active: true })
+      previewMedia.screenActive = !previewMedia.screenActive
+    },
+  }
+
+  const listeners = new Map()
+  const pubs = new Map()
+  const livekitCalls = []
+  let livekitStatus = "disconnected"
+  let localLiveKitMedia = EMPTY_LOCAL_MEDIA_STATE
+
+  const fakeRoom = {
+    state: ConnectionState.Disconnected,
+    remoteParticipants: new Map(),
+    localParticipant: {
+      identity: HOST_ID,
+      trackPublications: pubs,
+      isCameraEnabled: false,
+      isMicrophoneEnabled: false,
+      isScreenShareEnabled: false,
+      setCameraEnabled: async (enabled, opts) => {
+        livekitCalls.push({ kind: "camera", enabled, opts })
+        fakeRoom.localParticipant.isCameraEnabled = enabled
+        if (enabled) {
+          pubs.set("cam", {
+            source: Track.Source.Camera,
+            isMuted: false,
+            track: { kind: "video", sid: "LK_CAM" },
+          })
+        } else {
+          pubs.delete("cam")
+        }
+        return undefined
+      },
+      setMicrophoneEnabled: async (enabled, opts) => {
+        livekitCalls.push({ kind: "mic", enabled, opts })
+        fakeRoom.localParticipant.isMicrophoneEnabled = enabled
+        if (enabled) {
+          pubs.set("mic", {
+            source: Track.Source.Microphone,
+            isMuted: false,
+            track: { kind: "audio", sid: "LK_MIC" },
+          })
+        } else {
+          pubs.delete("mic")
+        }
+        return undefined
+      },
+      setScreenShareEnabled: async () => undefined,
+      publishData: async () => {},
+    },
+    on(ev, fn) {
+      if (!listeners.has(ev)) listeners.set(ev, new Set())
+      listeners.get(ev).add(fn)
+    },
+    off(ev, fn) {
+      listeners.get(ev)?.delete(fn)
+    },
+    emit(ev, ...args) {
+      for (const fn of listeners.get(ev) ?? []) fn(...args)
+    },
+    async connect() {
+      fakeRoom.state = ConnectionState.Connected
+    },
+    async disconnect() {
+      fakeRoom.state = ConnectionState.Disconnected
+    },
+  }
+
+  let intent = resolveMeetingMediaIntent(null, ROOM_ID, {
+    micEnabled: true,
+    cameraEnabled: true,
+    audioDeviceId: "mic-1",
+    videoDeviceId: "cam-1",
+  })
+
+  let reconnectApplyPromise = Promise.resolve({
+    cameraApplied: false,
+    micApplied: false,
+  })
+
+  const controller = createLiveKitRoomController(
+    {
+      onConnectionStatusChange: (status) => {
+        livekitStatus = status
+      },
+      onLocalMediaChange: (local) => {
+        localLiveKitMedia = local
+      },
+      onReconnected: () => {
+        reconnectApplyPromise = applyServerMediaIntentOnReconnect({
+          controller,
+          intent,
+        })
+      },
+    },
+    { createRoom: () => fakeRoom }
+  )
+
+  assert.equal(
+    await controller.connect({ url: "wss://lk.example.test", token: "jwt-1" }),
+    true
+  )
+  await controller.setCameraEnabled(true, intent.videoDeviceId)
+  await controller.setMicEnabled(true, intent.audioDeviceId)
+  assert.equal(livekitStatus, "connected")
+  assert.equal(pubs.size, 2)
+
+  // Drop transport into reconnecting
+  fakeRoom.state = ConnectionState.Reconnecting
+  fakeRoom.emit(RoomEvent.Reconnecting)
+  assert.equal(livekitStatus, "reconnecting")
+
+  // UI must still reflect server intent (ON, ON), NOT reset preview state (OFF, OFF)
+  const whileReconnecting = resolveEffectiveLiveMediaState({
+    isServerMeeting: true,
+    livekitStatus,
+    localLiveKitMedia,
+    serverMediaIntent: intent,
+    previewMedia,
+  })
+  assert.equal(whileReconnecting.micEnabled, true)
+  assert.equal(whileReconnecting.cameraEnabled, true)
+  assert.equal(whileReconnecting.screenShareDisabled, true)
+
+  // Click Mic OFF, Camera OFF, and Screen Share while reconnecting
+  const micOffOutcome = await dispatchLiveMediaToggle({
+    kind: "mic",
+    isServerMeeting: true,
+    livekitStatus,
+    currentEnabled: whileReconnecting.micEnabled,
+    deviceId: intent.audioDeviceId,
+    intent,
+    liveKitController: controller,
+    previewMedia,
+  })
+  intent = micOffOutcome.nextIntent
+  assert.equal(micOffOutcome.route, "queued_for_reconnect")
+
+  const camOffOutcome = await dispatchLiveMediaToggle({
+    kind: "camera",
+    isServerMeeting: true,
+    livekitStatus,
+    currentEnabled: whileReconnecting.cameraEnabled,
+    deviceId: intent.videoDeviceId,
+    intent,
+    liveKitController: controller,
+    previewMedia,
+  })
+  intent = camOffOutcome.nextIntent
+  assert.equal(camOffOutcome.route, "queued_for_reconnect")
+
+  const screenOutcome = await dispatchLiveMediaToggle({
+    kind: "screen",
+    isServerMeeting: true,
+    livekitStatus,
+    currentEnabled: false,
+    intent,
+    liveKitController: controller,
+    previewMedia,
+  })
+  assert.equal(screenOutcome.route, "blocked_reconnecting")
+
+  // Zero local preview getUserMedia / getDisplayMedia calls or leaked local tracks
+  assert.equal(getUserMediaCalls, 0)
+  assert.equal(getDisplayMediaCalls, 0)
+  assert.equal(openedLocalTracks.length, 0)
+
+  const queuedView = resolveEffectiveLiveMediaState({
+    isServerMeeting: true,
+    livekitStatus,
+    localLiveKitMedia,
+    serverMediaIntent: intent,
+    previewMedia,
+  })
+  assert.equal(queuedView.micEnabled, false)
+  assert.equal(queuedView.cameraEnabled, false)
+
+  // Reconnect completes: queued OFF intent is applied to LiveKit publications
+  fakeRoom.state = ConnectionState.Connected
+  fakeRoom.emit(RoomEvent.Reconnected)
+  await reconnectApplyPromise
+
+  assert.equal(livekitStatus, "connected")
+  assert.equal(getUserMediaCalls, 0)
+  assert.equal(openedLocalTracks.length, 0)
+  assert.equal(controller.getLocalMediaState().micEnabled, false)
+  assert.equal(controller.getLocalMediaState().cameraEnabled, false)
+  assert.equal(pubs.size, 0)
+
+  // Second reconnect cycle: toggle Mic ON & Camera ON while reconnecting -> published after reconnect
+  fakeRoom.state = ConnectionState.Reconnecting
+  fakeRoom.emit(RoomEvent.Reconnecting)
+
+  const micOnOutcome = await dispatchLiveMediaToggle({
+    kind: "mic",
+    isServerMeeting: true,
+    livekitStatus,
+    currentEnabled: false,
+    deviceId: "mic-1",
+    intent,
+    liveKitController: controller,
+    previewMedia,
+  })
+  intent = micOnOutcome.nextIntent
+
+  const camOnOutcome = await dispatchLiveMediaToggle({
+    kind: "camera",
+    isServerMeeting: true,
+    livekitStatus,
+    currentEnabled: false,
+    deviceId: "cam-1",
+    intent,
+    liveKitController: controller,
+    previewMedia,
+  })
+  intent = camOnOutcome.nextIntent
+
+  assert.equal(getUserMediaCalls, 0)
+  assert.equal(openedLocalTracks.length, 0)
+
+  fakeRoom.state = ConnectionState.Connected
+  fakeRoom.emit(RoomEvent.Reconnected)
+  await reconnectApplyPromise
+
+  assert.equal(getUserMediaCalls, 0)
+  assert.equal(controller.getLocalMediaState().micEnabled, true)
+  assert.equal(controller.getLocalMediaState().cameraEnabled, true)
+  assert.equal(pubs.size, 2)
   await controller.dispose()
 })

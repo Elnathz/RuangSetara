@@ -77,14 +77,16 @@ import {
 import { LiveMediaStage } from "@/features/live/live-media-stage"
 import {
   LIVE_CHAT_TOPIC,
+  applyServerMediaIntentOnReconnect,
   decodeLiveChatPacket,
   dispatchLiveChatMessage,
+  dispatchLiveMediaToggle,
   evaluateSpeakerFloorResponse,
+  resolveEffectiveLiveMediaState,
   resolveLiveAvatarPresentation,
   resolveMeetingMediaIntent,
   shouldAdvanceLiveQueueOnCueEvent,
   toLiveSnapshotSyncInput,
-  updateMeetingMediaIntent,
   type LiveMeetingMediaIntent,
 } from "@/features/live/live-room-bridge-helpers"
 import {
@@ -320,6 +322,8 @@ export function LiveRoomView({
   const [chatSending, setChatSending] = useState(false)
   const chatTimestampsRef = useRef<number[]>([])
   const meetingMediaIntentRef = useRef<LiveMeetingMediaIntent | null>(null)
+  const [serverMediaIntentState, setServerMediaIntentState] =
+    useState<LiveMeetingMediaIntent | null>(null)
 
   const getCurrentMeetingMediaIntent = useCallback((): LiveMeetingMediaIntent => {
     const resolved = resolveMeetingMediaIntent(
@@ -720,16 +724,23 @@ export function LiveRoomView({
     return () => window.clearInterval(id)
   }, [repeatCooldownUntilMs])
 
-  const usingLiveKitMedia = isServerMeeting && livekitStatus === "connected"
-  const effectiveMicEnabled = usingLiveKitMedia
-    ? localLiveKitMedia.micEnabled
-    : media.micEnabled
-  const effectiveCameraEnabled = usingLiveKitMedia
-    ? localLiveKitMedia.cameraEnabled
-    : media.cameraEnabled
-  const effectiveScreenActive = usingLiveKitMedia
-    ? localLiveKitMedia.screenEnabled
-    : Boolean(media.screenStream)
+  const {
+    usingLiveKitMedia,
+    micEnabled: effectiveMicEnabled,
+    cameraEnabled: effectiveCameraEnabled,
+    screenActive: effectiveScreenActive,
+    screenShareDisabled,
+  } = resolveEffectiveLiveMediaState({
+    isServerMeeting,
+    livekitStatus,
+    localLiveKitMedia,
+    serverMediaIntent: serverMediaIntentState,
+    previewMedia: {
+      micEnabled: media.micEnabled,
+      cameraEnabled: media.cameraEnabled,
+      screenActive: Boolean(media.screenStream),
+    },
+  })
 
   // Periodic 500ms tick for DataChannel 8s caption deadline and 6s bot watchdog / 20s warmup
   useEffect(() => {
@@ -780,6 +791,12 @@ export function LiveRoomView({
       onReconnected: () => {
         if (cancelled) return
         void fetchSnapshotOnce()
+        const latestIntent = getCurrentMeetingMediaIntent()
+        setServerMediaIntentState(latestIntent)
+        void applyServerMediaIntentOnReconnect({
+          controller,
+          intent: latestIntent,
+        })
       },
       onDataReceived: ({ payload, participantIdentity, topic }) => {
         if (cancelled) return
@@ -822,6 +839,7 @@ export function LiveRoomView({
       .then((connected) => {
         if (!connected || cancelled) return
         const intent = getCurrentMeetingMediaIntent()
+        setServerMediaIntentState(intent)
         if (intent.cameraEnabled) {
           void controller.setCameraEnabled(true, intent.videoDeviceId)
         }
@@ -1023,101 +1041,73 @@ export function LiveRoomView({
     session.profile?.display_name || prefs.displayName || "Pengguna Contoh"
 
   const handleToggleMic = useCallback(async () => {
-    const nextEnabled = !effectiveMicEnabled
-    const deviceId = media.selectedMicId || undefined
-    if (!nextEnabled) {
-      meetingMediaIntentRef.current = updateMeetingMediaIntent(
-        getCurrentMeetingMediaIntent(),
-        { micEnabled: false, audioDeviceId: deviceId }
-      )
-    }
-
-    if (usingLiveKitMedia && liveKitControllerRef.current) {
-      const ok = await liveKitControllerRef.current.setMicEnabled(
-        nextEnabled,
-        deviceId
-      )
-      if (ok) {
-        meetingMediaIntentRef.current = updateMeetingMediaIntent(
-          getCurrentMeetingMediaIntent(),
-          { micEnabled: nextEnabled, audioDeviceId: deviceId }
-        )
-      } else {
-        setLiveAnnouncement(
-          "Gagal mengubah status mikrofon pada koneksi LiveKit. Periksa izin browser Anda."
-        )
-      }
-      return
-    }
-    await media.toggleMic()
-    if (nextEnabled) {
-      meetingMediaIntentRef.current = updateMeetingMediaIntent(
-        getCurrentMeetingMediaIntent(),
-        { micEnabled: true, audioDeviceId: deviceId }
-      )
+    const outcome = await dispatchLiveMediaToggle({
+      kind: "mic",
+      isServerMeeting,
+      livekitStatus,
+      currentEnabled: effectiveMicEnabled,
+      deviceId: media.selectedMicId || undefined,
+      intent: getCurrentMeetingMediaIntent(),
+      liveKitController: liveKitControllerRef.current,
+      previewMedia: media,
+    })
+    meetingMediaIntentRef.current = outcome.nextIntent
+    setServerMediaIntentState(outcome.nextIntent)
+    if (outcome.announcement) {
+      setLiveAnnouncement(outcome.announcement)
     }
   }, [
     effectiveMicEnabled,
     getCurrentMeetingMediaIntent,
+    isServerMeeting,
+    livekitStatus,
     media,
-    usingLiveKitMedia,
   ])
 
   const handleToggleCamera = useCallback(async () => {
-    const nextEnabled = !effectiveCameraEnabled
-    const deviceId = media.selectedCameraId || undefined
-    if (!nextEnabled) {
-      meetingMediaIntentRef.current = updateMeetingMediaIntent(
-        getCurrentMeetingMediaIntent(),
-        { cameraEnabled: false, videoDeviceId: deviceId }
-      )
-    }
-
-    if (usingLiveKitMedia && liveKitControllerRef.current) {
-      const ok = await liveKitControllerRef.current.setCameraEnabled(
-        nextEnabled,
-        deviceId
-      )
-      if (ok) {
-        meetingMediaIntentRef.current = updateMeetingMediaIntent(
-          getCurrentMeetingMediaIntent(),
-          { cameraEnabled: nextEnabled, videoDeviceId: deviceId }
-        )
-      } else {
-        setLiveAnnouncement(
-          "Gagal mengubah status kamera pada koneksi LiveKit. Periksa izin browser Anda."
-        )
-      }
-      return
-    }
-    await media.toggleCamera()
-    if (nextEnabled) {
-      meetingMediaIntentRef.current = updateMeetingMediaIntent(
-        getCurrentMeetingMediaIntent(),
-        { cameraEnabled: true, videoDeviceId: deviceId }
-      )
+    const outcome = await dispatchLiveMediaToggle({
+      kind: "camera",
+      isServerMeeting,
+      livekitStatus,
+      currentEnabled: effectiveCameraEnabled,
+      deviceId: media.selectedCameraId || undefined,
+      intent: getCurrentMeetingMediaIntent(),
+      liveKitController: liveKitControllerRef.current,
+      previewMedia: media,
+    })
+    meetingMediaIntentRef.current = outcome.nextIntent
+    setServerMediaIntentState(outcome.nextIntent)
+    if (outcome.announcement) {
+      setLiveAnnouncement(outcome.announcement)
     }
   }, [
     effectiveCameraEnabled,
     getCurrentMeetingMediaIntent,
+    isServerMeeting,
+    livekitStatus,
     media,
-    usingLiveKitMedia,
   ])
 
   const handleToggleScreenShare = useCallback(async () => {
-    if (usingLiveKitMedia && liveKitControllerRef.current) {
-      const ok = await liveKitControllerRef.current.setScreenShareEnabled(
-        !effectiveScreenActive
-      )
-      if (!ok && !effectiveScreenActive) {
-        setLiveAnnouncement(
-          "Berbagi layar dibatalkan atau tidak diizinkan oleh browser."
-        )
-      }
-      return
+    const outcome = await dispatchLiveMediaToggle({
+      kind: "screen",
+      isServerMeeting,
+      livekitStatus,
+      currentEnabled: effectiveScreenActive,
+      intent: getCurrentMeetingMediaIntent(),
+      liveKitController: liveKitControllerRef.current,
+      previewMedia: media,
+    })
+    if (outcome.announcement) {
+      setLiveAnnouncement(outcome.announcement)
     }
-    await media.toggleScreenShare()
-  }, [effectiveScreenActive, media, usingLiveKitMedia])
+  }, [
+    effectiveScreenActive,
+    getCurrentMeetingMediaIntent,
+    isServerMeeting,
+    livekitStatus,
+    media,
+  ])
 
   const handleAvatarSequenceCueChange = useCallback(
     (event: SequenceCueChangeEvent) => {
@@ -2157,12 +2147,12 @@ export function LiveRoomView({
               roster={serverRoster}
               localMedia={localLiveKitMedia}
               fallbackLocalCameraStream={
-                !usingLiveKitMedia && media.cameraEnabled
+                !isServerMeeting && media.cameraEnabled
                   ? media.cameraStream
                   : null
               }
               fallbackLocalScreenStream={
-                !usingLiveKitMedia ? media.screenStream : null
+                !isServerMeeting ? media.screenStream : null
               }
               remoteParticipants={remoteMediaParticipants}
               previewCaptionHint={
@@ -2769,10 +2759,11 @@ export function LiveRoomView({
             <div className="flex flex-wrap items-center gap-2">
               <button
                 type="button"
+                disabled={screenShareDisabled}
                 aria-pressed={effectiveScreenActive}
                 onClick={() => void handleToggleScreenShare()}
                 className={[
-                  "inline-flex min-h-10 items-center gap-1.5 rounded-full px-3.5 text-[12px] font-semibold",
+                  "inline-flex min-h-10 items-center gap-1.5 rounded-full px-3.5 text-[12px] font-semibold disabled:cursor-not-allowed disabled:opacity-55",
                   effectiveScreenActive
                     ? "bg-[#9312aa] text-white"
                     : "border border-[#453c57] bg-[#1b1822] text-white",
@@ -2987,10 +2978,11 @@ export function LiveRoomView({
 
           <button
             type="button"
+            disabled={screenShareDisabled}
             aria-pressed={effectiveScreenActive}
             onClick={() => void handleToggleScreenShare()}
             className={[
-              "inline-flex min-h-[42px] shrink-0 items-center gap-1.5 rounded-full px-3 text-[12px] font-semibold transition-colors lg:gap-2 lg:px-4 lg:text-[13px]",
+              "inline-flex min-h-[42px] shrink-0 items-center gap-1.5 rounded-full px-3 text-[12px] font-semibold transition-colors disabled:cursor-not-allowed disabled:opacity-55 lg:gap-2 lg:px-4 lg:text-[13px]",
               effectiveScreenActive
                 ? "bg-[#9312aa] text-white hover:bg-[#7b0f8f]"
                 : "bg-[#262130] text-white hover:bg-[#352e42]",
