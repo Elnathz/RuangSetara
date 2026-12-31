@@ -6,9 +6,10 @@ import { Alert } from "@/components/ui"
 import {
   formatDurationHuman,
   formatFileSizeMb,
-  type StudioAssetStatus,
-  type StudioJobStage,
 } from "./contracts"
+import {
+  buildStudioProcessingViewModel,
+} from "./studio-processing-progress"
 import {
   getStudioAssetDetail,
   type ServerStudioAssetDetail,
@@ -20,114 +21,6 @@ export interface StudioProcessingModalProps {
   onClose: () => void
   onAssetUpdated: (updated: ServerStudioAssetDetail) => void
   onRequestDelete: (asset: ServerStudioAssetListItem) => void
-}
-
-type StepVisualState = "done" | "active" | "waiting"
-
-interface StepDescriptor {
-  id: string
-  title: string
-  description: string
-  state: StepVisualState
-}
-
-function resolveStageRank(
-  assetStatus: StudioAssetStatus,
-  jobStage: StudioJobStage | null
-): number {
-  if (assetStatus === "ready") return 4
-  if (assetStatus === "uploading") return 0
-  if (assetStatus === "queued") return 1
-  if (assetStatus === "processing") {
-    switch (jobStage) {
-      case "validating":
-        return 0
-      case "extracting_audio":
-      case "stt":
-        return 1
-      case "translating":
-        return 2
-      case "saving_manifest":
-        return 3
-      default:
-        return 2
-    }
-  }
-  return 0
-}
-
-function resolveProgressPercent(
-  assetStatus: StudioAssetStatus,
-  jobStage: StudioJobStage | null,
-  rawProgress: number | null
-): number {
-  if (assetStatus === "ready") return 100
-  if (typeof rawProgress === "number" && Number.isFinite(rawProgress)) {
-    const normalized = rawProgress <= 1 ? rawProgress * 100 : rawProgress
-    return Math.max(0, Math.min(99, Math.round(normalized)))
-  }
-  if (assetStatus === "uploading") return 15
-  if (assetStatus === "queued") return 25
-  if (assetStatus === "processing") {
-    switch (jobStage) {
-      case "validating":
-        return 20
-      case "extracting_audio":
-      case "stt":
-        return 45
-      case "translating":
-        return 65
-      case "saving_manifest":
-        return 85
-      default:
-        return 65
-    }
-  }
-  return 0
-}
-
-function buildSteps(
-  format: string,
-  assetStatus: StudioAssetStatus,
-  jobStage: StudioJobStage | null
-): StepDescriptor[] {
-  const rank = resolveStageRank(assetStatus, jobStage)
-  const stateAt = (index: number): StepVisualState => {
-    if (rank > index) return "done"
-    if (rank === index && assetStatus !== "failed") return "active"
-    return "waiting"
-  }
-
-  return [
-    {
-      id: "validate",
-      title: "File diterima & divalidasi",
-      description: `Format ${format} sesuai batas 150 MB / 10 menit.`,
-      state: stateAt(0),
-    },
-    {
-      id: "stt",
-      title: "Mengenali ucapan Bahasa Indonesia",
-      description:
-        rank > 1
-          ? "Transkrip awal dan penanda waktu berhasil dibuat."
-          : "Mengekstrak audio dan mengenali potongan ucapan Bahasa Indonesia.",
-      state: stateAt(1),
-    },
-    {
-      id: "translate",
-      title: "Menyusun padanan & gerakan BISINDO",
-      description:
-        "Memetakan kosakata yang didukung ke avatar 3D sesuai konteks materi.",
-      state: stateAt(2),
-    },
-    {
-      id: "sync",
-      title: "Menyelaraskan subtitle & avatar",
-      description: "Materi siap diputar setelah tahap ini selesai.",
-      state: stateAt(3),
-    },
-  ]
 }
 
 export function StudioProcessingModal({
@@ -219,17 +112,21 @@ export function StudioProcessingModal({
     detail && detail.asset_id === asset.asset_id ? detail : null
   const currentStatus = liveAsset?.status ?? asset.status
   const job = liveAsset?.job ?? null
-  const isPausedForLive = job?.status === "paused"
-  const progressPct = resolveProgressPercent(
-    currentStatus,
-    job?.stage ?? null,
-    job?.progress ?? null
-  )
-  const steps = buildSteps(
-    asset.source_format,
-    currentStatus,
-    job?.stage ?? null
-  )
+  const viewModel = buildStudioProcessingViewModel({
+    format: asset.source_format,
+    assetStatus: currentStatus,
+    jobStatus: job?.status ?? null,
+    jobStage: job?.stage ?? null,
+    rawProgress: job?.progress ?? null,
+  })
+  const {
+    progressPercent,
+    ariaValueNow,
+    progressLabel,
+    progressValueLabel,
+    isPausedForLive,
+    steps,
+  } = viewModel
 
   const durationText =
     typeof (liveAsset?.duration_ms ?? asset.duration_ms) === "number" &&
@@ -321,28 +218,38 @@ export function StudioProcessingModal({
           <div className="space-y-2 rounded-[16px] bg-[#f8f6fb] px-[18px] py-3.5">
             <div className="flex items-center justify-between gap-2">
               <p className="text-[12px] font-semibold text-[#1e1e24]">
-                {currentStatus === "ready"
-                  ? "Pengolahan selesai"
-                  : isPausedForLive
-                    ? "Menunggu giliran (Live aktif)"
-                    : "Progres pengolahan otomatis"}
+                {progressLabel}
               </p>
-              <p className="text-[14px] font-extrabold text-[#9312aa]">
-                {progressPct}%
-              </p>
+              {progressValueLabel ? (
+                <p className="text-[14px] font-extrabold text-[#9312aa]">
+                  {progressValueLabel}
+                </p>
+              ) : null}
             </div>
             <div
               role="progressbar"
-              aria-valuenow={progressPct}
+              aria-valuenow={ariaValueNow}
+              aria-valuetext={progressValueLabel ?? undefined}
               aria-valuemin={0}
               aria-valuemax={100}
               aria-label="Progres pengolahan otomatis materi Studio"
               className="h-2.5 w-full overflow-hidden rounded-full bg-[#e6ddf0]"
             >
-              <div
-                className="h-full rounded-full bg-[#9312aa] transition-all duration-300"
-                style={{ width: `${progressPct}%` }}
-              />
+              {progressPercent !== null ? (
+                <div
+                  className="h-full rounded-full bg-[#9312aa] transition-all duration-300"
+                  style={{ width: `${progressPercent}%` }}
+                />
+              ) : currentStatus === "failed" ? (
+                <div className="h-full w-0 rounded-full bg-[#b91c1c]" />
+              ) : (
+                <div
+                  className={[
+                    "h-full w-1/3 rounded-full bg-[#9312aa]/65",
+                    isPausedForLive ? "" : "animate-pulse",
+                  ].join(" ")}
+                />
+              )}
             </div>
           </div>
 
@@ -356,6 +263,18 @@ export function StudioProcessingModal({
               {steps.map((step) => {
                 const isDone = step.state === "done"
                 const isActive = step.state === "active"
+                const isPaused = step.state === "paused"
+                const isFailed = step.state === "failed"
+                const badgeText = isDone
+                  ? "Selesai"
+                  : isActive
+                    ? "Diproses"
+                    : isPaused
+                      ? "Dijeda"
+                      : isFailed
+                        ? "Gagal"
+                        : "Menunggu"
+
                 return (
                   <li
                     key={step.id}
@@ -363,7 +282,9 @@ export function StudioProcessingModal({
                       "flex items-center gap-3 rounded-[16px] px-3.5 py-3",
                       isActive
                         ? "bg-[#fdfb95] shadow-[0_8px_18px_-3px_rgba(36,18,54,0.06),0_2px_6px_0_rgba(36,18,54,0.04)]"
-                        : "bg-[#f8f6fb]",
+                        : isFailed
+                          ? "bg-[#fef2f2]"
+                          : "bg-[#f8f6fb]",
                     ].join(" ")}
                   >
                     <span
@@ -374,7 +295,9 @@ export function StudioProcessingModal({
                           ? "bg-[#dcfce7]"
                           : isActive
                             ? "bg-white"
-                            : "bg-[#f4f1f8]",
+                            : isFailed
+                              ? "bg-[#fee2e2]"
+                              : "bg-[#f4f1f8]",
                       ].join(" ")}
                     >
                       {/* eslint-disable-next-line @next/next/no-img-element */}
@@ -400,7 +323,11 @@ export function StudioProcessingModal({
                       <p
                         className={[
                           "text-[11px] leading-snug",
-                          isActive ? "text-[#4a4300]" : "text-[#5c5c66]",
+                          isActive
+                            ? "text-[#4a4300]"
+                            : isFailed
+                              ? "text-[#991b1b]"
+                              : "text-[#5c5c66]",
                         ].join(" ")}
                       >
                         {step.description}
@@ -414,14 +341,14 @@ export function StudioProcessingModal({
                           ? "bg-[#dcfce7] text-[#15803d]"
                           : isActive
                             ? "bg-white text-[#4a4300]"
-                            : "bg-[#ece8f2] text-[#4c4c57]",
+                            : isPaused
+                              ? "bg-[#fef3c7] text-[#92400e]"
+                              : isFailed
+                                ? "bg-[#fee2e2] text-[#b91c1c]"
+                                : "bg-[#ece8f2] text-[#4c4c57]",
                       ].join(" ")}
                     >
-                      {isDone
-                        ? "Selesai"
-                        : isActive
-                          ? "Diproses"
-                          : "Menunggu"}
+                      {badgeText}
                     </span>
                   </li>
                 )
