@@ -7,8 +7,7 @@
  */
 
 import {
-  DEFAULT_LEARNING_CONTEXT,
-  LEARNING_CONTEXT_OPTIONS,
+  readLearningContext,
   type LearningContextId,
 } from "@/features/live/contracts"
 import {
@@ -133,9 +132,6 @@ const STUDIO_RETURN_PATTERNS = [
 ]
 const UUID_PATTERN =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i
-const VALID_CONTEXT_SET = new Set<string>(
-  LEARNING_CONTEXT_OPTIONS.map((item) => item.id)
-)
 const VALID_STATUS_SET = new Set<StudioAssetStatus>([
   "uploading",
   "queued",
@@ -165,9 +161,7 @@ export function isStudioUuid(value: string): boolean {
 }
 
 export function normalizeStudioContextId(value: unknown): LearningContextId {
-  return typeof value === "string" && VALID_CONTEXT_SET.has(value)
-    ? (value as LearningContextId)
-    : DEFAULT_LEARNING_CONTEXT
+  return readLearningContext(value)
 }
 
 export function normalizeStudioAssetStatus(value: unknown): StudioAssetStatus {

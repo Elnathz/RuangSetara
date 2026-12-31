@@ -430,7 +430,7 @@ test("meetings-api covers all 9 S2-02 endpoints, Studio assets, and join ticket 
   const meetingUuid = "550e8400-e29b-41d4-a716-446655440000"
   try {
     // 1. Create across all 4 FR-13 contexts
-    for (const ctxId of ["general", "ipa_wujud", "math_bangun_datar", "db_basic"]) {
+    for (const ctxId of ["general", "ipa_wujud", "math_bangun_datar", "pti_basic"]) {
       const created = await createMeeting(
         {
           title: `Kelas ${ctxId}`,
@@ -500,7 +500,7 @@ test("meetings-api covers all 9 S2-02 endpoints, Studio assets, and join ticket 
     // 3. Patch meeting
     const patched = await updateMeeting(
       meetingUuid,
-      { title: "IPA Revisi", context_id: "db_basic" },
+      { title: "IPA Revisi", context_id: "pti_basic" },
       async (url, init) => {
         assert.equal(url, `/api/v1/meetings/${meetingUuid}`)
         assert.equal(init.method, "PATCH")
@@ -510,7 +510,7 @@ test("meetings-api covers all 9 S2-02 endpoints, Studio assets, and join ticket 
             code: "RS7K4M2P",
             title: "IPA Revisi",
             description: null,
-            context_id: "db_basic",
+            context_id: "pti_basic",
             scheduled_at: null,
             planned_minutes: 45,
             status: "scheduled",
@@ -521,7 +521,7 @@ test("meetings-api covers all 9 S2-02 endpoints, Studio assets, and join ticket 
       }
     )
     assert.equal(patched.ok, true)
-    assert.equal(patched.data.context_id, "db_basic")
+    assert.equal(patched.data.context_id, "pti_basic")
 
     // 4. Resolve by code (uppercases raw input)
     const resolved = await resolveMeetingByCode(" rs7k4m2p ", async (url) => {
@@ -531,7 +531,7 @@ test("meetings-api covers all 9 S2-02 endpoints, Studio assets, and join ticket 
           id: meetingUuid,
           code: "RS7K4M2P",
           title: "IPA Revisi",
-          context_id: "db_basic",
+          context_id: "pti_basic",
           scheduled_at: null,
           planned_minutes: 45,
           status: "scheduled",
@@ -554,7 +554,7 @@ test("meetings-api covers all 9 S2-02 endpoints, Studio assets, and join ticket 
           id: meetingUuid,
           status: "active",
           room_epoch: 1,
-          context_id: "db_basic",
+          context_id: "pti_basic",
           started_at: "2026-12-30T02:00:00Z",
         },
         request_id: "r-start",
@@ -570,7 +570,7 @@ test("meetings-api covers all 9 S2-02 endpoints, Studio assets, and join ticket 
         data: {
           meeting_id: meetingUuid,
           status: "active",
-          context_id: "db_basic",
+          context_id: "pti_basic",
           room_epoch: 1,
           livekit_url: "wss://lk.example.test",
           token: "jwt-token-123",
@@ -591,7 +591,7 @@ test("meetings-api covers all 9 S2-02 endpoints, Studio assets, and join ticket 
     })
     const loadedTicket = loadMeetingJoinTicket(meetingUuid)
     assert.equal(loadedTicket?.token, "jwt-token-123")
-    assert.equal(loadedTicket?.context_id, "db_basic")
+    assert.equal(loadedTicket?.context_id, "pti_basic")
     clearMeetingJoinTicket(meetingUuid)
     assert.equal(loadMeetingJoinTicket(meetingUuid), null)
 
@@ -926,4 +926,13 @@ test("stale GET /me and PATCH /me responses are ignored after logout and after s
       globalThis.window = prevWindow
     }
   }
+})
+
+
+test("read current and historical FR-13 identifiers without relabeling", async () => {
+  const { normalizeLearningContextId } = await import("../features/live/meetings-api.ts")
+  for (const id of ["pti_basic", "db_basic"]) {
+    assert.equal(normalizeLearningContextId(id), id)
+  }
+  assert.equal(normalizeLearningContextId("unknown"), "general")
 })

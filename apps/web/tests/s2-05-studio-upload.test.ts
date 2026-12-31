@@ -400,3 +400,11 @@ test("getStudioAssetDetailForUser computes can_retry across unverified source, a
   })
   assert.equal(missing, null)
 })
+
+test("accept all current contexts and reject retired context on new writes", () => {
+  const asset = { title: "PTI", format: "mp4", bytes: 123 }
+  for (const context_id of ["general", "ipa_wujud", "math_bangun_datar", "pti_basic"]) {
+    assert.equal(validateStudioUploadInitInput({ ...asset, context_id }).ok, true)
+  }
+  assert.equal(validateStudioUploadInitInput({ ...asset, context_id: "db_basic" }).ok, false)
+})

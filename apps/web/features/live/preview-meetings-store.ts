@@ -15,6 +15,7 @@ import {
 import {
   DEFAULT_LEARNING_CONTEXT,
   LEARNING_CONTEXT_OPTIONS,
+  readLearningContext,
   MAX_LIVE_PARTICIPANTS,
   isValidMeetingCode,
   normalizeMeetingCode,
@@ -62,9 +63,7 @@ function sanitizeStoredMeeting(input: unknown): FixtureMeeting | null {
   if (!isValidMeetingCode(code)) return null
   if (typeof raw.title !== "string" || !raw.title.trim()) return null
 
-  const contextId: LearningContextId = isLearningContextId(raw.contextId)
-    ? raw.contextId
-    : DEFAULT_LEARNING_CONTEXT
+  const contextId: LearningContextId = readLearningContext(raw.contextId)
   const role: "Host" | "Peserta" =
     raw.role === "Peserta" ? "Peserta" : "Host"
   const status: FixtureMeeting["status"] =

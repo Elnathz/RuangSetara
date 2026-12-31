@@ -315,7 +315,7 @@ export function LiveEntryView() {
       description: trimmedDesc || null,
       scheduled_at: scheduledAtIso,
       planned_minutes: parsedMinutes.value,
-      context_id: editContextId,
+      ...(editContextId === editTarget.context_id ? {} : { context_id: editContextId }),
     })
     setEditSaving(false)
 
@@ -1056,6 +1056,9 @@ export function LiveEntryView() {
                 }
                 className="min-h-11 w-full rounded-xl border border-[#d6d0dc] bg-[#f4f1f8] px-3.5 text-sm text-[#1e1e24] focus:border-[#9312aa] focus:bg-white focus-visible:outline-[3px] focus-visible:outline-offset-2 focus-visible:outline-[#9312aa]"
               >
+                {editTarget?.context_id === "db_basic" && (
+                  <option value="db_basic">Basis Data (materi lama)</option>
+                )}
                 {LEARNING_CONTEXT_OPTIONS.map((opt) => (
                   <option key={opt.id} value={opt.id}>
                     {opt.label}

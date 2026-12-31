@@ -2,6 +2,12 @@
 
 Kontrak final v1 (WBS S1-09 · FR-06, FR-07, FR-13) berdasarkan kesepakatan lintas-role pada Issue #3. Event Live menghubungkan bot penerjemahan (Farros), layanan pertemuan & server LiveKit (Ilham), serta browser (Iqbal).
 
+## Kompatibilitas materi FR-13
+
+Pilihan baru adalah `general` (bawaan), `ipa_wujud`, `math_bangun_datar`, dan `pti_basic` (PTI, perangkat keras dan perangkat lunak). Katalog 0.2.0 mengganti sepuluh istilah Basis Data dengan sepuluh istilah PTI. Gerakan memerlukan persetujuan terpisah.
+
+ID `db_basic` tetap sah pada respons untuk data lama. Tampilkan label Basis Data dan pertahankan ID serta versi hasil asli. Tolak ID ini saat membuat atau mengganti konteks. Saat mengubah judul jadwal lama, hilangkan `context_id` jika tidak diganti. Snapshot dan tiket tetap membawa ID asli.
+
 ## Identitas LiveKit dan otoritas epoch
 
 - **Identitas peserta:** Server aplikasi menerbitkan token LiveKit peserta dengan `identity = <user_uuid>` (UUID akun pada Supabase).
@@ -47,7 +53,7 @@ Saat koneksi pulih atau bot terverifikasi mengirim `room_epoch` yang lebih baru,
 
 `GET /api/v1/meetings/{id}/snapshot` mengembalikan respons `{ data, request_id }` untuk anggota room aktif yang berwenang.
 
-- `room_id`, `context_id` (`general | ipa_wujud | math_bangun_datar | db_basic`), `room_epoch`, dan `speaker_epoch` mengikat sesi ke room, konteks materi, worker, dan pembicara aktif.
+- `room_id`, `context_id` (`general | ipa_wujud | math_bangun_datar | pti_basic | db_basic`), `room_epoch`, dan `speaker_epoch` mengikat sesi ke room, konteks materi, worker, dan pembicara aktif.
 - `bot_identity` adalah identitas publisher LiveKit dari server (`rs-bot-<room_id>` atau `null`). Jika AI worker sedang down/belum terhubung, server **tetap mengembalikan HTTP 200** dari basis data dan state transien Minta Ulang dengan `bot_identity: null`, `status: "disrupted"`, `reason: "bot_error"`, `last_seq: null`, dan `recent_segments: []`. Browser mengambil ulang snapshot dengan jeda bertahap selama room aktif.
 - `last_seq` adalah nomor urut event terakhir dalam `room_epoch` yang sudah tercakup pada snapshot (`null` jika belum ada event). Setelah memasang snapshot, abaikan event dengan `seq <= last_seq` pada epoch yang sama. Abaikan snapshot yang lebih lama jika browser sudah menerapkan urutan yang lebih baru pada epoch yang sama.
 - `server_now` adalah waktu server dalam ISO 8601 UTC saat respons dibentuk. Browser menggunakannya untuk memperkirakan selisih jam dan menilai tenggat cue. `status` dan `reason` memakai nilai yang sama dengan `rs.status`.

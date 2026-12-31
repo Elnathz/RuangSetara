@@ -94,7 +94,7 @@ async def bot_session(
         rig_version=rig_version,
         library_version=library_version,
         context_id=context_id,
-        allowed_contexts=load_contexts(_registry_path()).context_ids,
+        allowed_contexts=load_contexts(_registry_path()).readable_context_ids,
         glossary_version=glossary_version,
     )
     async with worker.live_session() as recognize:

@@ -22,14 +22,14 @@ GLOSSARY_PATH = REPO_ROOT / "assets/catalog/glossary.jsonl"
 
 TWO = Rule(("dua", "2"), "test:two", "local", "approved", "fixture-review")
 THANKS = Rule(("terima kasih",), "test:thanks", "local", "approved", "fixture-review")
-DB_PK = Rule(
-    ("kunci utama", "primary key"),
-    "test:db_primary_key",
+PTI_OS = Rule(
+    ("sistem operasi", "operating system"),
+    "test:pti_os",
     "local",
     "approved",
     "fixture-review",
-    context_id="db_basic",
-    concept_id="db.primary_key",
+    context_id="pti_basic",
+    concept_id="pti.sistem_operasi",
 )
 MATH_SQUARE = Rule(
     ("persegi", "bujur sangkar"),
@@ -44,10 +44,10 @@ CLIP = Clip("two_v1", 1967, "rig1", "v1", "local", "approved")
 MANIFEST = {
     "test:two": CLIP,
     "test:thanks": replace(CLIP, clip_id="thanks_v1"),
-    "test:db_primary_key": replace(CLIP, clip_id="db_pk_v1", duration_ms=1400),
+    "test:pti_os": replace(CLIP, clip_id="pti_os_v1", duration_ms=1400),
     "test:math_persegi": replace(CLIP, clip_id="math_persegi_v1", duration_ms=1250),
 }
-ALLOWED_CONTEXTS = frozenset({"general", "ipa_wujud", "math_bangun_datar", "db_basic"})
+ALLOWED_CONTEXTS = frozenset({"general", "ipa_wujud", "math_bangun_datar", "pti_basic"})
 
 
 def lookup(text, rules=(TWO, THANKS), manifest=MANIFEST, **kwargs):
@@ -131,11 +131,11 @@ def test_whole_phrase_preserves_original_spacing():
 @pytest.mark.parametrize("text", [
     ".2", ",2", "-2", "2,5", "2!", "2!!", "2 !", "dua puluh", "bukan dua", "jangan dua",
     "dua?", "2 + 3 = 5", "terima kasih dua", "kata asing",
-    "Primary key itu bukan foreign key",
+    "Sistem operasi bukan perangkat keras",
 ])
 def test_unsupported_context_keeps_whole_subtitle(text):
     result = lookup(
-        text, rules=(TWO, THANKS, DB_PK), context_id="db_basic",
+        text, rules=(TWO, THANKS, PTI_OS), context_id="pti_basic",
         allowed_contexts=ALLOWED_CONTEXTS,
     )
     assert result.subtitle == text
@@ -193,20 +193,20 @@ def test_silence_creates_no_caption():
 
 
 def test_context_scoping_resolves_topic_aliases_only_in_matching_context():
-    rules = (TWO, DB_PK, MATH_SQUARE)
-    for phrase in ("primary key", "Kunci Utama."):
+    rules = (TWO, PTI_OS, MATH_SQUARE)
+    for phrase in ("operating system", "Sistem Operasi."):
         hit = lookup(
             phrase,
             rules=rules,
-            context_id="db_basic",
+            context_id="pti_basic",
             allowed_contexts=ALLOWED_CONTEXTS,
             glossary_version="0.1.0",
         )
         assert hit.mode == "supported"
         assert hit.subtitle == phrase
-        assert hit.context_id == "db_basic"
-        assert hit.matched_concept_ids == ("db.primary_key",)
-        assert hit.cues[0]["clip_id"] == "db_pk_v1"
+        assert hit.context_id == "pti_basic"
+        assert hit.matched_concept_ids == ("pti.sistem_operasi",)
+        assert hit.cues[0]["clip_id"] == "pti_os_v1"
         assert hit.versions == {
             "glossary_version": "0.1.0",
             "library_version": "v1",
@@ -214,23 +214,23 @@ def test_context_scoping_resolves_topic_aliases_only_in_matching_context():
         }
 
     # General rules stay available inside topic contexts.
-    general_in_db = lookup("dua", rules=rules, context_id="db_basic", allowed_contexts=ALLOWED_CONTEXTS)
-    assert general_in_db.mode == "supported"
+    general_in_pti = lookup("dua", rules=rules, context_id="pti_basic", allowed_contexts=ALLOWED_CONTEXTS)
+    assert general_in_pti.mode == "supported"
 
     # Topic concepts must not leak into general or another topic.
     for other_ctx in ("general", "math_bangun_datar"):
-        miss = lookup("primary key", rules=rules, context_id=other_ctx, allowed_contexts=ALLOWED_CONTEXTS)
+        miss = lookup("operating system", rules=rules, context_id=other_ctx, allowed_contexts=ALLOWED_CONTEXTS)
         assert miss.mode == "text_only"
         assert miss.reason == "no_supported_sign"
         assert miss.cues == []
 
 
 def test_context_collision_between_general_and_topic_falls_back_as_ambiguous():
-    general_key = Rule(("kunci utama",), "test:general_key", "local", "approved", "fixture-review")
+    general_key = Rule(("sistem operasi",), "test:general_key", "local", "approved", "fixture-review")
     result = lookup(
-        "kunci utama",
-        rules=(general_key, DB_PK),
-        context_id="db_basic",
+        "sistem operasi",
+        rules=(general_key, PTI_OS),
+        context_id="pti_basic",
         allowed_contexts=ALLOWED_CONTEXTS,
     )
     assert result.mode == "text_only"
@@ -239,19 +239,19 @@ def test_context_collision_between_general_and_topic_falls_back_as_ambiguous():
 
 
 @pytest.mark.parametrize("topic", [
-    replace(DB_PK, review_status="planned", review_ref="", variant="", gloss_id=""),
-    replace(DB_PK, review_ref=""),
-    replace(DB_PK, gloss_id="test:general_key"),
+    replace(PTI_OS, review_status="planned", review_ref="", variant="", gloss_id=""),
+    replace(PTI_OS, review_ref=""),
+    replace(PTI_OS, gloss_id="test:general_key"),
 ])
 def test_ambiguous_meaning_blocks_motion_before_review_filter(topic):
     general = Rule(
-        ("kunci utama",), "test:general_key", "local", "approved", "fixture-review",
+        ("sistem operasi",), "test:general_key", "local", "approved", "fixture-review",
         concept_id="general.key",
     )
     clips = {"test:general_key": replace(CLIP, clip_id="general_key_v1")}
-    text = "Kunci   Utama."
+    text = "Sistem   Operasi."
     result = lookup(
-        text, (general, topic), clips, context_id="db_basic", allowed_contexts=ALLOWED_CONTEXTS,
+        text, (general, topic), clips, context_id="pti_basic", allowed_contexts=ALLOWED_CONTEXTS,
     )
     assert result.subtitle == text
     assert result.mode == "text_only"
@@ -266,7 +266,7 @@ def test_duplicate_meaning_does_not_block_motion():
 
 def test_unknown_context_raises_for_http_400_handling():
     with pytest.raises(UnknownContextError):
-        lookup("dua", context_id="db_basic")
+        lookup("dua", context_id="pti_basic")
     with pytest.raises(UnknownContextError):
         lookup("dua", context_id="fisika_kuantum", allowed_contexts=ALLOWED_CONTEXTS)
     with pytest.raises(UnknownContextError):
@@ -298,22 +298,40 @@ def test_glossary_only_accepts_nonblank_string_review_reference(tmp_path, ref):
 def test_catalog_contexts_and_glossary_registry_integrity():
     registry = load_contexts(CONTEXTS_PATH)
     assert registry.default_context_id == DEFAULT_CONTEXT_ID
+    assert registry.version == "0.2.0"
+    assert registry.target_counts == {
+        "general": 70, "ipa_wujud": 10, "math_bangun_datar": 10, "pti_basic": 10,
+    }
     assert registry.context_ids == ALLOWED_CONTEXTS
     assert sum(registry.target_counts.values()) == 100
 
     rules = load_glossary(GLOSSARY_PATH, allowed_contexts=registry.context_ids, default_variant="local")
     assert len(rules) == 100
+    terms = [rule for rule in rules if rule.context_id == "pti_basic"]
+    assert len(terms) == 10
+    assert {rule.aliases[0] for rule in terms} == {
+        "komputer", "perangkat keras", "monitor", "keyboard", "mouse",
+        "perangkat lunak", "sistem operasi", "aplikasi", "program", "peramban",
+    }
+    for rule in rules:
+        if rule.context_id == DEFAULT_CONTEXT_ID:
+            continue
+        assert rule.review_status == "planned" and not rule.gloss_id
+        for phrase in rule.aliases:
+            result = lookup(phrase, rules, context_id=rule.context_id, allowed_contexts=registry.context_ids)
+            assert result.mode == "text_only" and not result.cues
+            assert result.subtitle == phrase
     assert all(rule.review_status != "approved" for rule in rules)
 
     # Planned glossary terms must never trigger motion even if a clip exists.
     res = resolve(
-        "primary key",
+        "operating system",
         rules,
         MANIFEST,
         variant="local",
         rig_version="rig1",
         library_version="v1",
-        context_id="db_basic",
+        context_id="pti_basic",
         allowed_contexts=registry.context_ids,
         glossary_version=registry.version,
     )

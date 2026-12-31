@@ -52,7 +52,7 @@ Kedua layanan menggunakan kemampuan penerjemahan yang sama. Live membutuhkan res
 | Peserta dengan hambatan bicara | Menyampaikan pertanyaan atau tanggapan melalui chat dan permintaan giliran tanpa wajib berbicara. Jika menggunakan BISINDO, dapat mencoba BISINDO-to-Text terbatas pada P1. |
 | Pembelajar mandiri | Memproses video atau audio pendidikan yang dimiliki atau diizinkan untuk digunakan, tanpa harus menjadi anggota suatu kelas atau mengadakan pertemuan. |
 
-RuangSetara ditujukan untuk semua jenjang pendidikan, yaitu SD, SMP, SMA/SMK, dan perguruan tinggi. Jenjang tersebut merupakan konteks penggunaan, bukan jenis akun. Untuk versi kompetisi, contoh pembelajaran difokuskan pada percakapan kelas umum dan tiga paket materi sederhana: IPA Perubahan Wujud Benda, Matematika Bangun Datar, dan Informatika Dasar Basis Data. Pengujian awal sebaiknya melibatkan pengguna dewasa, sedangkan penggunaan oleh anak memerlukan pendampingan dan persetujuan yang sesuai.
+RuangSetara ditujukan untuk semua jenjang pendidikan, yaitu SD, SMP, SMA/SMK, dan perguruan tinggi. Jenjang tersebut merupakan konteks penggunaan, bukan jenis akun. Untuk versi kompetisi, contoh pembelajaran difokuskan pada percakapan kelas umum dan tiga paket materi sederhana: IPA Perubahan Wujud Benda, Matematika Bangun Datar, dan Pengantar Teknologi Informasi (PTI) tentang perangkat keras dan perangkat lunak. Pengujian awal sebaiknya melibatkan pengguna dewasa, sedangkan penggunaan oleh anak memerlukan pendampingan dan persetujuan yang sesuai.
 
 ### 1.4 Keunikan dan Pembeda Produk
 
@@ -286,22 +286,22 @@ Tim menetapkan satu ragam rujukan BISINDO yang relevan dengan data dan pengguna 
 | Umum kelas | 70 | Sapaan, instruksi, pertanyaan, tanggapan, aktivitas, waktu, komunikasi dan Minta Ulang. |
 | IPA: Perubahan Wujud Benda | 10 | padat, cair, gas, panas, dingin, mencair, membeku, menguap, mengembun, menyublim. |
 | Matematika: Bangun Datar | 10 | persegi, persegi panjang, segitiga, lingkaran, sisi, sudut, luas, keliling, panjang, lebar. |
-| Informatika: Dasar Basis Data | 10 | basis data, tabel, baris, kolom, data, tipe data, kunci utama, kunci asing, relasi, kueri. |
+| PTI: Perangkat Keras dan Perangkat Lunak | 10 | komputer, perangkat keras, monitor, keyboard, mouse, perangkat lunak, sistem operasi, aplikasi, program, peramban. |
 | Total | 100 | 70 umum + 10 + 10 + 10. Abjad A-Z (26) dan angka 0-10 (11) dilaporkan terpisah. |
 
 Daftar di atas menjadi backlog kebutuhan, bukan daftar gerakan siap digunakan. PM dan reviewer dapat menyesuaikan 10 istilah di dalam masing-masing materi apabila tidak tersedia sumber yang sah atau istilah tidak cocok. Target tetap 100 unik; jumlah rilis boleh lebih kecil. Catat istilah, alias Indonesia, definisi singkat, contoh ujaran, konteks, sumber isyarat dan status review. Untuk satu istilah bermakna sama, gunakan satu ID dan satu hitungan. P0 tidak menambah materi keempat.
 
 #### 2.5.2a Konteks pendidikan dan cara kerja NLP (P0)
 
-Tidak perlu menyediakan buku, video pembelajaran, atau silabus terlebih dahulu. Tim menyiapkan **glosarium kecil per materi** (target di atas), bukan konten pembelajaran yang wajib diikuti guru. Guru/dosen tetap mengajar dengan materi mereka sendiri. Pada pembuatan Live atau unggahan Studio, pilih konteks Umum, IPA, Matematika, atau Basis Data (opsional, default Umum). Pilihan konteks tidak menciptakan kelas permanen. Host/pemilik memilih konteks sebelum proses mulai; peserta melihat label materi. Studio menyimpan konteks pada hasil dan tidak diam-diam mengubah interpretasi hasil lama.
+Tidak perlu menyediakan buku, video pembelajaran, atau silabus terlebih dahulu. Tim menyiapkan **glosarium kecil per materi** (target di atas), bukan konten pembelajaran yang wajib diikuti guru. Guru/dosen tetap mengajar dengan materi mereka sendiri. Pada pembuatan Live atau unggahan Studio, pilih konteks Umum, IPA, Matematika, atau PTI (opsional, default Umum). Pilihan konteks tidak menciptakan kelas permanen. Host/pemilik memilih konteks sebelum proses mulai; peserta melihat label materi. Studio menyimpan konteks pada hasil dan tidak diam-diam mengubah interpretasi hasil lama.
 
-NLP berfungsi untuk memahami potongan teks hasil STT dalam lingkup yang terbatas: mempertahankan makna dan negasi, mengenali alias/frasa, memilih konteks yang sesuai, lalu hanya memilih clip yang telah disetujui. Tidak melatih LLM atau menghasilkan animasi baru saat guru berbicara. Teks asli tetap tampil. Contoh: “Ini tabel mahasiswa” pada Basis Data dapat memetakan frasa ke padanan yang ditinjau. “Tabel” pada konteks lain tidak otomatis berarti tabel database. Jika hanya clip TABEL ditemukan tetapi keseluruhan ucapan tidak punya aturan valid, gunakan teks-only. Jangan menampilkan gerak sebagian seolah seluruh makna tersampaikan.
+NLP berfungsi untuk memahami potongan teks hasil STT dalam lingkup yang terbatas: mempertahankan makna dan negasi, mengenali alias/frasa, memilih konteks yang sesuai, lalu hanya memilih clip yang telah disetujui. Tidak melatih LLM atau menghasilkan animasi baru saat guru berbicara. Teks asli tetap tampil. Pada PTI, “browser” dapat merujuk ke peramban. Untuk “Monitor bukan perangkat lunak”, pertahankan negasi dan tampilkan teks jika belum ada padanan lengkap. Jangan menampilkan gerak sebagian seolah seluruh makna tersampaikan.
 
 | Situasi pembelajaran | Hasil yang diinginkan |
 | --- | --- |
 | Guru IPA: “Es mencair.” | Teks persis ucapan; avatar hanya jika frasa/padanan dan urutan review-approved. |
 | Guru matematika: “Luas persegi adalah sisi kali sisi.” | Subtitle mempertahankan relasi matematika; unsur “kali” dan rumus tidak boleh hilang. Jika tidak ada padanan yang sah, teks dan slide tetap terlihat. |
-| Dosen Basis Data: “Primary key membedakan setiap baris.” | Alias primary key → konsep kunci utama pada konteks database; bukan otomatis gerak “kunci” fisik. Jika clip konsep/aturan tidak tersedia, tampil teks-only. |
+| Dosen PTI mengucapkan “Keyboard adalah perangkat keras.” | Kenali alias papan ketik dalam konteks PTI. Tampilkan teks jika aturan untuk kalimat lengkap belum disetujui. |
 | Guru IPA: “H dua O.” | Subtitle apa yang dikenali dari audio, dengan normalisasi H₂O hanya jika aturan notasi benar dan diuji. Bukan penerjemahan rumus kimia atau pengenalan gambar. Rumus dari slide tetap terlihat melalui screen share. |
 
 #### 2.5.2b Hybrid untuk kualitas library avatar (P0)
@@ -578,7 +578,7 @@ Alur video demo memprioritaskan pertemuan yang dijalankan sampai selesai menggun
 | Pengguna / pembeli potensial | Kebutuhan yang perlu divalidasi | Strategi pilot sesudah ITC |
 | --- | --- | --- |
 | Sekolah inklusif/SLB dan guru | Satu materi sederhana yang dapat diulang; pengajar dan peserta tidak dipisahkan. | Pilot kelompok kecil dengan izin sekolah dan orang tua bila anak; uji keterpahaman dan tugas belajar. |
-| Perguruan tinggi, ULD dan dosen | Akses perkuliahan, istilah teknis, rekaman, permintaan klarifikasi. | Pilot satu topik dasar basis data, libatkan komunitas Tuli, pengajar dan JBI; ukur tugas, pemahaman, preferensi dan waktu koreksi. |
+| Perguruan tinggi, ULD dan dosen | Akses perkuliahan, istilah teknis, rekaman, permintaan klarifikasi. | Pilot PTI perangkat keras dan perangkat lunak, libatkan komunitas Tuli, pengajar dan JBI; ukur tugas, pemahaman, preferensi dan waktu koreksi. |
 | Komunitas/tutor/pembelajar mandiri | Materi audiovisual privat, putar ulang, pengaturan pribadi. | Uji Studio; ukur penyelesaian unggah, pemahaman, waktu dan biaya pemrosesan. |
 
 Ini hipotesis pasar, bukan bukti permintaan/penjualan. Pilot dan wawancara pembeli (sekolah, kampus/ULD) sebelum menentukan skema lisensi institusi, biaya dan SLA. Audit hak komersial setiap sumber (khususnya CC BY-NC) dan aset/model turunan. Jangan mengklaim pertama, menggantikan JBI atau mampu menerjemahkan seluruh kurikulum. Peserta dengan hambatan bicara tidak otomatis pengguna BISINDO; chat dan Minta Ulang dapat digunakan tanpa kamera/mikrofon.

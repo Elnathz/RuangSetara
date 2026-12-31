@@ -159,3 +159,13 @@ test("createLiveKitJoinToken issues scoped JWT with user UUID identity and 120s 
     else process.env.LIVEKIT_API_SECRET = prevSecret
   }
 })
+
+test("accept all current contexts and reject retired context on new writes", () => {
+  for (const context_id of ["general", "ipa_wujud", "math_bangun_datar", "pti_basic"]) {
+    assert.equal(validateCreateMeetingInput({ title: "Materi", context_id }).ok, true)
+    assert.equal(validatePatchMeetingInput({ context_id }).ok, true)
+  }
+  assert.equal(validateCreateMeetingInput({ title: "Lama", context_id: "db_basic" }).ok, false)
+  assert.equal(validatePatchMeetingInput({ context_id: "db_basic" }).ok, false)
+  assert.equal(validatePatchMeetingInput({ title: "Judul baru" }).ok, true)
+})

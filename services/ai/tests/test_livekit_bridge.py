@@ -1049,29 +1049,29 @@ def test_room_requires_registry_for_non_default_context():
     with pytest.raises(UnknownContextError):
         build_translator(
             rules=(), manifest={}, variant="local", rig_version="rig1",
-            library_version="v1", context_id="db_basic",
+            library_version="v1", context_id="pti_basic",
         )
 
 
 def test_live_translation_publishes_animation_plan_and_text_only_fallback(monkeypatch):
     rules = (
-        Rule(("uji urutan",), "test:db_pk", "local", "approved", "fixture-review",
+        Rule(("uji urutan",), "test:pti_os", "local", "approved", "fixture-review",
              following_gloss_ids=("test:next",)),
         Rule(
-            ("kunci utama", "primary key"),
-            "test:db_pk",
+            ("sistem operasi", "operating system"),
+            "test:pti_os",
             "local",
             "approved",
             "fixture-review",
-            context_id="db_basic",
-            concept_id="db.primary_key",
+            context_id="pti_basic",
+            concept_id="pti.sistem_operasi",
         ),
     )
     manifest = {
-        "test:db_pk": Clip("db_pk_v1", 1400, "rs-humanoid-v1", "rs-lib-1", "local", "approved"),
+        "test:pti_os": Clip("pti_os_v1", 1400, "rs-humanoid-v1", "rs-lib-1", "local", "approved"),
         "test:next": Clip("next_v1", 800, "rs-humanoid-v1", "rs-lib-1", "local", "approved"),
     }
-    allowed = frozenset({"general", "db_basic"})
+    allowed = frozenset({"general", "pti_basic"})
 
     with pytest.raises(UnknownContextError):
         build_translator(
@@ -1109,10 +1109,10 @@ def test_live_translation_publishes_animation_plan_and_text_only_fallback(monkey
             return caption, followup
 
     # Matching topic context emits caption + animation plan.
-    caption, plan = asyncio.run(scenario("db_basic", "Primary key."))
+    caption, plan = asyncio.run(scenario("pti_basic", "Operating system."))
     assert caption["topic"] == "rs.caption.final"
     assert caption["seq"] == 1
-    assert caption["data"]["text_id"] == "Primary key."
+    assert caption["data"]["text_id"] == "Operating system."
     assert caption["data"]["mode"] is None
     assert plan["topic"] == "rs.animation.plan"
     assert plan["seq"] == 2
@@ -1120,7 +1120,7 @@ def test_live_translation_publishes_animation_plan_and_text_only_fallback(monkey
     assert plan["data"]["rig_version"] == "rs-humanoid-v1"
     assert plan["data"]["library_version"] == "rs-lib-1"
     assert plan["data"]["cues"] == [
-        {"clip_id": "db_pk_v1", "at_ms": 0, "duration_ms": 1400, "transition_ms": 0}
+        {"clip_id": "pti_os_v1", "at_ms": 0, "duration_ms": 1400, "transition_ms": 0}
     ]
     assert datetime.fromisoformat(plan["data"]["starts_at"]) < datetime.fromisoformat(
         plan["data"]["expires_at"]
@@ -1129,12 +1129,12 @@ def test_live_translation_publishes_animation_plan_and_text_only_fallback(monkey
     caption, plan = asyncio.run(scenario("general", "uji urutan"))
     assert plan["data"]["segment_id"] == caption["data"]["segment_id"]
     assert plan["data"]["cues"] == [
-        {"clip_id": "db_pk_v1", "at_ms": 0, "duration_ms": 1400, "transition_ms": 0},
+        {"clip_id": "pti_os_v1", "at_ms": 0, "duration_ms": 1400, "transition_ms": 0},
         {"clip_id": "next_v1", "at_ms": 1400, "duration_ms": 800, "transition_ms": 120},
     ]
 
     # Same phrase in 'general' context falls back to text_only status.
-    caption2, status2 = asyncio.run(scenario("general", "Primary key."))
+    caption2, status2 = asyncio.run(scenario("general", "Operating system."))
     assert caption2["topic"] == "rs.caption.final"
     assert status2["topic"] == "rs.status"
     assert status2["seq"] == 2

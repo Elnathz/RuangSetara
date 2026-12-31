@@ -2,9 +2,15 @@
 
 Kontrak final v1 (WBS S1-09 · FR-08, FR-09, FR-10, FR-13) berdasarkan kesepakatan lintas-role pada Issue #3. Acuan bentuk data adalah TDD v1.1 §5.2, §12.2–12.3, dan §15.1–15.3.
 
+## Kompatibilitas materi FR-13
+
+Pilihan baru adalah `general` (bawaan), `ipa_wujud`, `math_bangun_datar`, dan `pti_basic` (PTI, perangkat keras dan perangkat lunak). Katalog 0.2.0 mengganti sepuluh istilah Basis Data dengan sepuluh istilah PTI. Gerakan memerlukan persetujuan terpisah.
+
+ID `db_basic` tetap sah pada respons untuk data lama. Tampilkan label Basis Data dan pertahankan ID serta versi hasil asli. Tolak ID ini saat membuat atau mengganti konteks. Retry menggunakan ID aset dan konteks semula. Jangan mengganti konteks atau versi manifest terdahulu.
+
 ## Status aset dan job
 
-`GET /api/v1/studio/assets/{id}` memberi metadata aset dan ringkasan pemrosesan kepada pemilik. Aset mewakili materi di koleksi dan menyimpan `context_id` (`general | ipa_wujud | math_bangun_datar | db_basic`, default `general`, immutable setelah masuk antrean). Satu job dapat menjalani beberapa percobaan otomatis dengan ID yang sama. Retry manual membuat job baru untuk file sumber yang sama.
+`GET /api/v1/studio/assets/{id}` memberi metadata aset dan ringkasan pemrosesan kepada pemilik. Aset mewakili materi di koleksi dan menyimpan `context_id` (`general | ipa_wujud | math_bangun_datar | pti_basic | db_basic`, default `general`, immutable setelah masuk antrean). Satu job dapat menjalani beberapa percobaan otomatis dengan ID yang sama. Retry manual membuat job baru untuk file sumber yang sama.
 
 | Status aset | Status job terkait | Perilaku browser |
 | --- | --- | --- |
@@ -15,7 +21,7 @@ Kontrak final v1 (WBS S1-09 · FR-08, FR-09, FR-10, FR-13) berdasarkan kesepakat
 | `failed` | `failed`, atau belum ada jika validasi unggahan gagal | Tampilkan error yang dikembalikan. Tawarkan **Coba lagi** jika `data.can_retry` bernilai `true`. |
 | `deleting` | `cancelled` jika job telah dibatalkan | Tutup akses ke pemutar dan tampilkan status penghapusan. |
 
-Ringkasan aset selalu memuat `context_id` (`string`, salah satu dari `general | ipa_wujud | math_bangun_datar | db_basic`, default `general`) dan `can_retry` (`boolean`). Server mengirim `can_retry: true` hanya jika aset berstatus `failed` karena penyebab sementara (mis. `PROVIDER_UNAVAILABLE` atau worker restart), keberadaan file sumber yang valid sudah terverifikasi di volume, dan tidak ada job aktif lain di akun yang sama. Jika keberadaan sumber belum dapat dipastikan, `error_code` bernilai `null`, terjadi kegagalan permanen (`NO_SPEECH`, `UNSUPPORTED_MEDIA`, `DURATION_LIMIT`, `UPLOAD_TOO_LARGE`), atau masih ada job aktif lain di akun yang sama, server wajib mengirim `can_retry: false`. `job` bernilai `null` sebelum job dibuat. Saat menerima permintaan retry, server memeriksa lagi akses, status, dan ketersediaan sumber.
+Ringkasan aset selalu memuat `context_id` (`string`, salah satu dari `general | ipa_wujud | math_bangun_datar | pti_basic | db_basic`, default `general`) dan `can_retry` (`boolean`). Server mengirim `can_retry: true` hanya jika aset berstatus `failed` karena penyebab sementara (mis. `PROVIDER_UNAVAILABLE` atau worker restart), keberadaan file sumber yang valid sudah terverifikasi di volume, dan tidak ada job aktif lain di akun yang sama. Jika keberadaan sumber belum dapat dipastikan, `error_code` bernilai `null`, terjadi kegagalan permanen (`NO_SPEECH`, `UNSUPPORTED_MEDIA`, `DURATION_LIMIT`, `UPLOAD_TOO_LARGE`), atau masih ada job aktif lain di akun yang sama, server wajib mengirim `can_retry: false`. `job` bernilai `null` sebelum job dibuat. Saat menerima permintaan retry, server memeriksa lagi akses, status, dan ketersediaan sumber.
 
 | `job.stage` | Tahap pemrosesan |
 | --- | --- |

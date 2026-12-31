@@ -7,8 +7,7 @@
 
 import { apiRequest, type ApiResult } from "../api/client"
 import {
-  DEFAULT_LEARNING_CONTEXT,
-  LEARNING_CONTEXT_OPTIONS,
+  readLearningContext,
   type LearningContextId,
   type LiveRole,
   type LiveTranslationStatus,
@@ -184,9 +183,6 @@ export interface SetHandRaiseResponse {
   raised_hands: ServerHandRaiseEntry[]
 }
 
-const VALID_CONTEXT_SET = new Set<string>(
-  LEARNING_CONTEXT_OPTIONS.map((item) => item.id)
-)
 const UUID_PATTERN =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i
 const TICKET_STORAGE_PREFIX = "ruangsetara.join_ticket."
@@ -196,9 +192,7 @@ export function isUuidString(value: string): boolean {
 }
 
 export function normalizeLearningContextId(value: unknown): LearningContextId {
-  return typeof value === "string" && VALID_CONTEXT_SET.has(value)
-    ? (value as LearningContextId)
-    : DEFAULT_LEARNING_CONTEXT
+  return readLearningContext(value)
 }
 
 export function mapServerMeetingStatusLabel(status: ServerMeetingStatus): string {

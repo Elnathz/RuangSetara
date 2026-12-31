@@ -453,6 +453,32 @@ export function buildPreviewManifestForContext(
         cues: [],
       },
     ],
+    pti_basic: [
+      {
+        segment_id: `${assetId}-seg-1`,
+        start_ms: 0,
+        end_ms: 6000,
+        text_id: "Keyboard, mouse, dan monitor adalah perangkat keras komputer.",
+        mode: "text_only",
+        cues: [],
+      },
+      {
+        segment_id: `${assetId}-seg-2`,
+        start_ms: 6000,
+        end_ms: 13000,
+        text_id: "Sistem operasi mengelola sumber daya komputer agar aplikasi bisa berjalan.",
+        mode: "text_only",
+        cues: [],
+      },
+      {
+        segment_id: `${assetId}-seg-3`,
+        start_ms: 13000,
+        end_ms: 19000,
+        text_id: "Peramban adalah aplikasi untuk membuka halaman web.",
+        mode: "text_only",
+        cues: [],
+      },
+    ],
     db_basic: [
       {
         segment_id: `${assetId}-seg-1`,
@@ -534,7 +560,7 @@ export function buildPreviewManifestForContext(
     context_id: contextId,
     result_version: 1,
     engine_version: "rs-preview-engine-1",
-    glossary_version: "0.1.0",
+    glossary_version: contextId === "db_basic" ? "0.1.0" : "0.2.0",
     library_version: "rs-fixture-1",
     rig_version: STUDIO_SUPPORTED_RIG_VERSION,
     duration_ms: durationMs,

@@ -17,7 +17,8 @@ export type LearningContextId =
   | "general"
   | "ipa_wujud"
   | "math_bangun_datar"
-  | "db_basic"
+  | "pti_basic"
+  | "db_basic" // Historical records only.
 
 export const DEFAULT_LEARNING_CONTEXT: LearningContextId = "general"
 
@@ -37,23 +38,36 @@ export const LEARNING_CONTEXT_OPTIONS: ReadonlyArray<{
     id: "ipa_wujud",
     label: "IPA: Perubahan Wujud Benda",
     shortLabel: "IPA",
-    hint: "Istilah padat, cair, gas, mencair, membeku, menguap, mengembun, menyublim.",
+    hint: "Istilah: padat, cair, gas, panas, dingin, mencair, membeku, menguap, mengembun, menyublim.",
   },
   {
     id: "math_bangun_datar",
     label: "Matematika: Bangun Datar",
     shortLabel: "Matematika",
-    hint: "Istilah persegi, segitiga, lingkaran, sisi, sudut, luas, keliling.",
+    hint: "Istilah: persegi, persegi panjang, segitiga, lingkaran, sisi, sudut, luas, keliling, panjang, lebar.",
   },
   {
-    id: "db_basic",
-    label: "Informatika: Dasar Basis Data",
-    shortLabel: "Basis Data",
-    hint: "Istilah basis data, tabel, baris, kolom, kunci utama, kunci asing, relasi, kueri.",
+    id: "pti_basic",
+    label: "PTI: Perangkat Keras dan Perangkat Lunak",
+    shortLabel: "PTI",
+    hint: "Istilah: komputer, perangkat keras, monitor, keyboard, mouse, perangkat lunak, sistem operasi, aplikasi, program, peramban.",
   },
 ]
 
+export function readLearningContext(value: unknown): LearningContextId {
+  if (value === "db_basic") return value
+  return LEARNING_CONTEXT_OPTIONS.find((item) => item.id === value)?.id ?? DEFAULT_LEARNING_CONTEXT
+}
+
 export function getLearningContextMeta(id: LearningContextId) {
+  if (id === "db_basic") {
+    return {
+      id,
+      label: "Informatika: Dasar Basis Data",
+      shortLabel: "Basis Data",
+      hint: "Konteks lama yang tersimpan pada materi ini.",
+    }
+  }
   return (
     LEARNING_CONTEXT_OPTIONS.find((item) => item.id === id) ??
     LEARNING_CONTEXT_OPTIONS[0]
@@ -330,22 +344,8 @@ const CONTEXT_PREVIEW_SAMPLES: Record<LearningContextId, PreviewRoomSamples> = {
       speaker_id: "self-user",
       speaker_name: "Anda (Pengajar Contoh)",
       speaker_epoch: 1,
-      mode: "supported",
-      animation_plan: {
-        segment_id: "00000000-0000-4000-8000-000000000201",
-        library_version: "rs-fixture-1",
-        rig_version: "rs-humanoid-v1",
-        starts_at: "2027-01-03T02:00:01Z",
-        expires_at: "2027-01-03T02:00:08Z",
-        cues: [
-          {
-            clip_id: "fixture_mari_belajar",
-            at_ms: 0,
-            duration_ms: 1300,
-            transition_ms: 100,
-          },
-        ],
-      },
+      mode: "text_only",
+      animation_plan: null,
     },
     chat: [
       {
@@ -387,7 +387,7 @@ const CONTEXT_PREVIEW_SAMPLES: Record<LearningContextId, PreviewRoomSamples> = {
       speaker_id: "self-user",
       speaker_name: "Anda (Pengajar Contoh)",
       speaker_epoch: 1,
-      mode: "supported",
+      mode: "text_only",
       animation_plan: null,
     },
     chat: [
@@ -417,6 +417,49 @@ const CONTEXT_PREVIEW_SAMPLES: Record<LearningContextId, PreviewRoomSamples> = {
         contextText: "Keliling persegi dihitung dengan menjumlahkan keempat sisi yang sama panjang.",
         speakerName: "Anda (Pengajar Contoh)",
         createdAtLabel: "10.07",
+        status: "pending",
+      },
+    ],
+  },
+  pti_basic: {
+    segment: {
+      segment_id: "00000000-0000-4000-8000-000000000205",
+      seq: 41,
+      text_id: "Keyboard dan mouse termasuk perangkat keras komputer.",
+      spoken_end_at: "2027-01-03T02:00:00Z",
+      speaker_id: "self-user",
+      speaker_name: "Anda (Pengajar Contoh)",
+      speaker_epoch: 1,
+      mode: "text_only",
+      animation_plan: null,
+    },
+    chat: [
+      {
+        id: "chat-pti-1",
+        senderId: "participant-02",
+        senderName: "Peserta Contoh 1",
+        senderRole: "participant",
+        text: "Kalau peramban termasuk apa?",
+        sentAtLabel: "13.10",
+      },
+      {
+        id: "chat-pti-2",
+        senderId: "self-user",
+        senderName: "Anda (Pengajar Contoh)",
+        senderRole: "host",
+        text: "Peramban adalah aplikasi. Aplikasi termasuk perangkat lunak.",
+        sentAtLabel: "13.11",
+      },
+    ],
+    repeatRequests: [
+      {
+        requestId: "rep-pti-1",
+        requesterId: "participant-03",
+        requesterName: "Peserta Contoh 2",
+        segmentId: "00000000-0000-4000-8000-000000000205",
+        contextText: "Keyboard dan mouse termasuk perangkat keras komputer.",
+        speakerName: "Anda (Pengajar Contoh)",
+        createdAtLabel: "13.12",
         status: "pending",
       },
     ],
