@@ -52,7 +52,10 @@ timeout 215 docker run --rm --name "$name" --network "container:$name-sfu" --pul
   --cap-drop ALL --security-opt no-new-privileges --read-only --tmpfs /tmp:size=64m \
   -e LIVEKIT_KEYS -e PYTHONPATH=/app -e OPENBLAS_NUM_THREADS=1 -e OMP_WAIT_POLICY=PASSIVE \
   -e RS_MODEL_DIR=/samples -e RS_WHISPER_WORKER=/opt/whisper/rs-whisper \
-  -v "$PWD:/samples:ro" --entrypoint /app/.venv/bin/python "$image" -Bu /samples/measure.py &
+  -v "$PWD/measure.py:/samples/measure.py:ro" \
+  -v "$PWD/a.wav:/samples/a.wav:ro" -v "$PWD/b.wav:/samples/b.wav:ro" \
+  -v "$PWD/ggml-small-id-q8_0.bin:/samples/ggml-small-id-q8_0.bin:ro" \
+  --entrypoint /app/.venv/bin/python "$image" -Bu /samples/measure.py &
 pid=$!
 while kill -0 "$pid" 2>/dev/null; do
   sleep 3
