@@ -1204,15 +1204,20 @@ export function StudioPlayerView({ assetId }: StudioPlayerViewProps) {
   return (
     <AppShell
       title={asset.title}
-      breadcrumb={`Studio / Koleksi Pribadi / ${asset.title}`}
+      breadcrumb={`Studio / Koleksi Materi / ${asset.title}${mediaKind === "AUDIO" ? " (Audio)" : ""}`}
       hidePageHeader
       activeNav="/studio"
     >
       <div className="space-y-5">
-        {/* Header matching Figma 498:1112 */}
+        {/* Header matching Figma 498:1112 & 624:1014 */}
         <header className="flex flex-wrap items-start justify-between gap-4">
           <div className="min-w-0 space-y-1.5">
             <div className="flex flex-wrap items-center gap-2">
+              {mediaKind === "AUDIO" ? (
+                <span className="inline-flex items-center rounded-full bg-[#fdfb95] px-2.5 py-1 text-[10px] font-semibold tracking-[0.03em] text-[#4a4300]">
+                  AUDIO · {asset.source_format}
+                </span>
+              ) : null}
               <span className="inline-flex items-center rounded-full bg-[#dcfce7] px-2.5 py-1 text-[11px] font-semibold text-[#15803d]">
                 Siap diputar
               </span>
@@ -1322,92 +1327,160 @@ export function StudioPlayerView({ assetId }: StudioPlayerViewProps) {
               <div className="min-w-0 space-y-4">
                 <section
                   aria-label="Pemutar materi, avatar BISINDO, dan subtitle"
-                  className="overflow-hidden rounded-[22px] bg-[#1b1822] text-white shadow-[0_12px_32px_-4px_rgba(36,18,54,0.08),0_2px_6px_0_rgba(36,18,54,0.04)]"
+                  className="overflow-hidden rounded-[26px] bg-[#1b1822] text-white shadow-[0_12px_32px_-4px_rgba(36,18,54,0.08),0_2px_6px_0_rgba(36,18,54,0.04)]"
                 >
-                  <div
-                    className={`grid gap-3.5 p-4 sm:p-[18px] ${playerStageColumns}`}
-                  >
-                    {/* Media Stage: real <video> for MP4 or <audio> + visual info card for MP3/WAV */}
-                    <div className="relative flex min-h-[260px] flex-col justify-center overflow-hidden rounded-[16px] bg-[#120f17] text-white sm:min-h-[310px]">
-                      {mediaKind === "VIDEO" &&
-                      mediaUrl &&
-                      mediaLoadState !== "fallback" ? (
-                        <div className="relative flex h-full w-full items-center justify-center bg-black">
-                          <video
-                            key={mediaUrl}
-                            ref={(node) => {
-                              mediaRef.current = node
-                            }}
-                            src={mediaUrl}
-                            preload="metadata"
-                            playsInline
-                            aria-label={`Video materi ${asset.title}`}
-                            onLoadedMetadata={(event) => {
-                              void getPlaybackController().handleLoadedMetadata(
-                                event.currentTarget
-                              )
-                            }}
-                            onTimeUpdate={(event) => {
-                              getPlaybackController().handleMediaTimeUpdate(
-                                event.currentTarget
-                              )
-                            }}
-                            onPlay={(event) => {
-                              getPlaybackController().handleMediaPlay(
-                                event.currentTarget
-                              )
-                            }}
-                            onPause={(event) => {
-                              getPlaybackController().handleMediaPause(
-                                event.currentTarget
-                              )
-                            }}
-                            onWaiting={() =>
-                              getPlaybackController().handleMediaWaiting()
-                            }
-                            onPlaying={() =>
-                              getPlaybackController().handleMediaPlaying()
-                            }
-                            onSeeked={(event) => {
-                              getPlaybackController().handleMediaSeeked(
-                                event.currentTarget
-                              )
-                            }}
-                            onEnded={() => {
-                              getPlaybackController().handleMediaEnded()
-                            }}
-                            onError={() => {
-                              getPlaybackController().handleMediaError()
-                            }}
-                            className="aspect-video max-h-[380px] w-full object-contain"
-                          />
-                          {isBuffering ? (
-                            <div
-                              role="status"
-                              aria-live="polite"
-                              className="pointer-events-none absolute inset-x-4 bottom-3 flex items-center justify-center"
-                            >
-                              <span className="rounded-full bg-[#1b1822]/90 px-3 py-1 text-xs font-semibold text-[#fdfb95]">
-                                {pendingPlay
-                                  ? "Memuat video..."
-                                  : "Menyangga video..."}
-                              </span>
-                            </div>
+                  {mediaKind === "AUDIO" ? (
+                    /* Dedicated Audio Player Stage matching Figma 08b (624:1031) */
+                    <div className="flex flex-col">
+                      {mediaUrl && mediaLoadState !== "fallback" ? (
+                        <audio
+                          key={mediaUrl}
+                          ref={(node) => {
+                            mediaRef.current = node
+                          }}
+                          src={mediaUrl}
+                          preload="metadata"
+                          aria-label={`Audio materi ${asset.title}`}
+                          onLoadedMetadata={(event) => {
+                            void getPlaybackController().handleLoadedMetadata(
+                              event.currentTarget
+                            )
+                          }}
+                          onTimeUpdate={(event) => {
+                            getPlaybackController().handleMediaTimeUpdate(
+                              event.currentTarget
+                            )
+                          }}
+                          onPlay={(event) => {
+                            getPlaybackController().handleMediaPlay(
+                              event.currentTarget
+                            )
+                          }}
+                          onPause={(event) => {
+                            getPlaybackController().handleMediaPause(
+                              event.currentTarget
+                            )
+                          }}
+                          onWaiting={() =>
+                            getPlaybackController().handleMediaWaiting()
+                          }
+                          onPlaying={() =>
+                            getPlaybackController().handleMediaPlaying()
+                          }
+                          onSeeked={(event) => {
+                            getPlaybackController().handleMediaSeeked(
+                              event.currentTarget
+                            )
+                          }}
+                          onEnded={() => {
+                            getPlaybackController().handleMediaEnded()
+                          }}
+                          onError={() => {
+                            getPlaybackController().handleMediaError()
+                          }}
+                          className="sr-only"
+                        />
+                      ) : null}
+
+                      {/* Stage Header (Figma 624:1032) */}
+                      <div className="flex flex-wrap items-center justify-between gap-2 px-5 pt-4 pb-2 sm:px-6">
+                        <span
+                          className={`inline-flex items-center rounded-full px-2.5 py-1 text-[10px] font-semibold ${presentation.badgeClass}`}
+                        >
+                          ● {presentation.badgeLabel}
+                        </span>
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="inline-flex items-center rounded-full bg-[#262130] px-2.5 py-1 text-[10px] font-semibold text-[#f8dcff]">
+                            MANIFEST v{manifest.result_version} ·{" "}
+                            {contextMeta.shortLabel.toUpperCase()}
+                          </span>
+                          {mediaLoadState === "ready" ? (
+                            <span className="inline-flex items-center rounded-full bg-[#dcfce7] px-2.5 py-1 text-[10px] font-semibold text-[#15803d]">
+                              Audio tersambung
+                            </span>
                           ) : null}
                         </div>
-                      ) : (
-                        <div className="flex h-full flex-col justify-center bg-white px-6 py-6 text-[#1e1e24] sm:px-7">
-                          {mediaKind === "AUDIO" &&
-                          mediaUrl &&
-                          mediaLoadState !== "fallback" ? (
-                            <audio
+                      </div>
+
+                      {/* Centered Waveform + 3D Avatar Stage (Figma 624:1039) */}
+                      <div className="flex flex-col items-center justify-center gap-4 px-5 pt-2 pb-5 sm:px-8">
+                        {/* eslint-disable-next-line @next/next/no-img-element */}
+                        <img
+                          src="/images/studio/icon-waveform.svg"
+                          alt=""
+                          aria-hidden="true"
+                          width={540}
+                          height={52}
+                          className="h-auto w-full max-w-[540px]"
+                        />
+
+                        {avatarEnabled ? (
+                          <StudioAvatarStage
+                            avatarId={preferredAvatar}
+                            avatarSize={avatarSize}
+                            enabled={avatarEnabled}
+                            layoutVariant="audio-stage"
+                            cueSequence={cueSequence}
+                            cueClipsById={clipSnapshot.clipsById}
+                            externalTimeMs={currentMs}
+                            paused={presentation.shouldFreezeAvatar}
+                            seekTargetMs={seekState.targetMs}
+                            seekNonce={seekState.nonce}
+                            badgeLabel={presentation.badgeLabel}
+                            badgeClass={presentation.badgeClass}
+                            helperText={presentation.avatarHelperText}
+                            onEngineFallbackChange={setAvatarEngineFallback}
+                          />
+                        ) : (
+                          <div className="w-full max-w-[520px] space-y-2 rounded-[18px] bg-[#262130] px-5 py-6 text-center">
+                            <p className="text-[15px] font-bold text-white">
+                              {asset.title}
+                            </p>
+                            <p className="text-[12px] leading-relaxed text-[#e6deed]">
+                              Avatar 3D sedang disembunyikan. Audio dan subtitle Bahasa Indonesia tetap berjalan sinkron.
+                            </p>
+                          </div>
+                        )}
+
+                        {mediaLoadState === "fallback" ? (
+                          <div className="flex w-full max-w-[560px] flex-wrap items-center justify-between gap-2 rounded-xl border border-white/15 bg-[#262130] px-3.5 py-2.5 text-xs text-[#e6deed]">
+                            <span>
+                              Aliran audio server belum tersedia. Pemutar memakai jam manifest untuk meninjau subtitle dan avatar.
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                getPlaybackController().reloadMedia(
+                                  mediaRef.current
+                                )
+                                setMediaReloadNonce((prev) => prev + 1)
+                              }}
+                              className="inline-flex min-h-10 shrink-0 cursor-pointer items-center gap-1.5 rounded-full bg-white px-3.5 text-xs font-semibold text-[#1e1e24] hover:bg-[#fdf4ff]"
+                            >
+                              <RefreshIcon className="h-3.5 w-3.5" />
+                              <span>Muat ulang audio</span>
+                            </button>
+                          </div>
+                        ) : null}
+                      </div>
+                    </div>
+                  ) : (
+                    /* Video + Avatar Split Stage matching Figma 08 (498:1128) */
+                    <div
+                      className={`grid gap-3.5 p-4 sm:p-[18px] ${playerStageColumns}`}
+                    >
+                      <div className="relative flex min-h-[260px] flex-col justify-center overflow-hidden rounded-[16px] bg-[#120f17] text-white sm:min-h-[310px]">
+                        {mediaUrl && mediaLoadState !== "fallback" ? (
+                          <div className="relative flex h-full w-full items-center justify-center bg-black">
+                            <video
                               key={mediaUrl}
                               ref={(node) => {
                                 mediaRef.current = node
                               }}
                               src={mediaUrl}
                               preload="metadata"
-                              aria-label={`Audio materi ${asset.title}`}
+                              playsInline
+                              aria-label={`Video materi ${asset.title}`}
                               onLoadedMetadata={(event) => {
                                 void getPlaybackController().handleLoadedMetadata(
                                   event.currentTarget
@@ -1445,91 +1518,108 @@ export function StudioPlayerView({ assetId }: StudioPlayerViewProps) {
                               onError={() => {
                                 getPlaybackController().handleMediaError()
                               }}
-                              className="sr-only"
+                              className="aspect-video max-h-[380px] w-full object-contain"
                             />
-                          ) : null}
-
-                          <div className="space-y-3.5">
-                            <div className="flex flex-wrap items-center gap-2">
-                              <span className="inline-flex items-center rounded-full bg-[#f8dcff] px-2.5 py-1 text-[10px] font-semibold tracking-[0.03em] text-[#6f0d82]">
-                                MANIFEST v{manifest.result_version} ·{" "}
-                                {contextMeta.shortLabel.toUpperCase()}
-                              </span>
-                              <span className="inline-flex items-center rounded-full bg-[#f4f1f8] px-2.5 py-1 text-[10px] font-semibold text-[#52525b]">
-                                {mediaKind} · {asset.source_format}
-                              </span>
-                              {mediaLoadState === "ready" ? (
-                                <span className="inline-flex items-center rounded-full bg-[#dcfce7] px-2.5 py-1 text-[10px] font-semibold text-[#15803d]">
-                                  Audio tersambung
+                            {isBuffering ? (
+                              <div
+                                role="status"
+                                aria-live="polite"
+                                className="pointer-events-none absolute inset-x-4 bottom-3 flex items-center justify-center"
+                              >
+                                <span className="rounded-full bg-[#1b1822]/90 px-3 py-1 text-xs font-semibold text-[#fdfb95]">
+                                  {pendingPlay
+                                    ? "Memuat video..."
+                                    : "Menyangga video..."}
                                 </span>
-                              ) : null}
-                            </div>
-
-                            <h2 className="text-[24px] font-extrabold leading-[1.15] tracking-[-0.02em] text-[#1e1e24] sm:text-[28px]">
-                              {asset.title}
-                            </h2>
-
-                            <span className="inline-flex items-center rounded-full bg-[#fdfb95] px-3 py-1 text-[13px] font-semibold text-[#4a4300]">
-                              {contextMeta.label}
-                            </span>
-
-                            <p className="max-w-lg text-[13px] leading-relaxed text-[#52525b]">
-                              {asset.description || contextMeta.hint}
-                            </p>
-
-                            {mediaLoadState === "fallback" ? (
-                              <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[#e3dce7] bg-[#f9f7fa] px-3.5 py-2.5 text-xs text-[#52525b]">
-                                <span>
-                                  Aliran media server belum tersedia atau format tidak didukung browser. Pemutar memakai jam manifest untuk meninjau subtitle dan avatar.
-                                </span>
-                                <button
-                                  type="button"
-                                  onClick={() => {
-                                    getPlaybackController().reloadMedia(
-                                      mediaRef.current
-                                    )
-                                    setMediaReloadNonce((prev) => prev + 1)
-                                  }}
-                                  className="inline-flex min-h-11 shrink-0 cursor-pointer items-center gap-1.5 rounded-full border border-[#d8d0dc] bg-white px-3.5 text-xs font-semibold text-[#1e1e24] hover:bg-[#fdf4ff] focus-visible:outline-[3px] focus-visible:outline-offset-2 focus-visible:outline-[#9312aa]"
-                                >
-                                  <RefreshIcon className="h-3.5 w-3.5" />
-                                  <span>Muat ulang media</span>
-                                </button>
                               </div>
                             ) : null}
                           </div>
-                        </div>
-                      )}
+                        ) : (
+                          <div className="flex h-full flex-col justify-center bg-white px-6 py-6 text-[#1e1e24] sm:px-7">
+                            <div className="space-y-3.5">
+                              <div className="flex flex-wrap items-center gap-2">
+                                <span className="inline-flex items-center rounded-full bg-[#f8dcff] px-2.5 py-1 text-[10px] font-semibold tracking-[0.03em] text-[#6f0d82]">
+                                  MANIFEST v{manifest.result_version} ·{" "}
+                                  {contextMeta.shortLabel.toUpperCase()}
+                                </span>
+                                <span className="inline-flex items-center rounded-full bg-[#f4f1f8] px-2.5 py-1 text-[10px] font-semibold text-[#52525b]">
+                                  {mediaKind} · {asset.source_format}
+                                </span>
+                              </div>
+
+                              <h2 className="text-[24px] font-extrabold leading-[1.15] tracking-[-0.02em] text-[#1e1e24] sm:text-[28px]">
+                                {asset.title}
+                              </h2>
+
+                              <span className="inline-flex items-center rounded-full bg-[#fdfb95] px-3 py-1 text-[13px] font-semibold text-[#4a4300]">
+                                {contextMeta.label}
+                              </span>
+
+                              <p className="max-w-lg text-[13px] leading-relaxed text-[#52525b]">
+                                {asset.description || contextMeta.hint}
+                              </p>
+
+                              {mediaLoadState === "fallback" ? (
+                                <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[#e3dce7] bg-[#f9f7fa] px-3.5 py-2.5 text-xs text-[#52525b]">
+                                  <span>
+                                    Aliran media server belum tersedia atau format tidak didukung browser. Pemutar memakai jam manifest untuk meninjau subtitle dan avatar.
+                                  </span>
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      getPlaybackController().reloadMedia(
+                                        mediaRef.current
+                                      )
+                                      setMediaReloadNonce((prev) => prev + 1)
+                                    }}
+                                    className="inline-flex min-h-11 shrink-0 cursor-pointer items-center gap-1.5 rounded-full border border-[#d8d0dc] bg-white px-3.5 text-xs font-semibold text-[#1e1e24] hover:bg-[#fdf4ff] focus-visible:outline-[3px] focus-visible:outline-offset-2 focus-visible:outline-[#9312aa]"
+                                  >
+                                    <RefreshIcon className="h-3.5 w-3.5" />
+                                    <span>Muat ulang media</span>
+                                  </button>
+                                </div>
+                              ) : null}
+                            </div>
+                          </div>
+                        )}
+                      </div>
+
+                      {/* Real 3D VRM Avatar Stage synchronized with media clock */}
+                      <StudioAvatarStage
+                        avatarId={preferredAvatar}
+                        avatarSize={avatarSize}
+                        enabled={avatarEnabled}
+                        layoutVariant="side-panel"
+                        cueSequence={cueSequence}
+                        cueClipsById={clipSnapshot.clipsById}
+                        externalTimeMs={currentMs}
+                        paused={presentation.shouldFreezeAvatar}
+                        seekTargetMs={seekState.targetMs}
+                        seekNonce={seekState.nonce}
+                        badgeLabel={presentation.badgeLabel}
+                        badgeClass={presentation.badgeClass}
+                        helperText={presentation.avatarHelperText}
+                        onEngineFallbackChange={setAvatarEngineFallback}
+                      />
                     </div>
+                  )}
 
-                    {/* Real 3D VRM Avatar Stage synchronized with media clock */}
-                    <StudioAvatarStage
-                      avatarId={preferredAvatar}
-                      avatarSize={avatarSize}
-                      enabled={avatarEnabled}
-                      cueSequence={cueSequence}
-                      cueClipsById={clipSnapshot.clipsById}
-                      externalTimeMs={currentMs}
-                      paused={presentation.shouldFreezeAvatar}
-                      seekTargetMs={seekState.targetMs}
-                      seekNonce={seekState.nonce}
-                      badgeLabel={presentation.badgeLabel}
-                      badgeClass={presentation.badgeClass}
-                      helperText={presentation.avatarHelperText}
-                      onEngineFallbackChange={setAvatarEngineFallback}
-                    />
-                  </div>
-
-                  {/* Caption Strip */}
+                  {/* Caption Strip matching Figma 498:1143 & 624:1086 */}
                   {captionsEnabled ? (
-                    <div className="flex flex-wrap items-center justify-between gap-2 bg-[#262130] px-5 py-3">
+                    <div
+                      data-subtitle-bar="true"
+                      className="flex flex-wrap items-center justify-center gap-2.5 bg-[#262130] px-5 py-3.5"
+                    >
+                      <span className="inline-flex shrink-0 items-center rounded-full bg-[#fdfb95] px-2.5 py-0.5 text-[10px] font-bold text-[#1e1e24]">
+                        CC
+                      </span>
                       <p
                         aria-live="polite"
                         className={[
-                          "min-w-0 flex-1 text-center font-semibold leading-snug text-white",
+                          "min-w-0 text-center font-semibold leading-snug text-white",
                           captionSize === "large"
                             ? "text-[16px] sm:text-[18px]"
-                            : "text-[14px]",
+                            : "text-[14px] sm:text-[15px]",
                         ].join(" ")}
                       >
                         {presentation.subtitleKind === "caption"
@@ -1689,7 +1779,7 @@ export function StudioPlayerView({ assetId }: StudioPlayerViewProps) {
                   </div>
                 </section>
 
-                {/* Character Bar */}
+                {/* Character Bar matching Figma 498:1151 & 624:1096 */}
                 <section
                   aria-label="Pilih karakter avatar"
                   className="flex flex-wrap items-center justify-between gap-3 rounded-[22px] bg-white px-5 py-3.5 shadow-[0_12px_32px_-4px_rgba(36,18,54,0.06),0_2px_6px_0_rgba(36,18,54,0.04)]"
@@ -1698,8 +1788,10 @@ export function StudioPlayerView({ assetId }: StudioPlayerViewProps) {
                     <h2 className="text-[13px] font-bold text-[#1e1e24]">
                       Pilih karakter avatar
                     </h2>
-                    <p className="text-[11px] text-[#52525b]">
-                      Tampilan pribadi pada posisi waktu aktif, tanpa memproses ulang media atau transkrip.
+                    <p className="text-[11px] text-[#5c5c66]">
+                      {mediaKind === "AUDIO"
+                        ? "Ganti karakter tanpa mengolah ulang file audio."
+                        : "Tampilan pribadi, tidak mengubah hasil video asli."}
                     </p>
                   </div>
 
@@ -1726,13 +1818,24 @@ export function StudioPlayerView({ assetId }: StudioPlayerViewProps) {
                             })
                           }
                           className={[
-                            "min-h-11 cursor-pointer rounded-full px-4 text-[12px] font-semibold transition-colors focus-visible:outline-[3px] focus-visible:outline-offset-2 focus-visible:outline-[#9312aa]",
+                            "inline-flex min-h-11 cursor-pointer items-center gap-1.5 rounded-full px-4 text-[12px] font-semibold transition-colors focus-visible:outline-[3px] focus-visible:outline-offset-2 focus-visible:outline-[#9312aa]",
                             selected
                               ? "bg-[#f8dcff] text-[#6f0d82]"
-                              : "bg-[#f7f7fa] text-[#52525b] hover:bg-[#efeaf5] hover:text-[#1e1e24]",
+                              : "bg-[#f4f1f8] text-[#5c5c66] hover:bg-[#efeaf5] hover:text-[#1e1e24]",
                           ].join(" ")}
                         >
-                          {option.label}
+                          <span>{option.label}</span>
+                          {selected ? (
+                            // eslint-disable-next-line @next/next/no-img-element
+                            <img
+                              src="/images/studio/icon-check-purple.svg"
+                              alt=""
+                              aria-hidden="true"
+                              width={12}
+                              height={12}
+                              className="h-3 w-3 shrink-0"
+                            />
+                          ) : null}
                         </button>
                       )
                     })}

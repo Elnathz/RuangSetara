@@ -349,8 +349,8 @@ export function StudioUploadView() {
 
   return (
     <AppShell
-      title="Olah video atau audio"
-      breadcrumb="Studio / Unggah Materi Baru"
+      title="Olah materi video atau audio"
+      breadcrumb="Studio / Olah Materi Baru"
       hidePageHeader
       activeNav="/studio"
       actions={
@@ -366,9 +366,9 @@ export function StudioUploadView() {
         {/* Header matching Figma 498:1007 */}
         <header className="space-y-1">
           <h1 className="text-[26px] font-bold tracking-[-0.015em] text-[#1e1e24] sm:text-[28px]">
-            Olah video atau audio
+            Olah materi video atau audio
           </h1>
-          <p className="text-[13px] leading-relaxed text-[#6b6b76]">
+          <p className="text-[13px] leading-relaxed text-[#5c5c66]">
             Ubah ucapan berbahasa Indonesia menjadi visual BISINDO dan subtitle secara otomatis.
           </p>
         </header>
@@ -672,8 +672,19 @@ export function StudioUploadView() {
             </div>
 
             {/* Privacy bar matching Figma 498:1035 */}
-            <div className="rounded-[12px] bg-[#fdfb95] px-3.5 py-2.5 text-[12px] font-semibold text-[#4a4300]">
-              Akses Pribadi: hanya akun Anda yang dapat membuka hasil pengolahan ini.
+            <div className="flex items-center gap-2 rounded-[12px] bg-[#fdfb95] px-3.5 py-2.5 text-[12px] font-semibold text-[#4a4300]">
+              {/* eslint-disable-next-line @next/next/no-img-element */}
+              <img
+                src="/images/studio/icon-lock.svg"
+                alt=""
+                aria-hidden="true"
+                width={16}
+                height={16}
+                className="h-4 w-4 shrink-0"
+              />
+              <span>
+                Akses: Pribadi / Hanya akun Anda yang dapat membuka hasil ini.
+              </span>
             </div>
 
             <button
@@ -751,25 +762,45 @@ export function StudioUploadView() {
                 Subtitle Bahasa Indonesia dan visual BISINDO dapat ditinjau setelah proses selesai. Karakter bisa diganti tanpa mengolah ulang video.
               </p>
 
-              <span className="inline-flex items-center rounded-full bg-[#dcfce7] px-3 py-1 text-[11px] font-semibold text-[#15803d]">
-                Masuk ke koleksi pribadi
+              <span className="inline-flex items-center gap-1.5 rounded-full bg-[#dcfce7] px-3 py-1 text-[11px] font-semibold text-[#15803d]">
+                {/* eslint-disable-next-line @next/next/no-img-element */}
+                <img
+                  src="/images/studio/icon-check-green.svg"
+                  alt=""
+                  aria-hidden="true"
+                  width={12}
+                  height={12}
+                  className="h-3 w-3 shrink-0"
+                />
+                <span>Masuk ke koleksi pribadi</span>
               </span>
             </section>
 
             <section
-              aria-label="Batas unggahan P0"
+              aria-label="Batas unggahan"
               className="space-y-2.5 rounded-[22px] bg-white px-[22px] py-5 shadow-[0_12px_32px_-4px_rgba(36,18,54,0.06),0_2px_6px_0_rgba(36,18,54,0.04)]"
             >
               <h2 className="text-[14px] font-bold text-[#1e1e24]">
-                Batas unggahan P0
+                Batas unggahan
               </h2>
               <p className="text-[22px] font-extrabold tracking-[-0.015em] text-[#9312aa]">
                 150 MB / 10 menit
               </p>
               <span
-                className={`inline-flex items-center rounded-full px-3 py-1 text-[11px] font-semibold ${limitStatus.badgeClass}`}
+                className={`inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-[11px] font-semibold ${limitStatus.badgeClass}`}
               >
-                {limitStatus.label}
+                {selectedFile && !fileError && !isInspectingFile ? (
+                  // eslint-disable-next-line @next/next/no-img-element
+                  <img
+                    src="/images/studio/icon-check-green.svg"
+                    alt=""
+                    aria-hidden="true"
+                    width={12}
+                    height={12}
+                    className="h-3 w-3 shrink-0"
+                  />
+                ) : null}
+                <span>{limitStatus.label}</span>
               </span>
               <p className="text-[11px] leading-[1.45] text-[#6b6b76]">
                 Maksimal 1 proses aktif per akun dan 3 unggahan belum selesai. Materi yang gagal karena kendala sementara dapat dicoba ulang.

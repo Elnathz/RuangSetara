@@ -29,8 +29,10 @@ import {
   patchStudioAsset,
   retryStudioAsset,
   validateStudioMetadataInput,
+  type ServerStudioAssetDetail,
   type ServerStudioAssetListItem,
 } from "./studio-api"
+import { StudioProcessingModal } from "./studio-processing-modal"
 
 type CollectionStatusFilter =
   | "all"
@@ -77,6 +79,10 @@ export function StudioEntryView() {
     useState<ServerStudioAssetListItem | null>(null)
   const [deleting, setDeleting] = useState(false)
   const [deleteError, setDeleteError] = useState<string | null>(null)
+
+  // Processing status popup modal (Figma 07b / 639:967)
+  const [statusModalAsset, setStatusModalAsset] =
+    useState<ServerStudioAssetListItem | null>(null)
 
   // Retry busy tracking
   const [retryingId, setRetryingId] = useState<string | null>(null)
@@ -261,47 +267,58 @@ export function StudioEntryView() {
     })
   }
 
+  function handleProcessingModalUpdated(updated: ServerStudioAssetDetail) {
+    setAssets((prev) =>
+      prev.map((item) =>
+        item.asset_id === updated.asset_id
+          ? {
+              ...item,
+              status: updated.status,
+              duration_ms: updated.duration_ms,
+              can_retry: updated.can_retry,
+              updated_at: updated.updated_at,
+            }
+          : item
+      )
+    )
+  }
+
   const hasActiveFilter = filter !== "all" || debouncedQuery.length > 0
 
   return (
     <AppShell
-      title="Koleksi Materi Pribadi"
-      breadcrumb="Studio / Koleksi Pribadi"
+      title="Koleksi Materi"
+      breadcrumb="Studio / Koleksi Materi"
       hidePageHeader
       activeNav="/studio"
-      actions={
-        <Link
-          href="/studio/upload"
-          className="inline-flex min-h-10 items-center gap-2 rounded-full bg-[#9312aa] px-4 text-[12px] font-semibold text-white shadow-[0_2px_4px_0_rgba(147,18,170,0.08),0_6px_16px_-2px_rgba(147,18,170,0.16)] transition-colors hover:bg-[#7b0e8f]"
-        >
-          {/* eslint-disable-next-line @next/next/no-img-element */}
-          <img
-            src="/images/app/icon-plus.svg"
-            alt=""
-            aria-hidden="true"
-            width={16}
-            height={16}
-            className="h-4 w-4 shrink-0"
-          />
-          <span>Olah materi baru</span>
-        </Link>
-      }
     >
       <div className="space-y-6">
         {/* Header matching Figma 497:1189 */}
-        <header className="flex flex-wrap items-start justify-between gap-4">
+        <header className="flex flex-wrap items-center justify-between gap-4">
           <div className="space-y-1">
             <h1 className="text-[26px] font-bold tracking-[-0.015em] text-[#1e1e24] sm:text-[28px]">
-              Koleksi Materi Pribadi
+              Koleksi Materi
             </h1>
-            <p className="text-[13px] leading-relaxed text-[#6b6b76]">
-              Semua video dan audio tersimpan pribadi. Hanya akun Anda yang dapat membukanya.
+            <p className="text-[13px] leading-relaxed text-[#5c5c66]">
+              Semua video &amp; audio tersimpan pribadi. Hanya akun Anda yang dapat membukanya.
             </p>
           </div>
 
-          <span className="inline-flex items-center rounded-full bg-[#fdfb95] px-3.5 py-1.5 text-[11px] font-semibold text-[#4a4300]">
-            Batas: 150 MB / 10 menit per file
-          </span>
+          <Link
+            href="/studio/upload"
+            className="inline-flex min-h-11 items-center gap-2 rounded-full bg-[#9312aa] px-5 text-[12px] font-semibold text-white shadow-[0_2px_4px_0_rgba(147,18,170,0.08),0_6px_16px_-2px_rgba(147,18,170,0.16)] transition-colors hover:bg-[#7b0e8f]"
+          >
+            {/* eslint-disable-next-line @next/next/no-img-element */}
+            <img
+              src="/images/app/icon-plus.svg"
+              alt=""
+              aria-hidden="true"
+              width={16}
+              height={16}
+              className="h-4 w-4 shrink-0"
+            />
+            <span>Olah materi baru</span>
+          </Link>
         </header>
 
         {actionNotice ? (
@@ -338,6 +355,10 @@ export function StudioEntryView() {
           >
             {FILTER_OPTIONS.map((option) => {
               const active = filter === option.id
+              const labelText =
+                option.id === "all" && filter === "all" && !isInitialLoading
+                  ? `Semua (${assets.length})`
+                  : option.label
               return (
                 <button
                   key={option.id}
@@ -351,7 +372,7 @@ export function StudioEntryView() {
                       : "bg-white text-[#52525b] hover:bg-[#fdf4ff] hover:text-[#1e1e24]",
                   ].join(" ")}
                 >
-                  {option.label}
+                  {labelText}
                 </button>
               )
             })}
@@ -503,12 +524,13 @@ export function StudioEntryView() {
                         </Link>
                       )
                     ) : (
-                      <Link
-                        href={`/studio/${encodeURIComponent(asset.asset_id)}`}
+                      <button
+                        type="button"
+                        onClick={() => setStatusModalAsset(asset)}
                         className="inline-flex min-h-11 flex-1 items-center justify-center rounded-full bg-[#f8dcff] px-5 text-[12px] font-semibold text-[#6f0d82] transition-colors hover:bg-[#f2c6ff]"
                       >
                         Lihat status
-                      </Link>
+                      </button>
                     )}
 
                     {!isDeleting ? (
@@ -673,6 +695,16 @@ export function StudioEntryView() {
           </p>
         )}
       </Dialog>
+      {/* Processing Status Popup Modal overlaid on /studio (Figma 07b / 639:967) */}
+      <StudioProcessingModal
+        asset={statusModalAsset}
+        onClose={() => setStatusModalAsset(null)}
+        onAssetUpdated={handleProcessingModalUpdated}
+        onRequestDelete={(target) => {
+          setDeleteError(null)
+          setDeleteTarget(target)
+        }}
+      />
     </AppShell>
   )
 }
