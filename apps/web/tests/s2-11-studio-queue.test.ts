@@ -1,8 +1,6 @@
 import assert from "node:assert/strict"
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { readFileSync } from "node:fs"
-import { tmpdir } from "node:os"
-import { join, resolve } from "node:path"
+import { resolve } from "node:path"
 import test from "node:test"
 
 import {
@@ -10,7 +8,7 @@ import {
   mapStudioRetryRpcError,
   parseManifestVersionParam,
   parseRetryIdempotencyKey,
-  verifyStudioSourceOnDisk,
+  verifyStudioSourceViaAi,
 } from "../lib/server/studio-queue.ts"
 
 const MIGRATION_PATH = resolve(
@@ -24,6 +22,7 @@ test("S2-11 SQL migration defines all 10 queue/recovery RPCs with SKIP LOCKED, L
   assert.match(sql, /ADD COLUMN IF NOT EXISTS capacity_released_at timestamptz/)
   assert.match(sql, /ADD COLUMN IF NOT EXISTS claim_token uuid/)
   assert.match(sql, /STALE_CLAIM/)
+  assert.match(sql, /EMPTY_SEGMENTS/)
   assert.match(sql, /OVERLAPPING_SEGMENTS/)
   assert.match(sql, /INVALID_CUE_TIMING/)
   assert.match(sql, /idx_studio_jobs_claimable/)
@@ -46,7 +45,7 @@ test("S2-11 SQL migration defines all 10 queue/recovery RPCs with SKIP LOCKED, L
     assert.match(sql, new RegExp(`CREATE OR REPLACE FUNCTION public\\.${fn}\\b`))
   }
 
-  // Worker RPCs must be service_role only; retry & soft_delete are authenticated
+  // Worker RPCs & retry_studio_asset must be service_role only
   assert.match(
     sql,
     /REVOKE EXECUTE ON FUNCTION public\.claim_next_studio_job\(integer\)\s+FROM PUBLIC, anon, authenticated/
@@ -61,7 +60,11 @@ test("S2-11 SQL migration defines all 10 queue/recovery RPCs with SKIP LOCKED, L
   )
   assert.match(
     sql,
-    /GRANT EXECUTE ON FUNCTION public\.retry_studio_asset\(uuid, text\) TO authenticated/
+    /REVOKE EXECUTE ON FUNCTION public\.retry_studio_asset\(uuid, uuid, text\) FROM PUBLIC, anon, authenticated/
+  )
+  assert.match(
+    sql,
+    /GRANT EXECUTE ON FUNCTION public\.retry_studio_asset\(uuid, uuid, text\) TO service_role/
   )
 
   // Queue semantics: SKIP LOCKED, Live priority, progress cap <100 before commit, permanent errors never retried
@@ -176,24 +179,69 @@ test("mapStudioRetryRpcError maps all DB exceptions to accurate HTTP statuses", 
   assert.equal(mapStudioRetryRpcError("unexpected").status, 500)
 })
 
-test("verifyStudioSourceOnDisk confirms existing non-empty file and rejects missing file or traversal", async () => {
-  const dir = mkdtempSync(join(tmpdir(), "rs-s211-src-"))
-  try {
-    const filePath = join(dir, "asset.mp4")
-    writeFileSync(filePath, Buffer.from("synthetic-media-bytes"))
+test("verifyStudioSourceViaAi verifies via AI service and distinguishes missing source vs access outage", async () => {
+  const mockFetch: typeof fetch = async (input, init) => {
+    const url = new URL(String(input))
+    const headers = new Headers(init?.headers)
+    assert.equal(headers.get("X-Internal-Token"), "test-internal-token")
+    const key = url.searchParams.get("source_key")
+    if (key === "uploads/ok.mp4") {
+      return new Response(JSON.stringify({ data: { exists: true, size: 1234 } }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      })
+    }
+    if (key === "uploads/missing.mp4") {
+      return new Response(
+        JSON.stringify({ data: { exists: false, reason: "source_missing" } }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      )
+    }
+    return new Response("Storage unavailable", { status: 503 })
+  }
 
-    const okRes = await verifyStudioSourceOnDisk("asset.mp4", dir)
-    assert.equal(okRes.ok, true)
+  const cfg = {
+    baseUrl: "http://ai:8000",
+    internalToken: "test-internal-token",
+    fetchImpl: mockFetch,
+  }
 
-    // Missing/deleted file after upload -> fail closed
-    const missingRes = await verifyStudioSourceOnDisk("deleted.mp4", dir)
-    assert.equal(missingRes.ok, false)
+  const okRes = await verifyStudioSourceViaAi("uploads/ok.mp4", cfg)
+  assert.deepEqual(okRes, { ok: true, size: 1234 })
 
-    // Path traversal & absolute paths rejected
-    assert.equal((await verifyStudioSourceOnDisk("../etc/passwd", dir)).ok, false)
-    assert.equal((await verifyStudioSourceOnDisk("/etc/passwd", dir)).ok, false)
-    assert.equal((await verifyStudioSourceOnDisk("", dir)).ok, false)
-  } finally {
-    rmSync(dir, { recursive: true, force: true })
+  const missingRes = await verifyStudioSourceViaAi("uploads/missing.mp4", cfg)
+  assert.deepEqual(missingRes, {
+    ok: false,
+    kind: "missing",
+    reason: "source_missing",
+  })
+
+  // Transient 503 from AI volume service must return kind="unavailable" (503 retryable), NOT "missing" (409)
+  const outageRes = await verifyStudioSourceViaAi("uploads/outage.mp4", cfg)
+  assert.equal(outageRes.ok, false)
+  if (!outageRes.ok) {
+    assert.equal(outageRes.kind, "unavailable")
+  }
+
+  // Network error also maps to kind="unavailable"
+  const netErr = await verifyStudioSourceViaAi("uploads/ok.mp4", {
+    baseUrl: "http://ai:8000",
+    internalToken: "test-internal-token",
+    fetchImpl: async () => {
+      throw new Error("ECONNREFUSED")
+    },
+  })
+  assert.equal(netErr.ok, false)
+  if (!netErr.ok) {
+    assert.equal(netErr.kind, "unavailable")
+  }
+
+  // Path traversal & absolute paths rejected locally as kind="missing"
+  for (const bad of ["../etc/passwd", "/etc/passwd", "", "a/../../b"]) {
+    const res = await verifyStudioSourceViaAi(bad, cfg)
+    assert.equal(res.ok, false)
+    if (!res.ok) {
+      assert.equal(res.kind, "missing")
+    }
   }
 })

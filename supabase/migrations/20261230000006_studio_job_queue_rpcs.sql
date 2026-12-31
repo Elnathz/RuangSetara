@@ -254,11 +254,15 @@ GRANT EXECUTE ON FUNCTION public.fail_studio_upload(uuid, uuid)
   TO service_role;
 
 -- ---------------------------------------------------------------------------
--- 3. Manual retry for failed Studio asset (authenticated owner via auth.uid())
+-- 3. Manual retry for failed Studio asset (service_role ONLY — trusted web server
+-- verifies actual source availability on the volume-owning AI service first)
 -- ---------------------------------------------------------------------------
+
+DROP FUNCTION IF EXISTS public.retry_studio_asset(uuid, text);
 
 CREATE OR REPLACE FUNCTION public.retry_studio_asset(
   p_asset_id uuid,
+  p_owner_id uuid,
   p_idempotency_key text
 )
 RETURNS TABLE (
@@ -273,7 +277,7 @@ SECURITY DEFINER
 SET search_path = ''
 AS $$
 DECLARE
-  v_uid uuid := auth.uid();
+  v_uid uuid := p_owner_id;
   v_idem text := btrim(coalesce(p_idempotency_key, ''));
   v_asset public.studio_assets%ROWTYPE;
   v_existing public.studio_jobs%ROWTYPE;
@@ -390,8 +394,8 @@ BEGIN
 END;
 $$;
 
-REVOKE EXECUTE ON FUNCTION public.retry_studio_asset(uuid, text) FROM PUBLIC, anon;
-GRANT EXECUTE ON FUNCTION public.retry_studio_asset(uuid, text) TO authenticated;
+REVOKE EXECUTE ON FUNCTION public.retry_studio_asset(uuid, uuid, text) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.retry_studio_asset(uuid, uuid, text) TO service_role;
 
 -- ---------------------------------------------------------------------------
 -- 4. Claim next eligible Studio job with FOR UPDATE SKIP LOCKED (service_role ONLY)
@@ -725,6 +729,10 @@ BEGIN
     RAISE EXCEPTION 'STALE_CLAIM' USING ERRCODE = 'P0001';
   END IF;
 
+  IF v_job.lease_until IS NULL OR v_job.lease_until <= now() THEN
+    RAISE EXCEPTION 'LEASE_EXPIRED' USING ERRCODE = 'P0001';
+  END IF;
+
   UPDATE public.studio_jobs j
   SET
     status = 'paused',
@@ -929,6 +937,10 @@ BEGIN
     RAISE EXCEPTION 'INVALID_INPUT' USING ERRCODE = '22023';
   END IF;
 
+  IF jsonb_array_length(p_segments) = 0 THEN
+    RAISE EXCEPTION 'EMPTY_SEGMENTS' USING ERRCODE = '22023';
+  END IF;
+
   SELECT *
   INTO v_job
   FROM public.studio_jobs j
@@ -963,7 +975,7 @@ BEGIN
     RAISE EXCEPTION 'STALE_CLAIM' USING ERRCODE = 'P0001';
   END IF;
 
-  IF v_job.lease_until IS NOT NULL AND v_job.lease_until < now() THEN
+  IF v_job.lease_until IS NULL OR v_job.lease_until <= now() THEN
     RAISE EXCEPTION 'LEASE_EXPIRED' USING ERRCODE = 'P0001';
   END IF;
 
@@ -1001,6 +1013,14 @@ BEGIN
   FOR v_seg IN SELECT * FROM jsonb_array_elements(p_segments)
   LOOP
     v_seq := v_seq + 1;
+    IF jsonb_typeof(v_seg) <> 'object'
+      OR jsonb_typeof(v_seg->'start_ms') <> 'number'
+      OR jsonb_typeof(v_seg->'end_ms') <> 'number'
+      OR trunc((v_seg->>'start_ms')::numeric) <> (v_seg->>'start_ms')::numeric
+      OR trunc((v_seg->>'end_ms')::numeric) <> (v_seg->>'end_ms')::numeric THEN
+      RAISE EXCEPTION 'INVALID_SEGMENT_TIMING' USING ERRCODE = '22023';
+    END IF;
+
     v_start_ms := (v_seg->>'start_ms')::integer;
     v_end_ms := (v_seg->>'end_ms')::integer;
     v_mode := btrim(coalesce(v_seg->>'mode', ''));
@@ -1024,11 +1044,29 @@ BEGIN
       RAISE EXCEPTION 'INVALID_SEGMENT_CUES' USING ERRCODE = '22023';
     END IF;
 
-    -- studio-v1.md:134: every cue must stay inside [v_start_ms, v_end_ms), ordered, non-overlapping.
+    IF v_mode IN ('text_only', 'unrecognized') AND jsonb_array_length(v_cues) > 0 THEN
+      RAISE EXCEPTION 'INVALID_SEGMENT_CUES' USING ERRCODE = '22023';
+    END IF;
+
+    IF v_mode IN ('supported', 'partial') AND jsonb_array_length(v_cues) = 0 THEN
+      RAISE EXCEPTION 'INVALID_SEGMENT_CUES' USING ERRCODE = '22023';
+    END IF;
+
+    -- studio-v1.md:134: every cue must stay inside [v_start_ms, v_end_ms), ordered, non-overlapping, numeric integer ms.
     v_prev_cue_end_ms := v_start_ms;
     FOR v_cue IN SELECT * FROM jsonb_array_elements(v_cues)
     LOOP
-      IF jsonb_typeof(v_cue) <> 'object' OR btrim(coalesce(v_cue->>'clip_id', '')) = '' THEN
+      IF jsonb_typeof(v_cue) <> 'object'
+        OR jsonb_typeof(v_cue->'clip_id') <> 'string'
+        OR btrim(coalesce(v_cue->>'clip_id', '')) = ''
+        OR jsonb_typeof(v_cue->'t_start_ms') <> 'number'
+        OR jsonb_typeof(v_cue->'t_end_ms') <> 'number'
+        OR trunc((v_cue->>'t_start_ms')::numeric) <> (v_cue->>'t_start_ms')::numeric
+        OR trunc((v_cue->>'t_end_ms')::numeric) <> (v_cue->>'t_end_ms')::numeric
+        OR (v_cue ? 'transition_ms' AND (
+          jsonb_typeof(v_cue->'transition_ms') <> 'number'
+          OR trunc((v_cue->>'transition_ms')::numeric) <> (v_cue->>'transition_ms')::numeric
+        )) THEN
         RAISE EXCEPTION 'INVALID_CUE_TIMING' USING ERRCODE = '22023';
       END IF;
       v_cue_start_ms := (v_cue->>'t_start_ms')::integer;
@@ -1156,6 +1194,10 @@ BEGIN
 
   IF v_job.claim_token IS DISTINCT FROM p_claim_token THEN
     RAISE EXCEPTION 'STALE_CLAIM' USING ERRCODE = 'P0001';
+  END IF;
+
+  IF v_job.lease_until IS NULL OR v_job.lease_until <= now() THEN
+    RAISE EXCEPTION 'LEASE_EXPIRED' USING ERRCODE = 'P0001';
   END IF;
 
   IF v_asset.deleted_at IS NOT NULL OR v_asset.status = 'deleting' THEN

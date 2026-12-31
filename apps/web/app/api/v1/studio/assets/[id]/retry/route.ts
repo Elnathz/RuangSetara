@@ -9,10 +9,11 @@ import { mutationRateLimiter } from "@/lib/server/rate-limit"
 import {
   mapStudioRetryRpcError,
   parseRetryIdempotencyKey,
-  verifyStudioSourceOnDisk,
+  verifyStudioSourceViaAi,
 } from "@/lib/server/studio-queue"
 import {
   SupabaseConfigError,
+  createSupabaseAdminClient,
   createSupabaseServerClient,
   ensureUserProfile,
 } from "@/lib/server/supabase"
@@ -116,19 +117,30 @@ export async function POST(
     }
 
     if (assetRow.status === "failed" && assetRow.source_verified_at !== null) {
-      const sourceCheck = await verifyStudioSourceOnDisk(assetRow.source_key)
+      const sourceCheck = await verifyStudioSourceViaAi(assetRow.source_key, {
+        requestId,
+      })
       if (!sourceCheck.ok) {
+        if (sourceCheck.kind === "missing") {
+          return apiError(
+            "CONFLICT",
+            "Berkas sumber materi sudah tidak tersedia di penyimpanan. Unggah ulang berkas baru.",
+            { status: 409, retryable: false, requestId }
+          )
+        }
         return apiError(
-          "CONFLICT",
-          "Berkas sumber materi sudah tidak tersedia di penyimpanan. Unggah ulang berkas baru.",
-          { status: 409, retryable: false, requestId }
+          "PROVIDER_UNAVAILABLE",
+          "Layanan penyimpanan media sementara tidak dapat dijangkau. Coba lagi sebentar.",
+          { status: 503, retryable: true, requestId }
         )
       }
     }
 
-    const { data: rows, error: rpcError } = await supabase
+    const admin = createSupabaseAdminClient()
+    const { data: rows, error: rpcError } = await admin
       .rpc("retry_studio_asset", {
         p_asset_id: id,
+        p_owner_id: user.id,
         p_idempotency_key: idem.key,
       })
       .returns<RetryStudioRpcRow[]>()

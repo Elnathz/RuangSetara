@@ -1,6 +1,5 @@
 import { randomUUID } from "node:crypto"
-import { stat } from "node:fs/promises"
-import { isAbsolute, relative, resolve } from "node:path"
+import { isAbsolute, posix } from "node:path"
 import type { ApiErrorCode } from "./api-response.ts"
 
 export interface StudioManifestCue {
@@ -156,28 +155,101 @@ export function buildStudioManifestPayload(params: {
   }
 }
 
-export async function verifyStudioSourceOnDisk(
-  sourceKey: string | null | undefined,
-  mediaRoot = process.env.MEDIA_ROOT || "/data/media"
-): Promise<{ ok: true; size: number } | { ok: false; reason: string }> {
+export interface StudioSourceVerifyConfig {
+  baseUrl?: string
+  internalToken?: string
+  requestId?: string
+  fetchImpl?: typeof fetch
+  timeoutMs?: number
+}
+
+export type StudioSourceVerifyResult =
+  | { ok: true; size: number }
+  | { ok: false; kind: "missing" | "unavailable"; reason: string }
+
+export function validateStudioSourceKey(sourceKey: string | null | undefined): string | null {
   const key = (sourceKey ?? "").trim()
-  if (!key || key.includes("\0") || isAbsolute(key)) {
-    return { ok: false, reason: "invalid_source_key" }
+  if (!key || key.includes("\0") || isAbsolute(key) || key.startsWith("\\")) {
+    return null
   }
-  const rootDir = resolve(/*turbopackIgnore: true*/ mediaRoot)
-  const fullPath = resolve(/*turbopackIgnore: true*/ rootDir, key)
-  const rel = relative(rootDir, fullPath)
-  if (!rel || rel.startsWith("..") || isAbsolute(rel)) {
-    return { ok: false, reason: "path_traversal" }
+  const normalized = posix.normalize(key.replace(/\\/g, "/"))
+  if (
+    !normalized ||
+    normalized === "." ||
+    normalized === ".." ||
+    normalized.startsWith("../") ||
+    normalized.startsWith("/")
+  ) {
+    return null
   }
+  return normalized
+}
+
+export async function verifyStudioSourceViaAi(
+  sourceKey: string | null | undefined,
+  config?: StudioSourceVerifyConfig
+): Promise<StudioSourceVerifyResult> {
+  const normalizedKey = validateStudioSourceKey(sourceKey)
+  if (!normalizedKey) {
+    return { ok: false, kind: "missing", reason: "invalid_source_key" }
+  }
+
+  const baseUrl = (
+    config?.baseUrl ??
+    process.env.AI_INTERNAL_URL ??
+    "http://ai:8000"
+  )
+    .trim()
+    .replace(/\/+$/, "")
+  const internalToken = (
+    config?.internalToken ??
+    process.env.INTERNAL_API_TOKEN ??
+    ""
+  ).trim()
+
+  if (!baseUrl || !internalToken) {
+    return { ok: false, kind: "unavailable", reason: "storage_check_unconfigured" }
+  }
+
+  const headers: Record<string, string> = {
+    "X-Internal-Token": internalToken,
+    Accept: "application/json",
+  }
+  if (config?.requestId) {
+    headers["X-Request-Id"] = config.requestId
+  }
+
   try {
-    const info = await stat(/*turbopackIgnore: true*/ fullPath)
-    if (!info.isFile() || info.size <= 0) {
-      return { ok: false, reason: "not_a_file" }
+    const response = await (config?.fetchImpl ?? fetch)(
+      `${baseUrl}/internal/v1/studio/sources/verify?source_key=${encodeURIComponent(normalizedKey)}`,
+      {
+        method: "GET",
+        headers,
+        signal: AbortSignal.timeout(config?.timeoutMs ?? 4_000),
+      }
+    )
+
+    if (!response.ok) {
+      return { ok: false, kind: "unavailable", reason: `http_${response.status}` }
     }
-    return { ok: true, size: info.size }
+
+    const parsed = (await response.json()) as {
+      data?: { exists?: boolean; size?: number; reason?: string }
+    }
+    const data = parsed?.data
+    if (!data || typeof data.exists !== "boolean") {
+      return { ok: false, kind: "unavailable", reason: "malformed_response" }
+    }
+    if (data.exists) {
+      return { ok: true, size: typeof data.size === "number" ? data.size : 0 }
+    }
+    return {
+      ok: false,
+      kind: "missing",
+      reason: typeof data.reason === "string" ? data.reason : "source_missing",
+    }
   } catch {
-    return { ok: false, reason: "source_missing" }
+    return { ok: false, kind: "unavailable", reason: "ai_service_unreachable" }
   }
 }
 

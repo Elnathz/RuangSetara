@@ -8,6 +8,7 @@ services:
     environment:
       APP_URL: ${APP_URL:-http://localhost:8080}
       AI_INTERNAL_URL: http://ai:8000
+      INTERNAL_API_TOKEN: ${INTERNAL_API_TOKEN:-}
       SUPABASE_URL: ${SUPABASE_URL:-}
       SUPABASE_PUBLISHABLE_KEY: ${SUPABASE_PUBLISHABLE_KEY:-}
       SUPABASE_SECRET_KEY: ${SUPABASE_SECRET_KEY:-}
@@ -32,6 +33,7 @@ services:
     expose:
       - "8000"
     environment:
+      INTERNAL_API_TOKEN: ${INTERNAL_API_TOKEN:-}
       MEDIA_ROOT: /data/media
       RS_MODEL_DIR: ${RS_MODEL_DIR:-/data/models}
       RS_WHISPER_CLI: /usr/local/bin/whisper-cli
