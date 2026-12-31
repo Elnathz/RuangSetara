@@ -20,7 +20,10 @@ flock -n 9
 check
 ai=$(docker ps -q --filter label=com.docker.compose.project=ruangsetara --filter label=com.docker.compose.service=ai)
 [[ "$ai" =~ ^[0-9a-f]{12}$ ]]
-image=$(docker inspect -f '{{.Image}}' "$ai")
+# Compose may retag the local build while the running AI retains its old ID.
+image=ruangsetara-ai:latest
+image_id=$(docker image inspect -f '{{.Id}}' "$image")
+echo "Running AI $(docker inspect -f '{{.Image}}' "$ai"), local build $image_id"
 before=$(stage | cut -d' ' -f1)
 echo "Preflight OK. Image $image"
 nproc
@@ -54,7 +57,17 @@ timeout 850 docker run --rm --name "$name" --network "container:$name-sfu" --pul
   -e LIVEKIT_KEYS -e PYTHONPATH=/app -e OPENBLAS_NUM_THREADS=1 -e OMP_WAIT_POLICY=PASSIVE \
   -e RS_MODEL_DIR=/samples -e RS_WHISPER_WORKER=/opt/whisper/rs-whisper \
   -v "$PWD/bundle:/samples:ro" \
-  --entrypoint /app/.venv/bin/python "$image" -Bu /samples/measure.py &
+  --entrypoint /bin/sh "$image" -ec '
+    cd /app
+    # Pin Live, STT and the dependency lock to develop efba621.
+    actual=$(cat live/livekit_bridge.py live/segmenter.py live/session.py stt/local.py stt/persistent.py uv.lock | sha256sum)
+    test "${actual%% *}" = 7d58945209a11ffeff3d31f29ea4dafcb6825bb01c51ed580f26fd1f71cb1c07 || {
+      echo "AI source fingerprint mismatch" >&2
+      exit 1
+    }
+    echo "AI source fingerprint OK"
+    exec /app/.venv/bin/python -Bu /samples/measure.py
+  ' &
 pid=$!
 while kill -0 "$pid" 2>/dev/null; do
   sleep 3
