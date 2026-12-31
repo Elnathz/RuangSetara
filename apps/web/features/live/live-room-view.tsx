@@ -811,11 +811,13 @@ export function LiveRoomView({
       onReconnected: () => {
         if (cancelled) return
         void fetchSnapshotOnce()
-        const latestIntent = getCurrentMeetingMediaIntent()
-        setServerMediaIntentState(latestIntent)
+        setServerMediaIntentState(getCurrentMeetingMediaIntent())
         void applyServerMediaIntentOnReconnect({
           controller,
-          intent: latestIntent,
+          getIntent: getCurrentMeetingMediaIntent,
+          seqTracker: mediaToggleSeqRef.current,
+          isControllerActive: () =>
+            !cancelled && liveKitControllerRef.current === controller,
         })
       },
       onDataReceived: ({ payload, participantIdentity, topic }) => {
@@ -858,14 +860,14 @@ export function LiveRoomView({
       })
       .then((connected) => {
         if (!connected || cancelled) return
-        const intent = getCurrentMeetingMediaIntent()
-        setServerMediaIntentState(intent)
-        if (intent.cameraEnabled) {
-          void controller.setCameraEnabled(true, intent.videoDeviceId)
-        }
-        if (intent.micEnabled) {
-          void controller.setMicEnabled(true, intent.audioDeviceId)
-        }
+        setServerMediaIntentState(getCurrentMeetingMediaIntent())
+        void applyServerMediaIntentOnReconnect({
+          controller,
+          getIntent: getCurrentMeetingMediaIntent,
+          seqTracker: mediaToggleSeqRef.current,
+          isControllerActive: () =>
+            !cancelled && liveKitControllerRef.current === controller,
+        })
       })
 
     return () => {

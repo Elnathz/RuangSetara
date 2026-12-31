@@ -759,33 +759,109 @@ export async function dispatchLiveMediaToggle(params: {
 }
 
 /**
- * Reconciles queued mic/camera intent to LiveKit after transport reconnect.
- * Only touches tracks whose published state differs from the latest intent so
- * unchanged muted devices never trigger unnecessary publish calls.
+ * Reconciles queued mic/camera intent to LiveKit after connect/reconnect.
+ * Participates in per-device `seqTracker` ordering, re-reads live `getIntent()`
+ * and `controller.getLocalMediaState()` before each device step, and checks
+ * `isControllerActive` + connection status before and after every await so
+ * delayed device promises never override newer user toggles or touch stale
+ * controllers.
  */
 export async function applyServerMediaIntentOnReconnect(params: {
   controller: Pick<
     LiveKitRoomController,
     "getLocalMediaState" | "setMicEnabled" | "setCameraEnabled"
-  >
-  intent: LiveMeetingMediaIntent
+  > &
+    Partial<Pick<LiveKitRoomController, "getConnectionStatus">>
+  getIntent: () => LiveMeetingMediaIntent
+  seqTracker: LiveMediaToggleSeqTracker
+  isControllerActive?: () => boolean
 }): Promise<{ cameraApplied: boolean; micApplied: boolean }> {
-  const current = params.controller.getLocalMediaState()
-  let cameraApplied = false
-  let micApplied = false
+  const isActive = () => {
+    if (params.isControllerActive && !params.isControllerActive()) return false
+    const status = params.controller.getConnectionStatus?.()
+    if (status !== undefined && status !== "connected") return false
+    return true
+  }
 
-  if (current.cameraEnabled !== params.intent.cameraEnabled) {
-    cameraApplied = await params.controller.setCameraEnabled(
-      params.intent.cameraEnabled,
-      params.intent.videoDeviceId
-    )
+  const initialSeqSnapshot: LiveMediaToggleSeqTracker = {
+    mic: params.seqTracker.mic,
+    camera: params.seqTracker.camera,
   }
-  if (current.micEnabled !== params.intent.micEnabled) {
-    micApplied = await params.controller.setMicEnabled(
-      params.intent.micEnabled,
-      params.intent.audioDeviceId
-    )
+
+  const reconcileDevice = async (
+    deviceKind: "camera" | "mic"
+  ): Promise<boolean> => {
+    if (!isActive()) return false
+    // If a user toggle already took ownership of this device after reconnect
+    // reconciliation started, skip to avoid racing or overriding it.
+    if (params.seqTracker[deviceKind] !== initialSeqSnapshot[deviceKind]) {
+      return false
+    }
+
+    const latestIntent = params.getIntent()
+    const currentLocal = params.controller.getLocalMediaState()
+    const desiredEnabled =
+      deviceKind === "camera"
+        ? latestIntent.cameraEnabled
+        : latestIntent.micEnabled
+    const currentEnabled =
+      deviceKind === "camera"
+        ? currentLocal.cameraEnabled
+        : currentLocal.micEnabled
+    const deviceId =
+      deviceKind === "camera"
+        ? latestIntent.videoDeviceId
+        : latestIntent.audioDeviceId
+
+    if (currentEnabled === desiredEnabled) {
+      return false
+    }
+
+    const requestSeq = (params.seqTracker[deviceKind] += 1)
+    const ok =
+      deviceKind === "camera"
+        ? await params.controller.setCameraEnabled(desiredEnabled, deviceId)
+        : await params.controller.setMicEnabled(desiredEnabled, deviceId)
+
+    if (!isActive()) {
+      return false
+    }
+
+    if (params.seqTracker[deviceKind] !== requestSeq) {
+      // A newer toggle arrived for this same device while reconnect awaited.
+      // If this stale call succeeded and left LiveKit out of sync with the
+      // newer intent, reconcile back without mutating intent.
+      const postIntent = params.getIntent()
+      const postDesired =
+        deviceKind === "camera"
+          ? postIntent.cameraEnabled
+          : postIntent.micEnabled
+      const postLocal = params.controller.getLocalMediaState()
+      const postCurrent =
+        deviceKind === "camera"
+          ? postLocal.cameraEnabled
+          : postLocal.micEnabled
+      if (ok && postDesired !== desiredEnabled && postCurrent !== postDesired) {
+        if (deviceKind === "camera") {
+          await params.controller.setCameraEnabled(
+            postDesired,
+            postIntent.videoDeviceId
+          )
+        } else {
+          await params.controller.setMicEnabled(
+            postDesired,
+            postIntent.audioDeviceId
+          )
+        }
+      }
+      return false
+    }
+
+    return ok
   }
+
+  const cameraApplied = await reconcileDevice("camera")
+  const micApplied = await reconcileDevice("mic")
 
   return { cameraApplied, micApplied }
 }

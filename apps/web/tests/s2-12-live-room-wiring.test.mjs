@@ -856,7 +856,9 @@ test("S2-12 PR #50 review #5: clicking mic/camera/screen during server reconnect
       onReconnected: () => {
         reconnectApplyPromise = applyServerMediaIntentOnReconnect({
           controller,
-          intent,
+          getIntent,
+          seqTracker,
+          isControllerActive: () => true,
         })
       },
     },
@@ -1121,7 +1123,9 @@ test("S2-12 PR #50 review #6: overlapping camera/mic toggles and late same-devic
       onReconnected: () => {
         reconnectApplyPromise = applyServerMediaIntentOnReconnect({
           controller,
-          intent: getIntent(),
+          getIntent,
+          seqTracker,
+          isControllerActive: () => true,
         })
       },
     },
@@ -1243,5 +1247,215 @@ test("S2-12 PR #50 review #6: overlapping camera/mic toggles and late same-devic
   assert.equal(micSpyCalls.length, micCallsBeforeSecondReconnect)
   assert.equal(controller.getLocalMediaState().micEnabled, false)
   assert.equal(pubs.size, 0)
+  await controller.dispose()
+})
+
+test("S2-12 PR #50 review #7: delayed camera publish during reconnect re-checks live intent, per-device sequence, and active controller so mic is never published a third time", async () => {
+  const createDeferred = () => {
+    let resolvePromise
+    const promise = new Promise((res) => {
+      resolvePromise = res
+    })
+    return { promise, resolve: resolvePromise }
+  }
+
+  const listeners = new Map()
+  const pubs = new Map()
+  const micSpyCalls = []
+  let pendingCameraOn = null
+  let controllerActive = true
+
+  const fakeRoom = {
+    state: ConnectionState.Disconnected,
+    remoteParticipants: new Map(),
+    localParticipant: {
+      identity: HOST_ID,
+      trackPublications: pubs,
+      isCameraEnabled: false,
+      isMicrophoneEnabled: false,
+      isScreenShareEnabled: false,
+      setCameraEnabled: async (enabled) => {
+        if (enabled && pendingCameraOn) {
+          const gate = pendingCameraOn
+          pendingCameraOn = null
+          await gate.promise
+        }
+        fakeRoom.localParticipant.isCameraEnabled = enabled
+        if (enabled) {
+          pubs.set("cam", {
+            source: Track.Source.Camera,
+            isMuted: false,
+            track: { kind: "video", sid: "LK_CAM_RECON" },
+          })
+        } else {
+          pubs.delete("cam")
+        }
+        return undefined
+      },
+      setMicrophoneEnabled: async (enabled) => {
+        micSpyCalls.push(enabled)
+        fakeRoom.localParticipant.isMicrophoneEnabled = enabled
+        if (enabled) {
+          pubs.set("mic", {
+            source: Track.Source.Microphone,
+            isMuted: false,
+            track: { kind: "audio", sid: "LK_MIC_RECON" },
+          })
+        } else {
+          pubs.delete("mic")
+        }
+        return undefined
+      },
+      setScreenShareEnabled: async () => undefined,
+      publishData: async () => {},
+    },
+    on(ev, fn) {
+      if (!listeners.has(ev)) listeners.set(ev, new Set())
+      listeners.get(ev).add(fn)
+    },
+    off(ev, fn) {
+      listeners.get(ev)?.delete(fn)
+    },
+    emit(ev, ...args) {
+      for (const fn of listeners.get(ev) ?? []) fn(...args)
+    },
+    async connect() {
+      fakeRoom.state = ConnectionState.Connected
+    },
+    async disconnect() {
+      fakeRoom.state = ConnectionState.Disconnected
+    },
+  }
+
+  let livekitStatus = "disconnected"
+  // Both camera & mic intent are ON, while LiveKit tracks start OFF
+  let intent = resolveMeetingMediaIntent(null, ROOM_ID, {
+    micEnabled: true,
+    cameraEnabled: true,
+    audioDeviceId: "mic-1",
+    videoDeviceId: "cam-1",
+  })
+  const seqTracker = createLiveMediaToggleSeqTracker()
+  const getIntent = () => intent
+  const commitIntentPatch = (patch) => {
+    intent = updateMeetingMediaIntent(intent, patch)
+    return intent
+  }
+
+  const previewMedia = {
+    toggleMic: async () => {
+      throw new Error("preview toggleMic must never be called")
+    },
+    toggleCamera: async () => {
+      throw new Error("preview toggleCamera must never be called")
+    },
+    toggleScreenShare: async () => {
+      throw new Error("preview toggleScreenShare must never be called")
+    },
+  }
+
+  let reconnectApplyPromise = Promise.resolve({
+    cameraApplied: false,
+    micApplied: false,
+  })
+
+  const controller = createLiveKitRoomController(
+    {
+      onConnectionStatusChange: (status) => {
+        livekitStatus = status
+      },
+      onReconnected: () => {
+        reconnectApplyPromise = applyServerMediaIntentOnReconnect({
+          controller,
+          getIntent,
+          seqTracker,
+          isControllerActive: () => controllerActive,
+        })
+      },
+    },
+    { createRoom: () => fakeRoom }
+  )
+
+  assert.equal(
+    await controller.connect({ url: "wss://lk.example.test", token: "jwt-r7" }),
+    true
+  )
+  assert.equal(controller.getLocalMediaState().cameraEnabled, false)
+  assert.equal(controller.getLocalMediaState().micEnabled, false)
+
+  // Reconnect with delayed setCameraEnabled(true)
+  const cameraOnGate = createDeferred()
+  pendingCameraOn = cameraOnGate
+  fakeRoom.state = ConnectionState.Reconnecting
+  fakeRoom.emit(RoomEvent.Reconnecting)
+  fakeRoom.state = ConnectionState.Connected
+  fakeRoom.emit(RoomEvent.Reconnected)
+
+  // While setCameraEnabled(true) is paused inside reconnect reconciliation,
+  // user explicitly turns mic ON then OFF via dispatchLiveMediaToggle.
+  await dispatchLiveMediaToggle({
+    kind: "mic",
+    isServerMeeting: true,
+    livekitStatus,
+    currentEnabled: false,
+    deviceId: "mic-1",
+    getIntent,
+    commitIntentPatch,
+    seqTracker,
+    liveKitController: controller,
+    previewMedia,
+  })
+  await dispatchLiveMediaToggle({
+    kind: "mic",
+    isServerMeeting: true,
+    livekitStatus,
+    currentEnabled: true,
+    deviceId: "mic-1",
+    getIntent,
+    commitIntentPatch,
+    seqTracker,
+    liveKitController: controller,
+    previewMedia,
+  })
+
+  assert.equal(getIntent().micEnabled, false)
+  assert.equal(controller.getLocalMediaState().micEnabled, false)
+
+  // Finish delayed camera promise: must NOT invoke a 3rd setMicEnabled(true)
+  cameraOnGate.resolve()
+  const reconResult = await reconnectApplyPromise
+
+  assert.equal(reconResult.cameraApplied, true)
+  assert.equal(reconResult.micApplied, false)
+  assert.deepEqual(micSpyCalls, [true, false])
+  assert.equal(getIntent().micEnabled, false)
+  assert.equal(controller.getLocalMediaState().micEnabled, false)
+  assert.equal(pubs.has("mic"), false)
+  assert.equal(controller.getLocalMediaState().cameraEnabled, true)
+  assert.equal(pubs.has("cam"), true)
+
+  // Second check: if controller becomes inactive while awaiting camera, mic step is aborted
+  await controller.setCameraEnabled(false)
+  intent = updateMeetingMediaIntent(intent, {
+    cameraEnabled: true,
+    micEnabled: true,
+  })
+  const cameraGate2 = createDeferred()
+  pendingCameraOn = cameraGate2
+  const micCallsBeforeInactive = micSpyCalls.length
+
+  const inactivePromise = applyServerMediaIntentOnReconnect({
+    controller,
+    getIntent,
+    seqTracker,
+    isControllerActive: () => controllerActive,
+  })
+  controllerActive = false
+  cameraGate2.resolve()
+  const inactiveResult = await inactivePromise
+
+  assert.equal(inactiveResult.cameraApplied, false)
+  assert.equal(inactiveResult.micApplied, false)
+  assert.equal(micSpyCalls.length, micCallsBeforeInactive)
   await controller.dispose()
 })
