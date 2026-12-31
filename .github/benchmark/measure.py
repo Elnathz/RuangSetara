@@ -13,6 +13,9 @@ from uuid import uuid4
 import av
 from livekit import rtc
 from live.session import bot_session
+from stt import local
+from persistent import PersistentWhisper
+from sweep import choose, errors, grid
 from stt.local import SpeechWorker
 
 logging.disable(logging.WARNING)
@@ -54,7 +57,52 @@ def cpu():
     return int(Path("/sys/fs/cgroup/cpu.stat").read_text().split()[1])
 
 
+truth = ("Komputer digunakan untuk mengolah data.", "Monitor menampilkan gambar dan tulisan.")
+
+
+def configure(model, config):
+    threads, beam, ctx = config
+    os.environ.update(THREADS=str(threads), BEAM=str(beam), CTX=str(ctx),
+                      LD_LIBRARY_PATH="/samples:/opt/whisper", RS_WHISPER_WORKER="/samples/rs02")
+    # The disposable process only. Production continues using its packaged RS01.
+    weights = Path(f"/samples/ggml-{model}-id-q8_0.bin")
+    local.PersistentWhisper = lambda executable, _: PersistentWhisper(executable, weights)
+
+
 async def main():
+    samples = [read("a.wav"), read("b.wav")]
+    async with SpeechWorker().live_session() as transcribe:
+        baseline = [await transcribe(s) for s in samples]
+        assert all(baseline)
+        print(json.dumps(dict(rs01_errors=sum(map(errors, truth, baseline)),
+                              pcm_ms=[len(s)//32 for s in samples])))
+    for model in ("base", "small"):
+        rows = []
+        for config in grid():
+            configure(model, config)
+            async with SpeechWorker().live_session() as transcribe:
+                await transcribe(samples[0])
+                times, texts = [], []
+                for pcm in samples:
+                    start = clock()
+                    texts.append(await transcribe(pcm))
+                    times.append(round(1000 * (clock() - start)))
+                if not all(texts) or len(set(texts)) != 2:
+                    print(json.dumps(dict(rejected=model, config=config)))
+                    continue
+                score = sum(map(errors, truth, texts))
+                rows.append((score, statistics.median(times), config))
+                print(json.dumps(dict(sweep=model, config=config, ms=times, errors=score)))
+        winner = choose(rows)
+        configure(model, winner)
+        await live(model, winner)
+        await asyncio.sleep(2)
+
+
+async def live(model, winner):
+    global uid, bot
+    uid = uuid4()
+    bot = f"rs-bot-{uid}"
     samples = [read("a.wav"), read("b.wav")]
     worker = SpeechWorker()
     async with worker.live_session() as transcribe:
@@ -66,7 +114,7 @@ async def main():
             text = await transcribe(samples[i % 2])
             times.append(round(1000 * (clock() - start)))
             assert text == refs[i % 2], "Unstable Whisper control"
-    print(json.dumps(dict(whisper_ms=times, median_ms=statistics.median(times))), flush=True)
+    print(json.dumps(dict(model=model, config=winner, whisper_ms=times, median_ms=statistics.median(times))), flush=True)
     rooms, sources, tracks = [], [], []
     logs = [[] for _ in people]
     statuses = []
@@ -104,6 +152,7 @@ async def main():
             assert all(len(r.remote_participants) == 10 for r in rooms)
             child = worker._session._child
             first, last, matches, segments = [], [], 0, []
+            word_errors = 0
             start_cpu, start_wall = cpu(), clock()
             for j in range(11):
                 i = j % 10
@@ -131,6 +180,7 @@ async def main():
                 assert all(log[j][1] == caption for log in logs)
                 assert caption["speaker_id"] == str(people[i])
                 assert statuses[j]["segment_id"] == segment and statuses[j]["reason"] == "no_supported_sign"
+                word_errors += errors(truth[i % 2], caption["text_id"])
                 matches += int(caption["text_id"].strip(" .").casefold() == refs[i % 2].strip(" .").casefold())
                 first.append(round(1000 * (logs[0][j][0] - end)))
                 last.append(round(1000 * (max(log[j][0] for log in logs) - end)))
@@ -141,7 +191,7 @@ async def main():
             await asyncio.sleep(1)
             assert all(len(log) == 11 for log in logs) and not session.bridge.audio_ready
             assert worker._session._child is child and child.returncode is None
-        print(json.dumps(dict(clients=10, deliveries=sum(map(len, logs)), speaker_ok=11,
+        print(json.dumps(dict(model=model, config=winner, errors=word_errors, words=55, clients=10, deliveries=sum(map(len, logs)), speaker_ok=11,
                               control_matches=matches, median_ms=statistics.median(first),
                               slowest_median_ms=statistics.median(last), max_ms=max(last),
                               below_1500=sum(t < 1500 for t in first), cpu_pct=cpu_pct,
@@ -153,4 +203,4 @@ async def main():
             await src.aclose()
 
 
-asyncio.run(asyncio.wait_for(main(), 200))
+asyncio.run(asyncio.wait_for(main(), 820))

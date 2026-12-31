@@ -28,7 +28,7 @@ free -m
 stage
 docker stats --no-stream --format '{{.Name}} {{.CPUPerc}} {{.MemUsage}}' "$ai"
 test "$(docker stats --no-stream --format '{{.CPUPerc}}' "$ai" | cut -d. -f1)" -lt 10
-sha256sum -c model.sha256
+(cd bundle && sha256sum -c model.sha256)
 if ! docker image inspect "$sfu" >/dev/null 2>&1; then
   timeout 90 docker pull "$sfu" >/dev/null
 fi
@@ -47,15 +47,13 @@ docker run -d --rm --name "$name-sfu" --network "$name" --pull=never --cpus=.5 -
   --cap-drop ALL --security-opt no-new-privileges --log-driver none \
   -e LIVEKIT_KEYS -e LIVEKIT_CONFIG "$sfu" --bind 127.0.0.1 --udp-port 7882 >/dev/null
 sleep 2
-timeout 215 docker run --rm --name "$name" --network "container:$name-sfu" --pull=never \
+timeout 850 docker run --rm --name "$name" --network "container:$name-sfu" --pull=never \
   --label "com.docker.compose.project=$name" --label com.docker.compose.service=benchmark \
   --cpus=2 --cpu-shares=128 --memory=4608m --memory-swap=4608m --pids-limit=512 \
   --cap-drop ALL --security-opt no-new-privileges --read-only --tmpfs /tmp:size=64m \
   -e LIVEKIT_KEYS -e PYTHONPATH=/app -e OPENBLAS_NUM_THREADS=1 -e OMP_WAIT_POLICY=PASSIVE \
   -e RS_MODEL_DIR=/samples -e RS_WHISPER_WORKER=/opt/whisper/rs-whisper \
-  -v "$PWD/measure.py:/samples/measure.py:ro" \
-  -v "$PWD/a.wav:/samples/a.wav:ro" -v "$PWD/b.wav:/samples/b.wav:ro" \
-  -v "$PWD/ggml-small-id-q8_0.bin:/samples/ggml-small-id-q8_0.bin:ro" \
+  -v "$PWD/bundle:/samples:ro" \
   --entrypoint /app/.venv/bin/python "$image" -Bu /samples/measure.py &
 pid=$!
 while kill -0 "$pid" 2>/dev/null; do
