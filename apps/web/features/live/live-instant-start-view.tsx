@@ -10,7 +10,6 @@ import {
 } from "react"
 import { AppShell } from "@/components/layout/app-shell"
 import { Alert } from "@/components/ui"
-import { buildLoginRedirectHref } from "@/features/api/client"
 import {
   getPreferencesSnapshot,
   getServerPreferencesSnapshot,
@@ -25,17 +24,21 @@ import {
   subscribeAccountSession,
 } from "@/features/auth/account-session"
 import {
-  DEFAULT_LEARNING_CONTEXT,
   LEARNING_CONTEXT_OPTIONS,
   getLearningContextMeta,
   type LearningContextId,
 } from "@/features/live/contracts"
 import {
+  createInitialInstantStartState,
+  createInstantStartController,
+  isInstantStartLocked,
+  type InstantStartState,
+} from "@/features/live/instant-start-controller"
+import {
   createMeeting,
   joinMeeting,
   saveMeetingJoinTicket,
   startMeeting,
-  type ServerMeeting,
 } from "@/features/live/meetings-api"
 import { savePrejoinSelection } from "@/features/live/use-media-devices"
 
@@ -59,20 +62,36 @@ export function LiveInstantStartView() {
     getServerAccountSessionSnapshot
   )
 
-  const [title, setTitle] = useState("")
-  const [contextId, setContextId] = useState<LearningContextId>(
-    DEFAULT_LEARNING_CONTEXT
+  const [formState, setFormState] = useState<InstantStartState>(() =>
+    createInitialInstantStartState()
   )
-  const [description, setDescription] = useState("")
-  const [micActiveOnJoin, setMicActiveOnJoin] = useState(true)
-  const [camActiveOnJoin, setCamActiveOnJoin] = useState(true)
+  const [controller] = useState(() =>
+    createInstantStartController(
+      {
+        createMeeting,
+        startMeeting,
+        joinMeeting,
+        savePrejoinSelection,
+        saveMeetingJoinTicket,
+        navigateToRoom: (href) => router.push(href),
+        redirectToLogin: (href) => router.replace(href),
+      },
+      (nextState) => setFormState(nextState)
+    )
+  )
 
-  const [submitting, setSubmitting] = useState(false)
-  const [formError, setFormError] = useState<string | null>(null)
-  const [createdMeeting, setCreatedMeeting] = useState<ServerMeeting | null>(
-    null
-  )
   const [copiedKey, setCopiedKey] = useState<"code" | "link" | null>(null)
+  const isLocked = isInstantStartLocked(formState)
+  const {
+    title,
+    contextId,
+    description,
+    micActiveOnJoin,
+    camActiveOnJoin,
+    formError,
+    createdMeeting,
+    phase,
+  } = formState
 
   useEffect(() => {
     void refreshAccountSession()
@@ -82,6 +101,7 @@ export function LiveInstantStartView() {
     key: "avatarEnabled" | "captionsEnabled",
     nextValue: boolean
   ) {
+    if (isLocked) return
     const updated = { ...prefs, [key]: nextValue }
     saveLocalPreferences(updated)
     if (session.status === "authenticated") {
@@ -97,97 +117,13 @@ export function LiveInstantStartView() {
         setCopiedKey((current) => (current === kind ? null : current))
       }, 2000)
     } catch {
-      setFormError(`Salin secara manual: ${value}`)
+      controller.setFormError(`Salin secara manual: ${value}`)
     }
   }
 
   async function handleCreateAndStart(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
-    if (submitting) return
-    setFormError(null)
-
-    const trimmedTitle = title.trim()
-    if (!trimmedTitle) {
-      setFormError("Judul pertemuan wajib diisi.")
-      return
-    }
-    if (trimmedTitle.length > 120) {
-      setFormError("Judul pertemuan maksimal 120 karakter.")
-      return
-    }
-    const trimmedDesc = description.trim()
-    if (trimmedDesc.length > 500) {
-      setFormError("Deskripsi singkat maksimal 500 karakter.")
-      return
-    }
-
-    setSubmitting(true)
-    const loginRedirect = buildLoginRedirectHref("/live/start")
-
-    const createRes = await createMeeting({
-      title: trimmedTitle,
-      description: trimmedDesc || null,
-      scheduled_at: null,
-      planned_minutes: null,
-      context_id: contextId,
-    })
-
-    if (!createRes.ok) {
-      setSubmitting(false)
-      if (createRes.status === 401 || createRes.code === "AUTH_REQUIRED") {
-        router.replace(loginRedirect)
-        return
-      }
-      setFormError(createRes.message)
-      return
-    }
-
-    const meeting = createRes.data
-    setCreatedMeeting(meeting)
-
-    savePrejoinSelection({
-      cameraEnabled: camActiveOnJoin,
-      micEnabled: micActiveOnJoin,
-      videoDeviceId: "",
-      audioDeviceId: "",
-    })
-
-    const startRes = await startMeeting(meeting.id)
-    if (!startRes.ok) {
-      setSubmitting(false)
-      if (startRes.status === 401 || startRes.code === "AUTH_REQUIRED") {
-        router.replace(loginRedirect)
-        return
-      }
-      setFormError(
-        `${startRes.message} Pertemuan dengan kode ${meeting.code} sudah tersimpan; Anda dapat membukanya dari Ruang Persiapan.`
-      )
-      return
-    }
-
-    const joinRes = await joinMeeting(meeting.id)
-    if (!joinRes.ok) {
-      setSubmitting(false)
-      if (joinRes.status === 401 || joinRes.code === "AUTH_REQUIRED") {
-        router.replace(loginRedirect)
-        return
-      }
-      setFormError(
-        `${joinRes.message} Gunakan kode ${meeting.code} untuk masuk melalui Ruang Persiapan.`
-      )
-      return
-    }
-
-    saveMeetingJoinTicket({
-      ...joinRes.data,
-      code: meeting.code,
-      title: meeting.title,
-      issued_at_ms: Date.now(),
-    })
-
-    router.push(
-      `/live/${encodeURIComponent(meeting.id)}?code=${encodeURIComponent(meeting.code)}`
-    )
+    await controller.submit()
   }
 
   return (
@@ -253,13 +189,13 @@ export function LiveInstantStartView() {
                 type="text"
                 required
                 maxLength={120}
+                disabled={isLocked || createdMeeting !== null}
                 placeholder="Pembahasan IPA: Perubahan Wujud Benda"
                 value={title}
                 onChange={(event) => {
-                  setTitle(event.target.value)
-                  if (formError) setFormError(null)
+                  controller.setTitle(event.target.value)
                 }}
-                className="min-h-11 w-full rounded-[14px] border border-transparent bg-[#f4f1f8] px-4 text-[13px] text-[#1e1e24] placeholder:text-[#6b6b76] focus:border-[#9312aa] focus:bg-white"
+                className="min-h-11 w-full rounded-[14px] border border-transparent bg-[#f4f1f8] px-4 text-[13px] text-[#1e1e24] placeholder:text-[#6b6b76] focus:border-[#9312aa] focus:bg-white disabled:cursor-not-allowed disabled:opacity-65"
               />
             </div>
 
@@ -272,11 +208,14 @@ export function LiveInstantStartView() {
               </label>
               <select
                 id="instant-context"
+                disabled={isLocked || createdMeeting !== null}
                 value={contextId}
                 onChange={(event) =>
-                  setContextId(event.target.value as LearningContextId)
+                  controller.setContextId(
+                    event.target.value as LearningContextId
+                  )
                 }
-                className="min-h-11 w-full rounded-[14px] border border-transparent bg-[#f4f1f8] px-4 text-[13px] text-[#1e1e24] focus:border-[#9312aa] focus:bg-white"
+                className="min-h-11 w-full rounded-[14px] border border-transparent bg-[#f4f1f8] px-4 text-[13px] text-[#1e1e24] focus:border-[#9312aa] focus:bg-white disabled:cursor-not-allowed disabled:opacity-65"
               >
                 {LEARNING_CONTEXT_OPTIONS.map((option) => (
                   <option key={option.id} value={option.id}>
@@ -301,13 +240,13 @@ export function LiveInstantStartView() {
                 id="instant-desc"
                 type="text"
                 maxLength={500}
+                disabled={isLocked || createdMeeting !== null}
                 placeholder="Opsional, misal topik utama yang dibahas"
                 value={description}
                 onChange={(event) => {
-                  setDescription(event.target.value)
-                  if (formError) setFormError(null)
+                  controller.setDescription(event.target.value)
                 }}
-                className="min-h-11 w-full rounded-[14px] border border-transparent bg-[#f4f1f8] px-4 text-[13px] text-[#1e1e24] placeholder:italic placeholder:text-[#6b6b76] focus:border-[#9312aa] focus:bg-white"
+                className="min-h-11 w-full rounded-[14px] border border-transparent bg-[#f4f1f8] px-4 text-[13px] text-[#1e1e24] placeholder:italic placeholder:text-[#6b6b76] focus:border-[#9312aa] focus:bg-white disabled:cursor-not-allowed disabled:opacity-65"
               />
             </div>
 
@@ -324,10 +263,11 @@ export function LiveInstantStartView() {
               <div className="flex flex-wrap gap-2">
                 <button
                   type="button"
+                  disabled={isLocked}
                   aria-pressed={micActiveOnJoin}
-                  onClick={() => setMicActiveOnJoin((prev) => !prev)}
+                  onClick={() => controller.toggleMic()}
                   className={[
-                    "inline-flex min-h-10 items-center rounded-full px-3.5 text-[11px] font-semibold transition-colors",
+                    "inline-flex min-h-10 items-center rounded-full px-3.5 text-[11px] font-semibold transition-colors disabled:cursor-not-allowed disabled:opacity-60",
                     micActiveOnJoin
                       ? "bg-[#dcfce7] text-[#15803d]"
                       : "bg-[#ece8f2] text-[#4c4c57]",
@@ -338,10 +278,11 @@ export function LiveInstantStartView() {
 
                 <button
                   type="button"
+                  disabled={isLocked}
                   aria-pressed={camActiveOnJoin}
-                  onClick={() => setCamActiveOnJoin((prev) => !prev)}
+                  onClick={() => controller.toggleCamera()}
                   className={[
-                    "inline-flex min-h-10 items-center rounded-full px-3.5 text-[11px] font-semibold transition-colors",
+                    "inline-flex min-h-10 items-center rounded-full px-3.5 text-[11px] font-semibold transition-colors disabled:cursor-not-allowed disabled:opacity-60",
                     camActiveOnJoin
                       ? "bg-[#dcfce7] text-[#15803d]"
                       : "bg-[#ece8f2] text-[#4c4c57]",
@@ -352,6 +293,7 @@ export function LiveInstantStartView() {
 
                 <button
                   type="button"
+                  disabled={isLocked}
                   aria-pressed={prefs.avatarEnabled}
                   onClick={() =>
                     toggleAccessibilityPref(
@@ -360,7 +302,7 @@ export function LiveInstantStartView() {
                     )
                   }
                   className={[
-                    "inline-flex min-h-10 items-center rounded-full px-3.5 text-[11px] font-semibold transition-colors",
+                    "inline-flex min-h-10 items-center rounded-full px-3.5 text-[11px] font-semibold transition-colors disabled:cursor-not-allowed disabled:opacity-60",
                     prefs.avatarEnabled
                       ? "bg-[#f8dcff] text-[#6f0d82]"
                       : "bg-[#ece8f2] text-[#4c4c57]",
@@ -373,6 +315,7 @@ export function LiveInstantStartView() {
 
                 <button
                   type="button"
+                  disabled={isLocked}
                   aria-pressed={prefs.captionsEnabled}
                   onClick={() =>
                     toggleAccessibilityPref(
@@ -381,7 +324,7 @@ export function LiveInstantStartView() {
                     )
                   }
                   className={[
-                    "inline-flex min-h-10 items-center rounded-full px-3.5 text-[11px] font-semibold transition-colors",
+                    "inline-flex min-h-10 items-center rounded-full px-3.5 text-[11px] font-semibold transition-colors disabled:cursor-not-allowed disabled:opacity-60",
                     prefs.captionsEnabled
                       ? "bg-[#fdfb95] text-[#4a4300]"
                       : "bg-[#ece8f2] text-[#4c4c57]",
@@ -398,18 +341,32 @@ export function LiveInstantStartView() {
             <div className="flex flex-col gap-3 sm:flex-row">
               <button
                 type="submit"
-                disabled={submitting}
-                aria-busy={submitting || undefined}
-                className="inline-flex min-h-12 flex-1 items-center justify-center rounded-full bg-[#9312aa] px-6 text-[14px] font-semibold text-white shadow-[0_2px_4px_rgba(147,18,170,0.08),0_6px_16px_-2px_rgba(147,18,170,0.16)] transition-colors hover:bg-[#7b0e8f] disabled:opacity-60"
+                disabled={isLocked}
+                aria-busy={isLocked || undefined}
+                className="inline-flex min-h-12 flex-1 items-center justify-center rounded-full bg-[#9312aa] px-6 text-[14px] font-semibold text-white shadow-[0_2px_4px_rgba(147,18,170,0.08),0_6px_16px_-2px_rgba(147,18,170,0.16)] transition-colors hover:bg-[#7b0e8f] disabled:cursor-not-allowed disabled:opacity-60"
               >
-                {submitting
-                  ? "Membuat & memulai ruang..."
-                  : "Buat & mulai pertemuan"}
+                {phase === "navigating"
+                  ? "Membuka ruang pertemuan..."
+                  : isLocked
+                    ? createdMeeting
+                      ? "Melanjutkan masuk ruang..."
+                      : "Membuat & memulai ruang..."
+                    : createdMeeting
+                      ? "Lanjutkan masuk pertemuan"
+                      : "Buat & mulai pertemuan"}
               </button>
 
               <Link
                 href="/live"
-                className="inline-flex min-h-12 items-center justify-center rounded-full bg-[#fdf4ff] px-7 text-[14px] font-semibold text-[#6f0d82] shadow-[0_8px_18px_-3px_rgba(36,18,54,0.05),0_2px_4px_0_rgba(36,18,54,0.03)] transition-colors hover:bg-[#f8dcff]"
+                aria-disabled={isLocked || undefined}
+                tabIndex={isLocked ? -1 : undefined}
+                onClick={(event) => {
+                  if (isLocked) event.preventDefault()
+                }}
+                className={[
+                  "inline-flex min-h-12 items-center justify-center rounded-full bg-[#fdf4ff] px-7 text-[14px] font-semibold text-[#6f0d82] shadow-[0_8px_18px_-3px_rgba(36,18,54,0.05),0_2px_4px_0_rgba(36,18,54,0.03)] transition-colors hover:bg-[#f8dcff]",
+                  isLocked ? "pointer-events-none opacity-60" : "",
+                ].join(" ")}
               >
                 Batal
               </Link>
