@@ -48,6 +48,7 @@ docker run -d --rm --name "$name-sfu" --network "$name" --pull=never --cpus=.5 -
   -e LIVEKIT_KEYS -e LIVEKIT_CONFIG "$sfu" --bind 127.0.0.1 --udp-port 7882 >/dev/null
 sleep 2
 timeout 215 docker run --rm --name "$name" --network "container:$name-sfu" --pull=never \
+  --label "com.docker.compose.project=$name" --label com.docker.compose.service=benchmark \
   --cpus=2 --cpu-shares=128 --memory=4608m --memory-swap=4608m --pids-limit=512 \
   --cap-drop ALL --security-opt no-new-privileges --read-only --tmpfs /tmp:size=64m \
   -e LIVEKIT_KEYS -e PYTHONPATH=/app -e OPENBLAS_NUM_THREADS=1 -e OMP_WAIT_POLICY=PASSIVE \
