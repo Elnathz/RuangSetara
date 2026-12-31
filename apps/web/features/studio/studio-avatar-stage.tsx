@@ -36,6 +36,7 @@ export interface StudioAvatarStageProps {
   avatarId: AvatarCharacterOption
   avatarSize: VisualScaleOption
   enabled: boolean
+  layoutVariant?: "side-panel" | "audio-stage"
   cueSequence: AvatarCueSequence | null
   cueClipsById: CueSequenceClipsMap
   externalTimeMs: number
@@ -54,6 +55,7 @@ export function StudioAvatarStage({
   avatarId,
   avatarSize,
   enabled,
+  layoutVariant = "side-panel",
   cueSequence,
   cueClipsById,
   externalTimeMs,
@@ -105,8 +107,12 @@ export function StudioAvatarStage({
     engineState === "fallback_load_error"
 
   const spec = AVATAR_CATALOG[avatarId]
-  const stageHeightClass =
-    avatarSize === "large"
+  const isAudioStage = layoutVariant === "audio-stage"
+  const stageHeightClass = isAudioStage
+    ? avatarSize === "large"
+      ? "h-[340px] sm:h-[400px]"
+      : "h-[280px] sm:h-[336px]"
+    : avatarSize === "large"
       ? "h-[280px] sm:h-[340px]"
       : "h-[220px] sm:h-[260px]"
 
@@ -115,13 +121,16 @@ export function StudioAvatarStage({
       data-testid="studio-avatar-stage"
       data-vrm-model={spec.filename}
       className={[
-        "flex flex-col overflow-hidden rounded-[16px] bg-[#262130] text-white",
+        "flex flex-col overflow-hidden text-white",
+        isAudioStage
+          ? "w-full max-w-[360px] rounded-[20px] bg-[#262130]"
+          : "rounded-[16px] bg-[#262130]",
         enabled ? "" : "hidden",
       ].join(" ")}
     >
       <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/10 px-3.5 py-2">
         <span className="text-[11px] font-bold tracking-[0.02em] text-[#fdfb95]">
-          Avatar 3D · {spec.shortLabel}
+          AVATAR BISINDO · {spec.shortLabel}
         </span>
         <span
           className={`inline-flex items-center rounded-full px-2.5 py-0.5 text-[10px] font-semibold ${badgeClass}`}
