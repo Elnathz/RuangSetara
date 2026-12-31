@@ -1,6 +1,11 @@
 name: Benchmark Whisper and Live 10
 on:
   workflow_dispatch:
+    inputs:
+      verify_only:
+        description: Verify the public SSH host fingerprint without starting a benchmark
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -19,6 +24,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Build RS02 and prepare synthetic speech and pinned models
+        if: ${{ !inputs.verify_only }}
         working-directory: .github/benchmark
         run: |
           set -euo pipefail
@@ -42,6 +48,7 @@ jobs:
       - name: Run disposable benchmark without deploying
         working-directory: .github/benchmark
         env:
+          VERIFY_ONLY: ${{ inputs.verify_only }}
           HOST: ${{ secrets.STAGING_SSH_HOST }}
           USERNAME: ${{ secrets.STAGING_SSH_USER }}
           SSH_KEY: ${{ secrets.STAGING_SSH_KEY }}
@@ -54,9 +61,19 @@ jobs:
           printf '%s\n' "$SSH_KEY" > "$keydir/key"
           printf '%s\n' "$KNOWN_HOSTS" > "$keydir/hosts"
           unset SSH_KEY KNOWN_HOSTS
-          tar -cf - remote.sh bundle |
+          connect() {
             ssh -T -i "$keydir/key" -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=15 \
-              -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$keydir/hosts" "$USERNAME@$HOST" '
+              -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$keydir/hosts" "$USERNAME@$HOST" "$@"
+          }
+          if [[ "$VERIFY_ONLY" == true ]]; then
+            connect 'set -eu
+              test "$(hostname -s)" = ruangsetara
+              ssh-keygen -E sha256 -lf /etc/ssh/ssh_host_ed25519_key.pub' |
+              awk '$1 == 256 && $2 ~ /^SHA256:/ && $NF == "(ED25519)" {print $2; ok=1} END {exit !ok}'
+            exit 0
+          fi
+          tar -cf - remote.sh bundle |
+            connect '
                 set -eu
                 test "$(hostname -s)" = ruangsetara
                 dir=$(mktemp -d /tmp/rs-bench.XXXXXXXX)
