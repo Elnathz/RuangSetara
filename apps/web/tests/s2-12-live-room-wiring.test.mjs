@@ -40,10 +40,14 @@ registerHooks({
 const { ConnectionState, RoomEvent, Track } = await import("livekit-client")
 const {
   decodeLiveChatPacket,
+  dispatchLiveChatMessage,
   encodeLiveChatPacket,
+  evaluateSpeakerFloorResponse,
   resolveLiveAvatarPresentation,
+  resolveMeetingMediaIntent,
   shouldAdvanceLiveQueueOnCueEvent,
   toLiveSnapshotSyncInput,
+  updateMeetingMediaIntent,
 } = await import("../features/live/live-room-bridge-helpers.ts")
 const { createLiveDataChannelSession } = await import(
   "../features/live/live-datachannel.ts"
@@ -431,4 +435,300 @@ test("S2-12 LiveKitRoomController tracks local camera/mic/screen tracks and rese
     EMPTY_LOCAL_MEDIA_STATE
   )
   assert.ok(RoomEvent.LocalTrackPublished)
+})
+
+test("S2-12 PR #50 review #1: per-meeting media intent keeps muted mic/camera off across ticket replacement and transport reconnect without publishing tracks", async () => {
+  const prejoinSelection = {
+    micEnabled: true,
+    cameraEnabled: true,
+    audioDeviceId: "mic-1",
+    videoDeviceId: "cam-1",
+  }
+
+  // Initial entry for ROOM_ID inherits Pre-Join ON selection
+  let intent = resolveMeetingMediaIntent(null, ROOM_ID, prejoinSelection)
+  assert.equal(intent.micEnabled, true)
+  assert.equal(intent.cameraEnabled, true)
+
+  // Track published calls across Room #1 (initial ticket) and Room #2 (forced new ticket)
+  const room2PublishCalls = []
+  const makeFakeRoom = (publishLog) => {
+    const listeners = new Map()
+    const pubs = new Map()
+    const room = {
+      state: ConnectionState.Disconnected,
+      remoteParticipants: new Map(),
+      localParticipant: {
+        identity: HOST_ID,
+        trackPublications: pubs,
+        isCameraEnabled: false,
+        isMicrophoneEnabled: false,
+        isScreenShareEnabled: false,
+        setCameraEnabled: async (enabled, opts) => {
+          publishLog.push({ kind: "camera", enabled, opts })
+          room.localParticipant.isCameraEnabled = enabled
+          if (enabled) {
+            pubs.set("cam", {
+              source: Track.Source.Camera,
+              isMuted: false,
+              track: { kind: "video" },
+            })
+          } else {
+            pubs.delete("cam")
+          }
+          return undefined
+        },
+        setMicrophoneEnabled: async (enabled, opts) => {
+          publishLog.push({ kind: "mic", enabled, opts })
+          room.localParticipant.isMicrophoneEnabled = enabled
+          if (enabled) {
+            pubs.set("mic", {
+              source: Track.Source.Microphone,
+              isMuted: false,
+              track: { kind: "audio" },
+            })
+          } else {
+            pubs.delete("mic")
+          }
+          return undefined
+        },
+        setScreenShareEnabled: async () => undefined,
+        publishData: async () => {},
+      },
+      on(ev, fn) {
+        if (!listeners.has(ev)) listeners.set(ev, new Set())
+        listeners.get(ev).add(fn)
+      },
+      off(ev, fn) {
+        listeners.get(ev)?.delete(fn)
+      },
+      emit(ev, ...args) {
+        for (const fn of listeners.get(ev) ?? []) fn(...args)
+      },
+      async connect() {
+        room.state = ConnectionState.Connected
+      },
+      async disconnect() {
+        room.state = ConnectionState.Disconnected
+      },
+    }
+    return room
+  }
+
+  const room1Calls = []
+  const room1 = makeFakeRoom(room1Calls)
+  let transportReconnectedCount = 0
+  const ctrl1 = createLiveKitRoomController(
+    {
+      onReconnected: () => {
+        transportReconnectedCount += 1
+      },
+    },
+    { createRoom: () => room1 }
+  )
+  assert.equal(
+    await ctrl1.connect({ url: "wss://lk.example.test", token: "ticket-1" }),
+    true
+  )
+  if (intent.cameraEnabled) {
+    await ctrl1.setCameraEnabled(true, intent.videoDeviceId)
+  }
+  if (intent.micEnabled) {
+    await ctrl1.setMicEnabled(true, intent.audioDeviceId)
+  }
+  assert.equal(ctrl1.getLocalMediaState().cameraEnabled, true)
+  assert.equal(ctrl1.getLocalMediaState().micEnabled, true)
+
+  // User turns BOTH mic and camera OFF during the meeting
+  intent = updateMeetingMediaIntent(intent, { micEnabled: false })
+  await ctrl1.setMicEnabled(false)
+  intent = updateMeetingMediaIntent(intent, { cameraEnabled: false })
+  await ctrl1.setCameraEnabled(false)
+  assert.equal(ctrl1.getLocalMediaState().micEnabled, false)
+  assert.equal(ctrl1.getLocalMediaState().cameraEnabled, false)
+
+  // Transport reconnect on the same room keeps both OFF (no publish calls)
+  const callsBeforeTransportReconnect = room1Calls.length
+  room1.emit(RoomEvent.Reconnecting)
+  room1.emit(RoomEvent.Reconnected)
+  assert.equal(transportReconnectedCount, 1)
+  assert.equal(room1Calls.length, callsBeforeTransportReconnect)
+
+  // Force ticket replacement (dispose ctrl1, connect ctrl2 with fresh ticket)
+  await ctrl1.dispose()
+  const room2 = makeFakeRoom(room2PublishCalls)
+  const ctrl2 = createLiveKitRoomController({}, { createRoom: () => room2 })
+  assert.equal(
+    await ctrl2.connect({ url: "wss://lk.example.test", token: "ticket-2" }),
+    true
+  )
+  // Even though Pre-Join localStorage still has micEnabled/cameraEnabled = true,
+  // resolveMeetingMediaIntent preserves the in-room OFF intent for ROOM_ID.
+  const intentAfterTicketReplace = resolveMeetingMediaIntent(
+    intent,
+    ROOM_ID,
+    prejoinSelection
+  )
+  if (intentAfterTicketReplace.cameraEnabled) {
+    await ctrl2.setCameraEnabled(true, intentAfterTicketReplace.videoDeviceId)
+  }
+  if (intentAfterTicketReplace.micEnabled) {
+    await ctrl2.setMicEnabled(true, intentAfterTicketReplace.audioDeviceId)
+  }
+  assert.equal(room2PublishCalls.length, 0)
+  assert.equal(ctrl2.getLocalMediaState().micEnabled, false)
+  assert.equal(ctrl2.getLocalMediaState().cameraEnabled, false)
+
+  // Navigating to a brand new meetingId re-initializes cleanly from Pre-Join
+  const otherMeetingId = "00000000-0000-4000-8000-000000000199"
+  const otherIntent = resolveMeetingMediaIntent(
+    intentAfterTicketReplace,
+    otherMeetingId,
+    prejoinSelection
+  )
+  assert.equal(otherIntent.meetingId, otherMeetingId)
+  assert.equal(otherIntent.micEnabled, true)
+  assert.equal(otherIntent.cameraEnabled, true)
+  await ctrl2.dispose()
+})
+
+test("S2-12 PR #50 review #2: HTTP 200 with accepted=false reports rejection without success aria-live announcement and triggers snapshot resync", async () => {
+  const rejectedRes = await setMeetingActiveSpeaker(ROOM_ID, PARTICIPANT_ID, {
+    fetchImpl: async () =>
+      jsonResponse({
+        data: {
+          meeting_id: ROOM_ID,
+          room_epoch: 2,
+          active_speaker_id: HOST_ID,
+          speaker_epoch: 4,
+          accepted: false,
+          status: "listening",
+          reason: null,
+        },
+        request_id: "r-sp-reject",
+      }),
+  })
+  assert.equal(rejectedRes.ok, true)
+  assert.equal(rejectedRes.data.accepted, false)
+
+  const outcome = evaluateSpeakerFloorResponse(rejectedRes, PARTICIPANT_ID)
+  assert.equal(outcome.kind, "rejected")
+  assert.equal(outcome.shouldSyncSnapshot, true)
+  assert.ok(outcome.notice && outcome.notice.includes("ditolak"))
+  assert.doesNotMatch(outcome.announcement, /diperbarui|berhasil|dicabut/i)
+
+  const acceptedOutcome = evaluateSpeakerFloorResponse(
+    {
+      ok: true,
+      status: 200,
+      requestId: "r-sp-ok",
+      data: {
+        meeting_id: ROOM_ID,
+        room_epoch: 2,
+        active_speaker_id: PARTICIPANT_ID,
+        speaker_epoch: 5,
+        accepted: true,
+        status: "listening",
+        reason: null,
+      },
+    },
+    PARTICIPANT_ID
+  )
+  assert.equal(acceptedOutcome.kind, "accepted")
+  assert.equal(acceptedOutcome.notice, null)
+  assert.equal(acceptedOutcome.shouldSyncSnapshot, true)
+  assert.match(acceptedOutcome.announcement, /diperbarui/i)
+})
+
+test("S2-12 PR #50 review #3: server chat preserves draft and refuses fake append when offline or publishChatPacket returns false, then succeeds on retry", async () => {
+  const baseParams = {
+    draft: "Apakah suara saya terdengar jelas?",
+    isServerMeeting: true,
+    messageId: "chat-retry-1",
+    senderId: HOST_ID,
+    senderName: "Bu Sari",
+    senderRole: "host",
+    nowMs: Date.parse("2027-01-03T02:10:00.000Z"),
+    sentAtLabel: "09.10",
+  }
+
+  // 1. Offline: preserves draft and offers retry
+  const offlineOutcome = await dispatchLiveChatMessage({
+    ...baseParams,
+    isConnected: false,
+    publishPacket: undefined,
+  })
+  assert.equal(offlineOutcome.ok, false)
+  assert.equal(offlineOutcome.retryable, true)
+  assert.equal(offlineOutcome.preservedDraft, baseParams.draft)
+
+  // 2. publishPacket returns false: preserves draft and offers retry
+  const failedPublishOutcome = await dispatchLiveChatMessage({
+    ...baseParams,
+    isConnected: true,
+    publishPacket: async () => false,
+  })
+  assert.equal(failedPublishOutcome.ok, false)
+  assert.equal(failedPublishOutcome.retryable, true)
+  assert.equal(failedPublishOutcome.preservedDraft, baseParams.draft)
+
+  // 3. Retry succeeds: returns verified message & published bytes decode cleanly
+  let publishedBytes = null
+  const retryOutcome = await dispatchLiveChatMessage({
+    ...baseParams,
+    isConnected: true,
+    publishPacket: async (bytes) => {
+      publishedBytes = bytes
+      return true
+    },
+  })
+  assert.equal(retryOutcome.ok, true)
+  assert.equal(retryOutcome.message.text, baseParams.draft)
+  assert.ok(publishedBytes instanceof Uint8Array)
+  const decoded = decodeLiveChatPacket({
+    payload: publishedBytes,
+    publisherIdentity: HOST_ID,
+    roster: [{ id: HOST_ID, display_name: "Bu Sari", role: "host" }],
+    botIdentity: BOT_ID,
+  })
+  assert.equal(decoded?.text, baseParams.draft)
+})
+
+test("S2-12 PR #50 review #4: initial LiveKit connect failure transitions status away from connected with actionable error", async () => {
+  const statusHistory = []
+  const controller = createLiveKitRoomController(
+    {
+      onConnectionStatusChange: (status, err) =>
+        statusHistory.push({ status, err }),
+    },
+    {
+      createRoom: () => ({
+        state: ConnectionState.Disconnected,
+        remoteParticipants: new Map(),
+        localParticipant: {
+          identity: HOST_ID,
+          setCameraEnabled: async () => undefined,
+          setMicrophoneEnabled: async () => undefined,
+          setScreenShareEnabled: async () => undefined,
+          publishData: async () => {},
+        },
+        on() {},
+        off() {},
+        async connect() {
+          throw new Error("LiveKit handshake refused")
+        },
+        async disconnect() {},
+      }),
+    }
+  )
+
+  const ok = await controller.connect({
+    url: "wss://lk.example.test",
+    token: "bad-ticket",
+  })
+  assert.equal(ok, false)
+  const last = statusHistory[statusHistory.length - 1]
+  assert.equal(last.status, "error")
+  assert.match(last.err ?? "", /handshake refused/i)
+  await controller.dispose()
 })

@@ -7,6 +7,7 @@
  */
 
 import type { SequenceCueChangeEvent } from "@/features/avatar/vrm-engine"
+import type { ApiResult } from "@/features/api/client"
 import type {
   LiveChatMessage,
   LiveRole,
@@ -22,6 +23,7 @@ import type {
 import type {
   ServerMeetingSnapshot,
   ServerSnapshotParticipant,
+  SetActiveSpeakerResponse,
 } from "./meetings-api"
 import type { StudioClipLoadStatus } from "@/features/studio/studio-player-sync"
 
@@ -365,4 +367,216 @@ export function resolveLiveAvatarPresentation(params: {
     subtitleSegmentId: latestCaption?.segmentId ?? null,
     isDisrupted: effectiveStatus === "disrupted",
   }
+}
+
+/**
+ * Per-meeting local media intent tracker (PR #50 review #1):
+ * Initializes once per meetingId from Pre-Join selection, then preserves the
+ * user's latest in-room mic/camera toggles across ticket replacement so muted
+ * devices are never re-enabled even momentarily.
+ */
+export interface LiveMeetingMediaIntent {
+  meetingId: string
+  micEnabled: boolean
+  cameraEnabled: boolean
+  audioDeviceId?: string
+  videoDeviceId?: string
+}
+
+export interface PrejoinMediaSnapshot {
+  micEnabled: boolean
+  cameraEnabled: boolean
+  audioDeviceId?: string | null
+  videoDeviceId?: string | null
+}
+
+export function resolveMeetingMediaIntent(
+  current: LiveMeetingMediaIntent | null,
+  meetingId: string,
+  prejoin: PrejoinMediaSnapshot | null
+): LiveMeetingMediaIntent {
+  if (current && current.meetingId === meetingId) {
+    return current
+  }
+  return {
+    meetingId,
+    micEnabled: Boolean(prejoin?.micEnabled),
+    cameraEnabled: Boolean(prejoin?.cameraEnabled),
+    audioDeviceId: prejoin?.audioDeviceId || undefined,
+    videoDeviceId: prejoin?.videoDeviceId || undefined,
+  }
+}
+
+export function updateMeetingMediaIntent(
+  current: LiveMeetingMediaIntent,
+  patch: Partial<Omit<LiveMeetingMediaIntent, "meetingId">>
+): LiveMeetingMediaIntent {
+  return {
+    ...current,
+    ...patch,
+  }
+}
+
+/**
+ * Active speaker API response evaluator (PR #50 review #2):
+ * Distinguishes HTTP 200 with accepted=false from accepted=true so Host never
+ * hears a false aria-live success announcement and always resyncs snapshot.
+ */
+export type SpeakerFloorActionOutcome =
+  | {
+      kind: "accepted"
+      notice: null
+      announcement: string
+      shouldSyncSnapshot: true
+    }
+  | {
+      kind: "rejected"
+      notice: string
+      announcement: string
+      shouldSyncSnapshot: true
+    }
+  | {
+      kind: "error"
+      notice: string
+      announcement: string
+      shouldSyncSnapshot: false
+    }
+
+export function evaluateSpeakerFloorResponse(
+  result: ApiResult<SetActiveSpeakerResponse>,
+  targetId: string | null
+): SpeakerFloorActionOutcome {
+  if (!result.ok) {
+    return {
+      kind: "error",
+      notice: result.message,
+      announcement: result.message,
+      shouldSyncSnapshot: false,
+    }
+  }
+
+  if (result.data.accepted !== true) {
+    const notice = targetId
+      ? "Permintaan memberi giliran pembicara ditolak server. Menyinkronkan status ruang terbaru."
+      : "Permintaan mencabut giliran pembicara ditolak server. Menyinkronkan status ruang terbaru."
+    return {
+      kind: "rejected",
+      notice,
+      announcement: notice,
+      shouldSyncSnapshot: true,
+    }
+  }
+
+  return {
+    kind: "accepted",
+    notice: null,
+    announcement: targetId
+      ? "Giliran pembicara aktif diperbarui."
+      : "Giliran pembicara aktif dicabut.",
+    shouldSyncSnapshot: true,
+  }
+}
+
+/**
+ * Server chat publish coordinator (PR #50 review #3):
+ * Ensures draft text is preserved and no fake message is appended when offline
+ * or when LiveKit DataChannel publish fails (returns false or rejects).
+ */
+export type LiveChatSendOutcome =
+  | {
+      ok: true
+      message: LiveChatMessage
+    }
+  | {
+      ok: false
+      error: string
+      retryable: boolean
+      preservedDraft: string
+    }
+
+export async function dispatchLiveChatMessage(params: {
+  draft: string
+  isServerMeeting: boolean
+  isConnected: boolean
+  publishPacket?: (payload: Uint8Array) => Promise<boolean>
+  messageId: string
+  senderId: string
+  senderName: string
+  senderRole: LiveRole
+  nowMs: number
+  sentAtLabel: string
+}): Promise<LiveChatSendOutcome> {
+  const trimmed = params.draft.trim()
+  if (!trimmed) {
+    return {
+      ok: false,
+      error: "Tulis pesan terlebih dahulu sebelum mengirim.",
+      retryable: false,
+      preservedDraft: params.draft,
+    }
+  }
+  if (trimmed.length > MAX_CHAT_LENGTH) {
+    return {
+      ok: false,
+      error: `Pesan chat maksimal ${MAX_CHAT_LENGTH} karakter.`,
+      retryable: false,
+      preservedDraft: params.draft,
+    }
+  }
+
+  const message: LiveChatMessage = {
+    id: params.messageId,
+    senderId: params.senderId,
+    senderName: params.senderName,
+    senderRole: params.senderRole,
+    text: trimmed,
+    sentAtLabel: params.sentAtLabel,
+  }
+
+  if (!params.isServerMeeting) {
+    return { ok: true, message }
+  }
+
+  if (!params.isConnected || !params.publishPacket) {
+    return {
+      ok: false,
+      error:
+        "Koneksi ruang pertemuan sedang tidak tersambung. Pesan belum terkirim, silakan coba kirim lagi.",
+      retryable: true,
+      preservedDraft: params.draft,
+    }
+  }
+
+  const packet = encodeLiveChatPacket({
+    id: params.messageId,
+    text: trimmed,
+    sentAtIso: new Date(params.nowMs).toISOString(),
+  })
+  if (!packet) {
+    return {
+      ok: false,
+      error: "Pesan terlalu panjang untuk dikirim lewat DataChannel.",
+      retryable: false,
+      preservedDraft: params.draft,
+    }
+  }
+
+  let published = false
+  try {
+    published = await params.publishPacket(packet)
+  } catch {
+    published = false
+  }
+
+  if (!published) {
+    return {
+      ok: false,
+      error:
+        "Gagal mengirim pesan ke ruang pertemuan. Draf tetap disimpan, silakan coba kirim lagi.",
+      retryable: true,
+      preservedDraft: params.draft,
+    }
+  }
+
+  return { ok: true, message }
 }

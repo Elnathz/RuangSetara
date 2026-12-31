@@ -58,7 +58,6 @@ import {
   getPreviewRoomSamples,
   INITIAL_ROOM_PARTICIPANTS,
   LIVE_STATUS_META,
-  MAX_CHAT_LENGTH,
   MAX_LIVE_PARTICIPANTS,
   resolveFixtureMeetingByCode,
   type LearningContextId,
@@ -79,10 +78,14 @@ import { LiveMediaStage } from "@/features/live/live-media-stage"
 import {
   LIVE_CHAT_TOPIC,
   decodeLiveChatPacket,
-  encodeLiveChatPacket,
+  dispatchLiveChatMessage,
+  evaluateSpeakerFloorResponse,
   resolveLiveAvatarPresentation,
+  resolveMeetingMediaIntent,
   shouldAdvanceLiveQueueOnCueEvent,
   toLiveSnapshotSyncInput,
+  updateMeetingMediaIntent,
+  type LiveMeetingMediaIntent,
 } from "@/features/live/live-room-bridge-helpers"
 import {
   EMPTY_LOCAL_MEDIA_STATE,
@@ -220,7 +223,9 @@ export function LiveRoomView({
 
   const [role, setRole] = useState<LiveRole>(initialRole)
   const [connectionState, setConnectionState] =
-    useState<LiveConnectionState>("connected")
+    useState<LiveConnectionState>(() =>
+      isServerMeeting ? "reconnecting" : "connected"
+    )
   const [translationStatus, setTranslationStatus] =
     useState<LiveTranslationStatus>("idle")
   const [participants, setParticipants] = useState<LiveParticipant[]>(() =>
@@ -311,7 +316,20 @@ export function LiveRoomView({
   )
   const [chatDraft, setChatDraft] = useState("")
   const [chatError, setChatError] = useState<string | null>(null)
+  const [chatRetryable, setChatRetryable] = useState(false)
+  const [chatSending, setChatSending] = useState(false)
   const chatTimestampsRef = useRef<number[]>([])
+  const meetingMediaIntentRef = useRef<LiveMeetingMediaIntent | null>(null)
+
+  const getCurrentMeetingMediaIntent = useCallback((): LiveMeetingMediaIntent => {
+    const resolved = resolveMeetingMediaIntent(
+      meetingMediaIntentRef.current,
+      meetingId,
+      loadPrejoinSelection()
+    )
+    meetingMediaIntentRef.current = resolved
+    return resolved
+  }, [meetingId])
 
   const [repeatRequests, setRepeatRequests] = useState<LiveRepeatRequest[]>(
     () => (isServerMeeting ? [] : previewSamples.repeatRequests)
@@ -803,18 +821,12 @@ export function LiveRoomView({
       })
       .then((connected) => {
         if (!connected || cancelled) return
-        const savedPrejoin = loadPrejoinSelection()
-        if (savedPrejoin?.cameraEnabled) {
-          void controller.setCameraEnabled(
-            true,
-            savedPrejoin.videoDeviceId || undefined
-          )
+        const intent = getCurrentMeetingMediaIntent()
+        if (intent.cameraEnabled) {
+          void controller.setCameraEnabled(true, intent.videoDeviceId)
         }
-        if (savedPrejoin?.micEnabled) {
-          void controller.setMicEnabled(
-            true,
-            savedPrejoin.audioDeviceId || undefined
-          )
+        if (intent.micEnabled) {
+          void controller.setMicEnabled(true, intent.audioDeviceId)
         }
       })
 
@@ -828,6 +840,7 @@ export function LiveRoomView({
   }, [
     ejectedMessage,
     fetchSnapshotOnce,
+    getCurrentMeetingMediaIntent,
     getDcSession,
     isServerMeeting,
     joinTicket,
@@ -889,7 +902,10 @@ export function LiveRoomView({
         if (!res.ok) {
           if (res.status === 401 || res.code === "AUTH_REQUIRED") {
             handleTerminalServerState({ kind: "redirect_login" })
+            return
           }
+          setConnectionState("disconnected")
+          setLivekitError(res.message)
           return
         }
         resolvedTitle = res.data.title
@@ -925,6 +941,7 @@ export function LiveRoomView({
           handleTerminalServerState({ kind: "room_ended" })
           return
         }
+        setConnectionState("disconnected")
         setLivekitError(joinRes.message)
         return
       }
@@ -1006,12 +1023,26 @@ export function LiveRoomView({
     session.profile?.display_name || prefs.displayName || "Pengguna Contoh"
 
   const handleToggleMic = useCallback(async () => {
+    const nextEnabled = !effectiveMicEnabled
+    const deviceId = media.selectedMicId || undefined
+    if (!nextEnabled) {
+      meetingMediaIntentRef.current = updateMeetingMediaIntent(
+        getCurrentMeetingMediaIntent(),
+        { micEnabled: false, audioDeviceId: deviceId }
+      )
+    }
+
     if (usingLiveKitMedia && liveKitControllerRef.current) {
       const ok = await liveKitControllerRef.current.setMicEnabled(
-        !effectiveMicEnabled,
-        media.selectedMicId || undefined
+        nextEnabled,
+        deviceId
       )
-      if (!ok) {
+      if (ok) {
+        meetingMediaIntentRef.current = updateMeetingMediaIntent(
+          getCurrentMeetingMediaIntent(),
+          { micEnabled: nextEnabled, audioDeviceId: deviceId }
+        )
+      } else {
         setLiveAnnouncement(
           "Gagal mengubah status mikrofon pada koneksi LiveKit. Periksa izin browser Anda."
         )
@@ -1019,15 +1050,40 @@ export function LiveRoomView({
       return
     }
     await media.toggleMic()
-  }, [effectiveMicEnabled, media, usingLiveKitMedia])
+    if (nextEnabled) {
+      meetingMediaIntentRef.current = updateMeetingMediaIntent(
+        getCurrentMeetingMediaIntent(),
+        { micEnabled: true, audioDeviceId: deviceId }
+      )
+    }
+  }, [
+    effectiveMicEnabled,
+    getCurrentMeetingMediaIntent,
+    media,
+    usingLiveKitMedia,
+  ])
 
   const handleToggleCamera = useCallback(async () => {
+    const nextEnabled = !effectiveCameraEnabled
+    const deviceId = media.selectedCameraId || undefined
+    if (!nextEnabled) {
+      meetingMediaIntentRef.current = updateMeetingMediaIntent(
+        getCurrentMeetingMediaIntent(),
+        { cameraEnabled: false, videoDeviceId: deviceId }
+      )
+    }
+
     if (usingLiveKitMedia && liveKitControllerRef.current) {
       const ok = await liveKitControllerRef.current.setCameraEnabled(
-        !effectiveCameraEnabled,
-        media.selectedCameraId || undefined
+        nextEnabled,
+        deviceId
       )
-      if (!ok) {
+      if (ok) {
+        meetingMediaIntentRef.current = updateMeetingMediaIntent(
+          getCurrentMeetingMediaIntent(),
+          { cameraEnabled: nextEnabled, videoDeviceId: deviceId }
+        )
+      } else {
         setLiveAnnouncement(
           "Gagal mengubah status kamera pada koneksi LiveKit. Periksa izin browser Anda."
         )
@@ -1035,7 +1091,18 @@ export function LiveRoomView({
       return
     }
     await media.toggleCamera()
-  }, [effectiveCameraEnabled, media, usingLiveKitMedia])
+    if (nextEnabled) {
+      meetingMediaIntentRef.current = updateMeetingMediaIntent(
+        getCurrentMeetingMediaIntent(),
+        { cameraEnabled: true, videoDeviceId: deviceId }
+      )
+    }
+  }, [
+    effectiveCameraEnabled,
+    getCurrentMeetingMediaIntent,
+    media,
+    usingLiveKitMedia,
+  ])
 
   const handleToggleScreenShare = useCallback(async () => {
     if (usingLiveKitMedia && liveKitControllerRef.current) {
@@ -1086,17 +1153,14 @@ export function LiveRoomView({
         handleTerminalServerState({ kind: "room_ended" })
         return
       }
-      setSpeakerNotice(res.message)
-      setLiveAnnouncement(res.message)
-      return
     }
 
-    setLiveAnnouncement(
-      targetId
-        ? "Giliran pembicara aktif diperbarui."
-        : "Giliran pembicara aktif dicabut."
-    )
-    void fetchSnapshotOnce()
+    const outcome = evaluateSpeakerFloorResponse(res, targetId)
+    setSpeakerNotice(outcome.notice)
+    setLiveAnnouncement(outcome.announcement)
+    if (outcome.shouldSyncSnapshot) {
+      void fetchSnapshotOnce()
+    }
   }
 
   function updateVisualPreference(
@@ -1425,18 +1489,10 @@ export function LiveRoomView({
     void fetchSnapshotOnce()
   }
 
-  function handleSendChat(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault()
+  async function submitChatDraft() {
+    if (chatSending) return
     setChatError(null)
-    const trimmed = chatDraft.trim()
-    if (!trimmed) {
-      setChatError("Tulis pesan terlebih dahulu sebelum mengirim.")
-      return
-    }
-    if (trimmed.length > MAX_CHAT_LENGTH) {
-      setChatError(`Pesan chat maksimal ${MAX_CHAT_LENGTH} karakter.`)
-      return
-    }
+    setChatRetryable(false)
 
     const now = Date.now()
     const recent = chatTimestampsRef.current.filter(
@@ -1449,29 +1505,45 @@ export function LiveRoomView({
       return
     }
 
-    chatTimestampsRef.current = [...recent, now]
     const messageId = `chat-${now}-${Math.random().toString(36).slice(2, 7)}`
-    const message: LiveChatMessage = {
-      id: messageId,
+    const controller = liveKitControllerRef.current
+    setChatSending(true)
+    const outcome = await dispatchLiveChatMessage({
+      draft: chatDraft,
+      isServerMeeting,
+      isConnected: usingLiveKitMedia && Boolean(controller),
+      publishPacket: controller
+        ? (packet) => controller.publishChatPacket(packet)
+        : undefined,
+      messageId,
       senderId: selfUserId ?? "self-user",
       senderName: displayName,
       senderRole: role,
-      text: trimmed,
+      nowMs: now,
       sentAtLabel: formatNowTime(),
-    }
-    setChatMessages((prev) => [...prev, message])
-    setChatDraft("")
+    })
+    setChatSending(false)
 
-    if (usingLiveKitMedia && liveKitControllerRef.current) {
-      const packet = encodeLiveChatPacket({
-        id: messageId,
-        text: trimmed,
-        sentAtIso: new Date(now).toISOString(),
-      })
-      if (packet) {
-        void liveKitControllerRef.current.publishChatPacket(packet)
-      }
+    if (!outcome.ok) {
+      setChatError(outcome.error)
+      setChatRetryable(outcome.retryable)
+      return
     }
+
+    chatTimestampsRef.current = [...recent, now]
+    setChatMessages((prev) =>
+      prev.some((m) => m.id === outcome.message.id)
+        ? prev
+        : [...prev, outcome.message]
+    )
+    setChatDraft("")
+    setChatError(null)
+    setChatRetryable(false)
+  }
+
+  function handleSendChat(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    void submitChatDraft()
   }
 
   async function handleConfirmEject() {
@@ -2349,28 +2421,43 @@ export function LiveRoomView({
                       <input
                         id="live-chat-input"
                         type="text"
+                        disabled={chatSending}
                         value={chatDraft}
                         onChange={(event) => {
                           setChatDraft(event.target.value)
-                          if (chatError) setChatError(null)
+                          if (chatError) {
+                            setChatError(null)
+                            setChatRetryable(false)
+                          }
                         }}
                         placeholder="Tulis pesan..."
-                        className="min-h-10 min-w-0 flex-1 rounded-full border border-[#e3dce7] bg-[#f7f7fa] px-3.5 text-[13px] text-[#1e1e24] placeholder:text-[#6b6b76] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#9312aa]"
+                        className="min-h-10 min-w-0 flex-1 rounded-full border border-[#e3dce7] bg-[#f7f7fa] px-3.5 text-[13px] text-[#1e1e24] placeholder:text-[#6b6b76] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#9312aa] disabled:opacity-60"
                       />
                       <button
                         type="submit"
-                        className="min-h-10 shrink-0 rounded-full bg-[#9312aa] px-4 text-[12px] font-semibold text-white transition-colors hover:bg-[#7b0f8f]"
+                        disabled={chatSending}
+                        className="min-h-10 shrink-0 rounded-full bg-[#9312aa] px-4 text-[12px] font-semibold text-white transition-colors hover:bg-[#7b0f8f] disabled:opacity-60"
                       >
-                        Kirim
+                        {chatSending ? "Mengirim..." : "Kirim"}
                       </button>
                     </div>
                     {chatError ? (
-                      <p
+                      <div
                         role="alert"
-                        className="px-1 text-[11px] font-medium text-[#b91c1c]"
+                        className="flex flex-wrap items-center justify-between gap-2 px-1 text-[11px] font-medium text-[#b91c1c]"
                       >
-                        {chatError}
-                      </p>
+                        <span>{chatError}</span>
+                        {chatRetryable ? (
+                          <button
+                            type="button"
+                            disabled={chatSending}
+                            onClick={() => void submitChatDraft()}
+                            className="inline-flex min-h-8 shrink-0 cursor-pointer items-center rounded-full border border-[#fca5a5] bg-white px-3 text-[11px] font-bold text-[#991b1b] hover:bg-[#fee2e2] disabled:opacity-60"
+                          >
+                            Coba kirim lagi
+                          </button>
+                        ) : null}
+                      </div>
                     ) : null}
                   </form>
                 </div>
