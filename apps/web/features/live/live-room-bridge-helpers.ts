@@ -412,9 +412,22 @@ export function resolveMeetingMediaIntent(
   }
 }
 
+export type LiveMeetingMediaIntentPatch = Partial<
+  Omit<LiveMeetingMediaIntent, "meetingId">
+>
+
+export interface LiveMediaToggleSeqTracker {
+  mic: number
+  camera: number
+}
+
+export function createLiveMediaToggleSeqTracker(): LiveMediaToggleSeqTracker {
+  return { mic: 0, camera: 0 }
+}
+
 export function updateMeetingMediaIntent(
   current: LiveMeetingMediaIntent,
-  patch: Partial<Omit<LiveMeetingMediaIntent, "meetingId">>
+  patch: LiveMeetingMediaIntentPatch
 ): LiveMeetingMediaIntent {
   return {
     ...current,
@@ -487,32 +500,55 @@ export type LiveMediaToggleOutcome =
   | {
       route: "livekit"
       ok: boolean
+      stale: boolean
+      intentPatch: LiveMeetingMediaIntentPatch | null
       nextIntent: LiveMeetingMediaIntent
       announcement: string | null
     }
   | {
       route: "queued_for_reconnect"
       ok: true
+      stale: false
+      intentPatch: LiveMeetingMediaIntentPatch
       nextIntent: LiveMeetingMediaIntent
       announcement: string
     }
   | {
       route: "blocked_reconnecting"
       ok: false
+      stale: false
+      intentPatch: null
       nextIntent: LiveMeetingMediaIntent
       announcement: string
     }
   | {
       route: "preview"
       ok: true
+      stale: boolean
+      intentPatch: LiveMeetingMediaIntentPatch | null
       nextIntent: LiveMeetingMediaIntent
       announcement: null
     }
 
+function buildDeviceIntentPatch(
+  kind: "mic" | "camera",
+  enabled: boolean,
+  deviceId?: string
+): LiveMeetingMediaIntentPatch {
+  return kind === "mic"
+    ? { micEnabled: enabled, audioDeviceId: deviceId }
+    : { cameraEnabled: enabled, videoDeviceId: deviceId }
+}
+
 /**
  * Coordinates mic/camera/screen toggle actions.
- * On server meetings, preview `useMediaDevices` (`getUserMedia`/`getDisplayMedia`)
- * is NEVER invoked, even during `reconnecting` or `disconnected`.
+ * - Merges ONLY the changed device's fields into the latest live intent via
+ *   `commitIntentPatch`, preventing overlapping mic/camera toggles from
+ *   overwriting each other with stale snapshots.
+ * - Tracks per-device sequence numbers so late-settling responses never
+ *   clobber a newer toggle on the same device.
+ * - On server meetings, preview `useMediaDevices` (`getUserMedia`/`getDisplayMedia`)
+ *   is NEVER invoked, even during `reconnecting` or `disconnected`.
  */
 export async function dispatchLiveMediaToggle(params: {
   kind: "mic" | "camera" | "screen"
@@ -520,11 +556,21 @@ export async function dispatchLiveMediaToggle(params: {
   livekitStatus: LiveKitConnectionStatus
   currentEnabled: boolean
   deviceId?: string
-  intent: LiveMeetingMediaIntent
+  getIntent: () => LiveMeetingMediaIntent
+  commitIntentPatch: (
+    patch: LiveMeetingMediaIntentPatch
+  ) => LiveMeetingMediaIntent
+  seqTracker: LiveMediaToggleSeqTracker
   liveKitController: Pick<
     LiveKitRoomController,
     "setMicEnabled" | "setCameraEnabled" | "setScreenShareEnabled"
-  > | null
+  > &
+    Partial<
+      Pick<
+        LiveKitRoomController,
+        "getConnectionStatus" | "getLocalMediaState"
+      >
+    > | null
   previewMedia: {
     toggleMic: () => Promise<void>
     toggleCamera: () => Promise<void>
@@ -533,49 +579,27 @@ export async function dispatchLiveMediaToggle(params: {
 }): Promise<LiveMediaToggleOutcome> {
   const nextEnabled = !params.currentEnabled
 
-  if (!params.isServerMeeting) {
-    if (params.kind === "mic") {
-      await params.previewMedia.toggleMic()
-      return {
-        route: "preview",
-        ok: true,
-        nextIntent: updateMeetingMediaIntent(params.intent, {
-          micEnabled: nextEnabled,
-          audioDeviceId: params.deviceId,
-        }),
-        announcement: null,
-      }
-    }
-    if (params.kind === "camera") {
-      await params.previewMedia.toggleCamera()
-      return {
-        route: "preview",
-        ok: true,
-        nextIntent: updateMeetingMediaIntent(params.intent, {
-          cameraEnabled: nextEnabled,
-          videoDeviceId: params.deviceId,
-        }),
-        announcement: null,
-      }
-    }
-    await params.previewMedia.toggleScreenShare()
-    return {
-      route: "preview",
-      ok: true,
-      nextIntent: params.intent,
-      announcement: null,
-    }
-  }
-
-  const connectedController =
-    params.livekitStatus === "connected" ? params.liveKitController : null
-
   if (params.kind === "screen") {
+    if (!params.isServerMeeting) {
+      await params.previewMedia.toggleScreenShare()
+      return {
+        route: "preview",
+        ok: true,
+        stale: false,
+        intentPatch: null,
+        nextIntent: params.getIntent(),
+        announcement: null,
+      }
+    }
+    const connectedController =
+      params.livekitStatus === "connected" ? params.liveKitController : null
     if (!connectedController) {
       return {
         route: "blocked_reconnecting",
         ok: false,
-        nextIntent: params.intent,
+        stale: false,
+        intentPatch: null,
+        nextIntent: params.getIntent(),
         announcement:
           "Berbagi layar tersedia kembali setelah koneksi ruang pulih.",
       }
@@ -584,7 +608,9 @@ export async function dispatchLiveMediaToggle(params: {
     return {
       route: "livekit",
       ok,
-      nextIntent: params.intent,
+      stale: false,
+      intentPatch: null,
+      nextIntent: params.getIntent(),
       announcement:
         !ok && nextEnabled
           ? "Berbagi layar dibatalkan atau tidak diizinkan oleh browser."
@@ -592,67 +618,141 @@ export async function dispatchLiveMediaToggle(params: {
     }
   }
 
+  const deviceKind = params.kind
+  const requestSeq = (params.seqTracker[deviceKind] += 1)
+  const isLatest = () => params.seqTracker[deviceKind] === requestSeq
+
+  if (!params.isServerMeeting) {
+    if (deviceKind === "mic") {
+      await params.previewMedia.toggleMic()
+    } else {
+      await params.previewMedia.toggleCamera()
+    }
+    if (!isLatest()) {
+      return {
+        route: "preview",
+        ok: true,
+        stale: true,
+        intentPatch: null,
+        nextIntent: params.getIntent(),
+        announcement: null,
+      }
+    }
+    const patch = buildDeviceIntentPatch(
+      deviceKind,
+      nextEnabled,
+      params.deviceId
+    )
+    const nextIntent = params.commitIntentPatch(patch)
+    return {
+      route: "preview",
+      ok: true,
+      stale: false,
+      intentPatch: patch,
+      nextIntent,
+      announcement: null,
+    }
+  }
+
+  const connectedController =
+    params.livekitStatus === "connected" ? params.liveKitController : null
+
   if (!connectedController) {
-    const nextIntent =
-      params.kind === "mic"
-        ? updateMeetingMediaIntent(params.intent, {
-            micEnabled: nextEnabled,
-            audioDeviceId: params.deviceId,
-          })
-        : updateMeetingMediaIntent(params.intent, {
-            cameraEnabled: nextEnabled,
-            videoDeviceId: params.deviceId,
-          })
+    const patch = buildDeviceIntentPatch(
+      deviceKind,
+      nextEnabled,
+      params.deviceId
+    )
+    const nextIntent = params.commitIntentPatch(patch)
     return {
       route: "queued_for_reconnect",
       ok: true,
+      stale: false,
+      intentPatch: patch,
       nextIntent,
       announcement:
-        params.kind === "mic"
+        deviceKind === "mic"
           ? "Pilihan mikrofon akan diterapkan otomatis saat koneksi ruang pulih."
           : "Pilihan kamera akan diterapkan otomatis saat koneksi ruang pulih.",
     }
   }
 
-  let updatedIntent = params.intent
   if (!nextEnabled) {
-    updatedIntent =
-      params.kind === "mic"
-        ? updateMeetingMediaIntent(params.intent, {
-            micEnabled: false,
-            audioDeviceId: params.deviceId,
-          })
-        : updateMeetingMediaIntent(params.intent, {
-            cameraEnabled: false,
-            videoDeviceId: params.deviceId,
-          })
+    params.commitIntentPatch(
+      buildDeviceIntentPatch(deviceKind, false, params.deviceId)
+    )
   }
 
   const ok =
-    params.kind === "mic"
+    deviceKind === "mic"
       ? await connectedController.setMicEnabled(nextEnabled, params.deviceId)
       : await connectedController.setCameraEnabled(nextEnabled, params.deviceId)
 
+  if (!isLatest()) {
+    // Late response superseded by a newer toggle on the same device.
+    // Never overwrite the newer intent; if LiveKit is still connected and this
+    // late completion flipped the track away from the newer intent, reconcile it.
+    const latestIntent = params.getIntent()
+    if (
+      ok &&
+      connectedController.getConnectionStatus?.() === "connected"
+    ) {
+      const latestDesired =
+        deviceKind === "mic"
+          ? latestIntent.micEnabled
+          : latestIntent.cameraEnabled
+      const liveState = connectedController.getLocalMediaState?.()
+      const currentLive =
+        deviceKind === "mic"
+          ? liveState?.micEnabled
+          : liveState?.cameraEnabled
+      if (
+        latestDesired !== nextEnabled &&
+        (currentLive === undefined || currentLive !== latestDesired)
+      ) {
+        if (deviceKind === "mic") {
+          await connectedController.setMicEnabled(
+            latestDesired,
+            latestIntent.audioDeviceId
+          )
+        } else {
+          await connectedController.setCameraEnabled(
+            latestDesired,
+            latestIntent.videoDeviceId
+          )
+        }
+      }
+    }
+    return {
+      route: "livekit",
+      ok,
+      stale: true,
+      intentPatch: null,
+      nextIntent: latestIntent,
+      announcement: null,
+    }
+  }
+
+  let appliedPatch: LiveMeetingMediaIntentPatch | null = null
+  let nextIntent = params.getIntent()
   if (ok) {
-    updatedIntent =
-      params.kind === "mic"
-        ? updateMeetingMediaIntent(updatedIntent, {
-            micEnabled: nextEnabled,
-            audioDeviceId: params.deviceId,
-          })
-        : updateMeetingMediaIntent(updatedIntent, {
-            cameraEnabled: nextEnabled,
-            videoDeviceId: params.deviceId,
-          })
+    appliedPatch = buildDeviceIntentPatch(
+      deviceKind,
+      nextEnabled,
+      params.deviceId
+    )
+    nextIntent = params.commitIntentPatch(appliedPatch)
   }
 
   return {
     route: "livekit",
     ok,
-    nextIntent: updatedIntent,
+    stale: false,
+    intentPatch: appliedPatch,
+    nextIntent,
     announcement: ok
       ? null
-      : params.kind === "mic"
+      : deviceKind === "mic"
         ? "Gagal mengubah status mikrofon pada koneksi LiveKit. Periksa izin browser Anda."
         : "Gagal mengubah status kamera pada koneksi LiveKit. Periksa izin browser Anda.",
   }

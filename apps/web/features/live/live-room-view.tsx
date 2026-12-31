@@ -78,6 +78,7 @@ import { LiveMediaStage } from "@/features/live/live-media-stage"
 import {
   LIVE_CHAT_TOPIC,
   applyServerMediaIntentOnReconnect,
+  createLiveMediaToggleSeqTracker,
   decodeLiveChatPacket,
   dispatchLiveChatMessage,
   dispatchLiveMediaToggle,
@@ -87,7 +88,10 @@ import {
   resolveMeetingMediaIntent,
   shouldAdvanceLiveQueueOnCueEvent,
   toLiveSnapshotSyncInput,
+  updateMeetingMediaIntent,
+  type LiveMediaToggleSeqTracker,
   type LiveMeetingMediaIntent,
+  type LiveMeetingMediaIntentPatch,
 } from "@/features/live/live-room-bridge-helpers"
 import {
   EMPTY_LOCAL_MEDIA_STATE,
@@ -322,6 +326,9 @@ export function LiveRoomView({
   const [chatSending, setChatSending] = useState(false)
   const chatTimestampsRef = useRef<number[]>([])
   const meetingMediaIntentRef = useRef<LiveMeetingMediaIntent | null>(null)
+  const mediaToggleSeqRef = useRef<LiveMediaToggleSeqTracker>(
+    createLiveMediaToggleSeqTracker()
+  )
   const [serverMediaIntentState, setServerMediaIntentState] =
     useState<LiveMeetingMediaIntent | null>(null)
 
@@ -334,6 +341,19 @@ export function LiveRoomView({
     meetingMediaIntentRef.current = resolved
     return resolved
   }, [meetingId])
+
+  const commitMeetingMediaIntentPatch = useCallback(
+    (patch: LiveMeetingMediaIntentPatch): LiveMeetingMediaIntent => {
+      const merged = updateMeetingMediaIntent(
+        getCurrentMeetingMediaIntent(),
+        patch
+      )
+      meetingMediaIntentRef.current = merged
+      setServerMediaIntentState(merged)
+      return merged
+    },
+    [getCurrentMeetingMediaIntent]
+  )
 
   const [repeatRequests, setRepeatRequests] = useState<LiveRepeatRequest[]>(
     () => (isServerMeeting ? [] : previewSamples.repeatRequests)
@@ -1047,16 +1067,17 @@ export function LiveRoomView({
       livekitStatus,
       currentEnabled: effectiveMicEnabled,
       deviceId: media.selectedMicId || undefined,
-      intent: getCurrentMeetingMediaIntent(),
+      getIntent: getCurrentMeetingMediaIntent,
+      commitIntentPatch: commitMeetingMediaIntentPatch,
+      seqTracker: mediaToggleSeqRef.current,
       liveKitController: liveKitControllerRef.current,
       previewMedia: media,
     })
-    meetingMediaIntentRef.current = outcome.nextIntent
-    setServerMediaIntentState(outcome.nextIntent)
     if (outcome.announcement) {
       setLiveAnnouncement(outcome.announcement)
     }
   }, [
+    commitMeetingMediaIntentPatch,
     effectiveMicEnabled,
     getCurrentMeetingMediaIntent,
     isServerMeeting,
@@ -1071,16 +1092,17 @@ export function LiveRoomView({
       livekitStatus,
       currentEnabled: effectiveCameraEnabled,
       deviceId: media.selectedCameraId || undefined,
-      intent: getCurrentMeetingMediaIntent(),
+      getIntent: getCurrentMeetingMediaIntent,
+      commitIntentPatch: commitMeetingMediaIntentPatch,
+      seqTracker: mediaToggleSeqRef.current,
       liveKitController: liveKitControllerRef.current,
       previewMedia: media,
     })
-    meetingMediaIntentRef.current = outcome.nextIntent
-    setServerMediaIntentState(outcome.nextIntent)
     if (outcome.announcement) {
       setLiveAnnouncement(outcome.announcement)
     }
   }, [
+    commitMeetingMediaIntentPatch,
     effectiveCameraEnabled,
     getCurrentMeetingMediaIntent,
     isServerMeeting,
@@ -1094,7 +1116,9 @@ export function LiveRoomView({
       isServerMeeting,
       livekitStatus,
       currentEnabled: effectiveScreenActive,
-      intent: getCurrentMeetingMediaIntent(),
+      getIntent: getCurrentMeetingMediaIntent,
+      commitIntentPatch: commitMeetingMediaIntentPatch,
+      seqTracker: mediaToggleSeqRef.current,
       liveKitController: liveKitControllerRef.current,
       previewMedia: media,
     })
@@ -1102,6 +1126,7 @@ export function LiveRoomView({
       setLiveAnnouncement(outcome.announcement)
     }
   }, [
+    commitMeetingMediaIntentPatch,
     effectiveScreenActive,
     getCurrentMeetingMediaIntent,
     isServerMeeting,
