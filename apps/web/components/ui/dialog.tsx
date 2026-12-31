@@ -8,6 +8,7 @@ export interface DialogProps {
   onClose: () => void
   title: string
   description?: string
+  size?: "md" | "lg"
   children: ReactNode
   footer?: ReactNode
 }
@@ -35,6 +36,7 @@ export function Dialog({
   onClose,
   title,
   description,
+  size = "md",
   children,
   footer,
 }: DialogProps) {
@@ -118,7 +120,7 @@ export function Dialog({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-[#1f1624]/55 p-4"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-[#1b1424]/45 p-4 backdrop-blur-[2px]"
       onMouseDown={(event) => {
         if (event.target === event.currentTarget) {
           onCloseRef.current()
@@ -132,18 +134,23 @@ export function Dialog({
         aria-labelledby={titleId}
         aria-describedby={description ? descId : undefined}
         tabIndex={-1}
-        className="w-full max-w-lg rounded-2xl border border-[#d8d0dc] bg-white shadow-xl"
+        className={[
+          "flex max-h-[90dvh] w-full flex-col overflow-hidden bg-white shadow-[0_28px_64px_-10px_rgba(36,18,54,0.18),0_12px_32px_0_rgba(36,18,54,0.12)]",
+          size === "lg"
+            ? "max-w-[640px] rounded-[28px]"
+            : "max-w-lg rounded-[24px] border border-[#e9e2ec]",
+        ].join(" ")}
       >
-        <div className="flex items-start justify-between gap-4 border-b border-[#e9e2ec] px-5 py-4 sm:px-6">
+        <div className="flex shrink-0 items-start justify-between gap-4 border-b border-[#efeaf4] px-6 py-5 sm:px-8">
           <div className="space-y-1">
             <h2
               id={titleId}
-              className="font-display text-xl font-semibold text-[#333333]"
+              className="font-display text-[20px] font-bold text-[#1e1e24] sm:text-[22px]"
             >
               {title}
             </h2>
             {description ? (
-              <p id={descId} className="text-sm leading-relaxed text-[#595959]">
+              <p id={descId} className="text-[12px] leading-relaxed text-[#5c5c66]">
                 {description}
               </p>
             ) : null}
@@ -153,16 +160,18 @@ export function Dialog({
             type="button"
             onClick={() => onCloseRef.current()}
             aria-label="Tutup dialog"
-            className="inline-flex h-11 w-11 shrink-0 items-center justify-center rounded-full text-[#595959] hover:bg-[#f4eff6] hover:text-[#333333]"
+            className="inline-flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-[#f4f1f8] text-[#5c5c66] transition-colors hover:bg-[#e9e2f2] hover:text-[#1e1e24]"
           >
-            <CloseIcon className="h-5 w-5" />
+            <CloseIcon className="h-4 w-4" />
           </button>
         </div>
 
-        <div className="px-5 py-5 sm:px-6">{children}</div>
+        <div className="min-h-0 flex-1 overflow-y-auto px-6 py-5 sm:px-8">
+          {children}
+        </div>
 
         {footer ? (
-          <div className="flex flex-wrap items-center justify-end gap-2.5 rounded-b-2xl border-t border-[#e9e2ec] bg-[#f9f7fa] px-5 py-3.5 sm:px-6">
+          <div className="flex shrink-0 flex-wrap items-center justify-end gap-2.5 border-t border-[#efeaf4] bg-white px-6 py-4 sm:px-8">
             {footer}
           </div>
         ) : null}
