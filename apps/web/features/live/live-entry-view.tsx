@@ -140,10 +140,6 @@ export function LiveEntryView() {
   )
   const visibleMeetings =
     activeTab === "upcoming" ? upcomingMeetings : historyMeetings
-  const quickStartMeeting =
-    upcomingMeetings.find((item) => item.status === "active") ??
-    upcomingMeetings.find((item) => item.role === "host") ??
-    null
 
   function handleScheduleTabKeyDown(
     event: ReactKeyboardEvent<HTMLButtonElement>,
@@ -416,6 +412,7 @@ export function LiveEntryView() {
       title="Jadwal & Riwayat Pertemuan"
       breadcrumb="RuangSetara Live / Jadwal & Riwayat"
       hidePageHeader
+      activeNav="/live#jadwal"
     >
       <div id="jadwal" className="space-y-6">
         {/* Page Header matching Figma 535:1346 */}
@@ -424,44 +421,26 @@ export function LiveEntryView() {
             <h1 className="text-[24px] font-bold tracking-[-0.015em] text-[#1e1e24] sm:text-[28px]">
               Jadwal &amp; Riwayat Pertemuan
             </h1>
-            <p className="text-[13px] text-[#6b6b76]">
+            <p className="text-[13px] text-[#5c5c66]">
               Buat pertemuan mandiri dengan kode unik tanpa kelas permanen.
             </p>
           </div>
 
-          {quickStartMeeting ? (
-            <Link
-              href={`/join/${encodeURIComponent(quickStartMeeting.code)}`}
-              className="inline-flex min-h-11 items-center gap-2 rounded-full bg-[#9312aa] px-5 text-[13px] font-semibold text-white shadow-[0_2px_4px_0_rgba(147,18,170,0.08),0_6px_16px_-2px_rgba(147,18,170,0.16)] transition-colors hover:bg-[#7b0e8f]"
-            >
-              {/* eslint-disable-next-line @next/next/no-img-element */}
-              <img
-                src="/images/app/icon-plus.svg"
-                alt=""
-                aria-hidden="true"
-                width={16}
-                height={16}
-                className="h-4 w-4 shrink-0"
-              />
-              <span>Mulai sesi sekarang</span>
-            </Link>
-          ) : (
-            <a
-              href="#schedule-title"
-              className="inline-flex min-h-11 items-center gap-2 rounded-full bg-[#9312aa] px-5 text-[13px] font-semibold text-white shadow-[0_2px_4px_0_rgba(147,18,170,0.08),0_6px_16px_-2px_rgba(147,18,170,0.16)] transition-colors hover:bg-[#7b0e8f]"
-            >
-              {/* eslint-disable-next-line @next/next/no-img-element */}
-              <img
-                src="/images/app/icon-plus.svg"
-                alt=""
-                aria-hidden="true"
-                width={16}
-                height={16}
-                className="h-4 w-4 shrink-0"
-              />
-              <span>Buat sesi baru</span>
-            </a>
-          )}
+          <Link
+            href="/live/start"
+            className="inline-flex min-h-11 items-center gap-2 rounded-full bg-[#9312aa] px-5 text-[13px] font-semibold text-white shadow-[0_2px_4px_0_rgba(147,18,170,0.08),0_6px_16px_-2px_rgba(147,18,170,0.16)] transition-colors hover:bg-[#7b0e8f]"
+          >
+            {/* eslint-disable-next-line @next/next/no-img-element */}
+            <img
+              src="/images/app/icon-plus.svg"
+              alt=""
+              aria-hidden="true"
+              width={16}
+              height={16}
+              className="h-4 w-4 shrink-0"
+            />
+            <span>Mulai sesi sekarang</span>
+          </Link>
         </header>
 
         {actionError ? (
@@ -896,25 +875,13 @@ export function LiveEntryView() {
                                     : "Salin kode"}
                                 </button>
                                 {canEditOrCancel ? (
-                                  <>
-                                    <button
-                                      type="button"
-                                      onClick={() => openEditDialog(meeting)}
-                                      className="inline-flex min-h-9 items-center rounded-full border border-[#d6d0dc] bg-white px-3.5 text-[11px] font-semibold text-[#1e1e24] transition-colors hover:bg-[#fdf4ff]"
-                                    >
-                                      Ubah
-                                    </button>
-                                    <button
-                                      type="button"
-                                      onClick={() => {
-                                        setCancelError(null)
-                                        setCancelTarget(meeting)
-                                      }}
-                                      className="inline-flex min-h-9 items-center rounded-full border border-[#9312aa] bg-white px-3.5 text-[11px] font-semibold text-[#9312aa] transition-colors hover:bg-[#fdf4ff]"
-                                    >
-                                      Batalkan
-                                    </button>
-                                  </>
+                                  <button
+                                    type="button"
+                                    onClick={() => openEditDialog(meeting)}
+                                    className="inline-flex min-h-9 items-center rounded-full border border-[#9312aa] bg-white px-3.5 text-[11px] font-semibold text-[#9312aa] transition-colors hover:bg-[#fdf4ff]"
+                                  >
+                                    Pengaturan
+                                  </button>
                                 ) : null}
                                 <Link
                                   href={`/join/${encodeURIComponent(meeting.code)}`}
@@ -958,34 +925,77 @@ export function LiveEntryView() {
         </div>
       </div>
 
-      {/* Edit scheduled meeting dialog (PATCH /api/v1/meetings/[id]) */}
+      {/* Host Controls / Meeting Settings dialog matching Figma 03c (636:967) */}
       <Dialog
         open={Boolean(editTarget)}
         onClose={() => {
           if (!editSaving) setEditTarget(null)
         }}
-        title="Ubah jadwal pertemuan"
-        description="Perubahan hanya dapat disimpan sebelum pertemuan dimulai oleh host."
+        size="lg"
+        title="Pengaturan pertemuan"
+        description={
+          editTarget
+            ? `${editTarget.title} · Kode: ${editTarget.code}`
+            : "Perubahan hanya dapat disimpan sebelum pertemuan dimulai oleh host."
+        }
         footer={
-          <>
-            <Button
-              variant="ghost"
-              size="sm"
-              disabled={editSaving}
-              onClick={() => setEditTarget(null)}
-            >
-              Batal
-            </Button>
-            <Button
-              type="submit"
-              form="form-ubah-jadwal-live"
-              variant="primary"
-              size="sm"
-              disabled={editSaving}
-            >
-              {editSaving ? "Menyimpan..." : "Simpan perubahan"}
-            </Button>
-          </>
+          <div className="flex w-full flex-wrap items-center justify-between gap-2.5">
+            {editTarget ? (
+              <div className="flex min-w-0 items-center gap-2 rounded-full bg-[#f4f1f8] py-1.5 pl-3 pr-1.5">
+                <code className="max-w-[180px] truncate text-[11px] font-semibold text-[#1e1e24]">
+                  {editTarget.join_url}
+                </code>
+                <button
+                  type="button"
+                  onClick={() =>
+                    void handleCopyText(
+                      `modal-${editTarget.id}`,
+                      editTarget.join_url
+                    )
+                  }
+                  className="inline-flex min-h-7 shrink-0 items-center rounded-full bg-white px-2.5 text-[10px] font-semibold text-[#9312aa] hover:bg-[#f8dcff]"
+                >
+                  {copiedKey === `modal-${editTarget.id}` ? "Disalin" : "Salin"}
+                </button>
+              </div>
+            ) : (
+              <span />
+            )}
+
+            <div className="flex flex-wrap items-center gap-2">
+              {editTarget ? (
+                <button
+                  type="button"
+                  disabled={editSaving}
+                  onClick={() => {
+                    const target = editTarget
+                    setEditTarget(null)
+                    setCancelError(null)
+                    setCancelTarget(target)
+                  }}
+                  className="inline-flex min-h-10 items-center justify-center rounded-full border border-[#fecaca] bg-white px-4 text-[12px] font-semibold text-[#b91c1c] hover:bg-[#fef2f2] disabled:opacity-60"
+                >
+                  Batalkan jadwal
+                </button>
+              ) : null}
+              <button
+                type="button"
+                disabled={editSaving}
+                onClick={() => setEditTarget(null)}
+                className="inline-flex min-h-10 items-center justify-center rounded-full bg-[#fdf4ff] px-5 text-[12px] font-semibold text-[#6f0d82] hover:bg-[#f8dcff] disabled:opacity-60"
+              >
+                Tutup
+              </button>
+              <button
+                type="submit"
+                form="form-ubah-jadwal-live"
+                disabled={editSaving}
+                className="inline-flex min-h-10 items-center justify-center rounded-full bg-[#9312aa] px-5 text-[12px] font-semibold text-white shadow-[0_8px_20px_-4px_rgba(147,18,170,0.22)] hover:bg-[#7b0e8f] disabled:opacity-60"
+              >
+                {editSaving ? "Menyimpan..." : "Simpan pengaturan"}
+              </button>
+            </div>
+          </div>
         }
       >
         <form
@@ -1030,38 +1040,40 @@ export function LiveEntryView() {
             />
           </div>
 
-          <div className="space-y-1.5">
-            <label
-              htmlFor="edit-meeting-context"
-              className="block text-sm font-semibold text-[#1e1e24]"
-            >
-              Konteks materi BISINDO
-            </label>
-            <select
-              id="edit-meeting-context"
-              value={editContextId}
-              onChange={(event) =>
-                setEditContextId(event.target.value as LearningContextId)
-              }
-              className="min-h-11 w-full rounded-xl border border-[#d6d0dc] bg-[#f4f1f8] px-3.5 text-sm text-[#1e1e24] focus:border-[#9312aa] focus:bg-white focus-visible:outline-[3px] focus-visible:outline-offset-2 focus-visible:outline-[#9312aa]"
-            >
-              {LEARNING_CONTEXT_OPTIONS.map((opt) => (
-                <option key={opt.id} value={opt.id}>
-                  {opt.label}
-                </option>
-              ))}
-            </select>
-          </div>
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-[minmax(0,1fr)_140px]">
+            <div className="space-y-1.5">
+              <label
+                htmlFor="edit-meeting-context"
+                className="block text-sm font-semibold text-[#1e1e24]"
+              >
+                Konteks materi BISINDO
+              </label>
+              <select
+                id="edit-meeting-context"
+                value={editContextId}
+                onChange={(event) =>
+                  setEditContextId(event.target.value as LearningContextId)
+                }
+                className="min-h-11 w-full rounded-xl border border-[#d6d0dc] bg-[#f4f1f8] px-3.5 text-sm text-[#1e1e24] focus:border-[#9312aa] focus:bg-white focus-visible:outline-[3px] focus-visible:outline-offset-2 focus-visible:outline-[#9312aa]"
+              >
+                {LEARNING_CONTEXT_OPTIONS.map((opt) => (
+                  <option key={opt.id} value={opt.id}>
+                    {opt.label}
+                  </option>
+                ))}
+              </select>
+            </div>
 
-          <InputField
-            id="edit-meeting-minutes"
-            label="Estimasi durasi (menit, opsional)"
-            type="number"
-            min={5}
-            max={240}
-            value={editMinutes}
-            onChange={(event) => setEditMinutes(event.target.value)}
-          />
+            <InputField
+              id="edit-meeting-minutes"
+              label="Durasi (menit)"
+              type="number"
+              min={5}
+              max={240}
+              value={editMinutes}
+              onChange={(event) => setEditMinutes(event.target.value)}
+            />
+          </div>
 
           <TextareaField
             id="edit-meeting-description"
@@ -1070,6 +1082,74 @@ export function LiveEntryView() {
             value={editDescription}
             onChange={(event) => setEditDescription(event.target.value)}
           />
+
+          {/* Honest P0 room policy & accessibility summary matching Figma 03c visual layout */}
+          <div className="space-y-2.5 border-t border-[#efeaf4] pt-3">
+            <p className="text-[12px] font-bold text-[#1e1e24]">
+              Akses masuk &amp; aksesibilitas RuangSetara (versi P0)
+            </p>
+
+            <div className="flex items-start gap-3 rounded-[14px] bg-[#fdf4ff] px-3.5 py-2.5">
+              {/* eslint-disable-next-line @next/next/no-img-element */}
+              <img
+                src="/images/live/icon-radio-active.svg"
+                alt=""
+                aria-hidden="true"
+                width={18}
+                height={18}
+                className="mt-0.5 h-[18px] w-[18px] shrink-0"
+              />
+              <div className="space-y-0.5">
+                <p className="text-[12px] font-bold text-[#6f0d82]">
+                  Akses via kode &amp; tautan unik (maks. 10 peserta)
+                </p>
+                <p className="text-[11px] leading-snug text-[#5c5c66]">
+                  Pengguna terautentikasi dengan kode dapat bergabung. Host
+                  dapat mengatur pembicara aktif dan mengeluarkan peserta di
+                  dalam ruang.
+                </p>
+              </div>
+            </div>
+
+            <div className="flex items-center justify-between gap-3 rounded-[14px] bg-[#fdfb95]/60 px-3.5 py-2.5">
+              <div className="min-w-0 space-y-0.5">
+                <p className="text-[12px] font-semibold text-[#1e1e24]">
+                  Tombol Minta Ulang (Smart Repeat)
+                </p>
+                <p className="text-[11px] text-[#4a4300]">
+                  Aktif bawaan agar peserta dapat meminta penjelasan ulang tanpa
+                  mikrofon.
+                </p>
+              </div>
+              {/* eslint-disable-next-line @next/next/no-img-element */}
+              <img
+                src="/images/live/toggle-host-on.svg"
+                alt="Aktif bawaan"
+                width={44}
+                height={24}
+                className="h-6 w-11 shrink-0"
+              />
+            </div>
+
+            <div className="flex items-center justify-between gap-3 rounded-[14px] bg-[#f8f6fb] px-3.5 py-2.5 opacity-80">
+              <div className="min-w-0 space-y-0.5">
+                <p className="text-[12px] font-semibold text-[#1e1e24]">
+                  Isyarat ke Teks (Tahap P1)
+                </p>
+                <p className="text-[11px] text-[#5c5c66]">
+                  Belum diaktifkan pada versi kompetisi P0.
+                </p>
+              </div>
+              {/* eslint-disable-next-line @next/next/no-img-element */}
+              <img
+                src="/images/live/toggle-host-off.svg"
+                alt="Belum aktif pada P0"
+                width={44}
+                height={24}
+                className="h-6 w-11 shrink-0"
+              />
+            </div>
+          </div>
         </form>
       </Dialog>
 

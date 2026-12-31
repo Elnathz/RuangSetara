@@ -336,47 +336,38 @@ export function PrejoinView({ code }: PrejoinViewProps) {
   return (
     <div className="min-h-screen bg-[#f8f6fb] text-[#1e1e24]">
       {/* Topbar matching Figma 497:959 */}
-      <header className="sticky top-0 z-30 border-b border-[#ece7f2] bg-white">
-        <div className="mx-auto flex h-[72px] max-w-[1280px] items-center justify-between gap-4 px-4 sm:px-8">
-          <div className="flex items-center gap-3">
-            <Link
-              href="/dashboard"
-              className="inline-flex items-center gap-2.5 rounded-xl focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#9312aa]"
-            >
-              <Image
-                src="/images/live/icon-logo.svg"
-                alt=""
-                width={30}
-                height={30}
-                className="h-[30px] w-[30px] shrink-0"
-              />
-              <span className="font-display text-[18px] font-bold tracking-[-0.02em] text-[#9312aa]">
-                RuangSetara
-              </span>
-            </Link>
-            <span
-              className="hidden h-4 w-px bg-[#e4dceb] sm:inline-block"
-              aria-hidden="true"
+      <header className="sticky top-0 z-30 bg-[#f8f6fb]/95 backdrop-blur-sm">
+        <div className="mx-auto flex h-[72px] max-w-[1328px] items-center justify-between gap-4 px-5 sm:px-10 lg:px-14">
+          <Link
+            href="/dashboard"
+            className="inline-flex items-center gap-2.5 rounded-xl focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#9312aa]"
+          >
+            <Image
+              src="/images/live/icon-logo.svg"
+              alt=""
+              width={30}
+              height={30}
+              className="h-[30px] w-[30px] shrink-0"
             />
-            <span className="hidden text-[13px] font-medium text-[#6b6b76] sm:inline">
-              Ruang Persiapan
+            <span className="font-display text-[16px] font-bold tracking-[-0.01em] text-[#1e1e24]">
+              RuangSetara
             </span>
-          </div>
+          </Link>
 
           <div className="flex items-center gap-3">
             <Link
               href="/settings"
-              className="hidden min-h-10 items-center rounded-full border border-[#eae4f0] bg-[#faf8fc] px-3.5 text-[13px] font-semibold text-[#1e1e24] transition-colors hover:bg-[#f8dcff] hover:text-[#6f0d82] sm:inline-flex"
+              className="hidden min-h-10 items-center rounded-full border border-[#eae4f0] bg-white px-3.5 text-[12px] font-semibold text-[#1e1e24] transition-colors hover:bg-[#f8dcff] hover:text-[#6f0d82] sm:inline-flex"
             >
               Pengaturan
             </Link>
             <div className="flex items-center gap-2.5">
-              <span className="hidden max-w-[180px] truncate text-[13px] font-semibold text-[#1e1e24] md:inline">
-                {displayName}
+              <span className="hidden max-w-[200px] truncate text-[13px] font-medium text-[#5c5c66] md:inline">
+                {session.profile?.email || displayName}
               </span>
               <span
                 aria-hidden="true"
-                className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-[#9312aa] text-[13px] font-bold text-white"
+                className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-[#9312aa] text-[12px] font-bold text-white"
               >
                 {initials}
               </span>
@@ -462,29 +453,24 @@ export function PrejoinView({ code }: PrejoinViewProps) {
                   </span>
                 </div>
 
-                {/* Center fallback avatar (hidden when camera stream active) */}
+                {/* Center fallback avatar matching Figma 497:978 */}
                 {!(media.cameraEnabled && media.cameraStream) ? (
-                  <div className="relative z-10 my-5 flex flex-col items-center justify-center gap-3.5 px-2 text-center">
+                  <div className="relative z-10 my-5 flex flex-col items-center justify-center gap-3 px-2 text-center">
                     <span
                       aria-hidden="true"
-                      className="flex h-20 w-20 items-center justify-center rounded-full bg-[#9312aa] font-display text-[28px] font-bold text-white shadow-[0_12px_32px_rgba(147,18,170,0.35)] sm:h-28 sm:w-28 sm:text-[36px]"
+                      className="flex h-24 w-24 items-center justify-center rounded-full bg-[#9312aa] font-display text-[34px] font-bold text-white shadow-[0_12px_32px_rgba(147,18,170,0.35)] sm:h-[112px] sm:w-[112px] sm:text-[40px]"
                     >
                       {initials}
                     </span>
-                    <div className="space-y-1">
-                      <p className="text-[14px] font-semibold text-white sm:text-[15px]">
-                        Kamera sedang dimatikan
-                      </p>
-                      <p className="max-w-xs text-[12px] leading-relaxed text-[#d4ccd9]">
-                        Nyalakan kamera untuk memeriksa tampilan, atau langsung bergabung tanpa kamera dan mikrofon.
-                      </p>
-                    </div>
+                    <p className="max-w-xs text-[12px] leading-relaxed text-[#f8dcff]">
+                      Pratinjau kamera (dapat dimatikan kapan saja)
+                    </p>
                   </div>
                 ) : (
                   <div className="flex-1" />
                 )}
 
-                {/* Bottom centered round mic & camera toggles */}
+                {/* Bottom centered round mic & camera toggles matching Figma 497:982 */}
                 <div className="relative z-10 flex items-center justify-center gap-4 pt-1">
                   <button
                     type="button"
@@ -520,7 +506,7 @@ export function PrejoinView({ code }: PrejoinViewProps) {
                       "flex h-[52px] w-[52px] items-center justify-center rounded-full transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#f8dcff] focus-visible:ring-offset-2 focus-visible:ring-offset-[#1b1822]",
                       media.cameraEnabled
                         ? "bg-[#9312aa] text-white hover:bg-[#7b0f8f]"
-                        : "bg-white text-[#1e1e24] hover:bg-[#f4eff6]",
+                        : "bg-[#262130] text-white hover:bg-[#352f42]",
                     ].join(" ")}
                   >
                     {media.cameraEnabled ? (
@@ -699,13 +685,13 @@ export function PrejoinView({ code }: PrejoinViewProps) {
                 />
               ) : null}
 
-              {/* Personal accessibility card matching Figma 497:959 */}
-              <div className="space-y-3 rounded-[20px] border border-[#eae4f0] bg-white p-5">
+              {/* Personal accessibility card matching Figma 497:996 */}
+              <div className="space-y-3 rounded-[18px] bg-[#f7f7fa] p-4 shadow-[0_8px_18px_-3px_rgba(36,18,54,0.05),0_2px_4px_0_rgba(36,18,54,0.03)] sm:px-[18px] sm:py-4">
                 <div className="space-y-1">
-                  <p className="text-[11px] font-bold uppercase tracking-[0.06em] text-[#6b6b76]">
+                  <p className="text-[10px] font-bold uppercase tracking-[0.06em] text-[#5c5c66]">
                     Tampilan Aksesibilitas Pribadi
                   </p>
-                  <p className="text-[12px] leading-relaxed text-[#6b6b76]">
+                  <p className="text-[12px] leading-relaxed text-[#5c5c66]">
                     Hanya berlaku di layar Anda dan bisa diubah kapan saja selama kelas berlangsung.
                   </p>
                 </div>
@@ -717,17 +703,17 @@ export function PrejoinView({ code }: PrejoinViewProps) {
                     onClick={() =>
                       updatePreferences({ avatarEnabled: !prefs.avatarEnabled })
                     }
-                    className="flex min-h-12 w-full items-center justify-between gap-3 rounded-[14px] border border-[#ece7f2] bg-[#faf8fc] px-3.5 py-2.5 text-left transition-colors hover:border-[#d8b4e2] hover:bg-[#fdf4ff]"
+                    className="flex min-h-11 w-full items-center justify-between gap-3 rounded-[14px] bg-white px-3.5 py-2.5 text-left transition-colors hover:bg-[#fdf4ff]"
                   >
                     <span className="text-[13px] font-semibold text-[#1e1e24]">
                       Avatar BISINDO
                     </span>
                     <span
                       className={[
-                        "rounded-full px-3 py-1 text-[12px] font-bold",
+                        "rounded-full px-3 py-1 text-[11px] font-semibold",
                         prefs.avatarEnabled
-                          ? "bg-[#f8dcff] text-[#6f0d82]"
-                          : "bg-[#eae4f0] text-[#52525b]",
+                          ? "bg-[#fdf4ff] text-[#6f0d82]"
+                          : "bg-[#ece8f2] text-[#4c4c57]",
                       ].join(" ")}
                     >
                       {prefs.avatarEnabled
