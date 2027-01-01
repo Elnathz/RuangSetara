@@ -2,6 +2,7 @@
 
 import asyncio
 import wave
+from pathlib import Path
 from uuid import UUID
 
 import pytest
@@ -9,7 +10,7 @@ import pytest
 from live.segmenter import FRAME_BYTES
 from stt import local
 from studio.manifest import NoSpeechError, build_manifest
-from translation.resolver import Clip, Rule
+from translation.resolver import Clip, Rule, load_contexts, load_glossary
 
 ASSET_ID = UUID(int=401)
 QUIET = bytes(FRAME_BYTES)
@@ -167,3 +168,27 @@ def test_studio_rejects_non_normalized_wav(tmp_path):
     path = write_wav(tmp_path / "wrong-rate.wav", QUIET * 2, rate=44100)
     with pytest.raises(ValueError, match="16 kHz"):
         manifest(path, transcribe=unexpected_stt)
+
+
+@pytest.mark.parametrize("context", ["pti_basic", "db_basic"])
+def test_studio_preserves_stored_context_without_unapproved_motion(tmp_path, monkeypatch, context):
+    catalog = Path(__file__).resolve().parents[3] / "assets/catalog"
+    registry = load_contexts(catalog / "contexts.json")
+    rules = load_glossary(catalog / "glossary.jsonl", allowed_contexts=registry.context_ids)
+    path = write_wav(tmp_path / "context.wav", SPEECH * 15)
+    monkeypatch.setattr(local, "new_vad", lambda: lambda frame: True)
+
+    async def recognize(_pcm):
+        return "Perangkat keras"
+
+    result = asyncio.run(build_manifest(
+        path, asset_id=ASSET_ID, result_version=1, engine_version="fixture",
+        context_id=context, allowed_contexts=registry.readable_context_ids,
+        glossary_version=registry.version, variant="local", rig_version="rig1",
+        library_version="lib1", rules=rules, clips={}, transcribe=recognize,
+    ))
+    assert result["context_id"] == context
+    assert result["glossary_version"] == "0.2.0"
+    segment, = result["segments"]
+    assert segment["text_id"] == "Perangkat keras"
+    assert segment["mode"] == "text_only" and segment["cues"] == []

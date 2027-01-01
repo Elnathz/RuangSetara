@@ -11,6 +11,7 @@
 import {
   DEFAULT_LEARNING_CONTEXT,
   LEARNING_CONTEXT_OPTIONS,
+  readLearningContext,
   type LearningContextId,
 } from "@/features/live/contracts"
 import {
@@ -76,11 +77,11 @@ export const INITIAL_STUDIO_PREVIEW_ASSETS: StudioPreviewAsset[] = [
     },
   },
   {
-    id: "studio-preview-db",
-    title: "Dasar Tabel dan Kunci Utama",
-    topic: "Informatika: Dasar Basis Data",
-    description: "Pengenalan tabel, baris, kolom, dan kunci utama basis data.",
-    contextId: "db_basic",
+    id: "studio-preview-pti",
+    title: "Mengenal Perangkat Komputer",
+    topic: "PTI: Perangkat Keras dan Perangkat Lunak",
+    description: "Contoh perangkat keras, sistem operasi, dan aplikasi.",
+    contextId: "pti_basic",
     format: "MP3",
     mediaKind: "AUDIO",
     durationSec: 245,
@@ -91,7 +92,7 @@ export const INITIAL_STUDIO_PREVIEW_ASSETS: StudioPreviewAsset[] = [
     queuePosition: 1,
     errorMessage: null,
     job: {
-      job_id: "job-preview-db-1",
+      job_id: "job-preview-pti-1",
       status: "queued",
       stage: null,
       progress: null,
@@ -167,9 +168,7 @@ function sanitizeStoredAsset(input: unknown): StudioPreviewAsset | null {
       typeof raw.description === "string"
         ? raw.description.trim().slice(0, 300)
         : "",
-    contextId: isContextId(raw.contextId)
-      ? raw.contextId
-      : DEFAULT_LEARNING_CONTEXT,
+    contextId: readLearningContext(raw.contextId),
     format,
     mediaKind: format === "MP4" ? "VIDEO" : "AUDIO",
     durationSec:

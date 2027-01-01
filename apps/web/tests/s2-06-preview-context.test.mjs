@@ -1,5 +1,5 @@
 import assert from "node:assert/strict"
-import { existsSync } from "node:fs"
+import { existsSync, readFileSync } from "node:fs"
 import { registerHooks } from "node:module"
 import { dirname, resolve } from "node:path"
 import test from "node:test"
@@ -62,8 +62,8 @@ const TEST_CASES = [
     source: "dashboard",
   },
   {
-    contextId: "db_basic",
-    title: "Pengantar Relasi dan Kunci Utama Basis Data",
+    contextId: "pti_basic",
+    title: "PTI Perangkat Keras dan Perangkat Lunak",
     scheduleLabel: "Baru dibuat · Hari ini",
     source: "dashboard",
   },
@@ -136,27 +136,27 @@ test("createPreviewMeeting never overwrites an existing meeting code", () => {
   })
   const second = createPreviewMeeting({
     code: "RS4M8K2Q",
-    title: "Sesi Kedua Basis Data",
-    contextId: "db_basic",
+    title: "Sesi Kedua PTI",
+    contextId: "pti_basic",
     scheduleLabel: "Hari ini",
   })
 
   assert.notEqual(first.code, second.code)
   assert.equal(resolvePreviewMeeting(first.code).title, "Sesi Pertama IPA")
   assert.equal(resolvePreviewMeeting(first.code).contextId, "ipa_wujud")
-  assert.equal(resolvePreviewMeeting(second.code).title, "Sesi Kedua Basis Data")
-  assert.equal(resolvePreviewMeeting(second.code).contextId, "db_basic")
+  assert.equal(resolvePreviewMeeting(second.code).title, "Sesi Kedua PTI")
+  assert.equal(resolvePreviewMeeting(second.code).contextId, "pti_basic")
 })
 
 test("removePreviewMeeting removes created meeting cleanly", () => {
   resetPreviewMeetingsStoreForTests()
   const created = createPreviewMeeting({
-    title: "Sesi Sementara Basis Data",
-    contextId: "db_basic",
+    title: "Sesi Sementara PTI",
+    contextId: "pti_basic",
     scheduleLabel: "Hari ini",
   })
 
-  assert.equal(resolvePreviewMeeting(created.code).contextId, "db_basic")
+  assert.equal(resolvePreviewMeeting(created.code).contextId, "pti_basic")
   removePreviewMeeting(created.id)
   assert.equal(
     getPreviewMeetingsSnapshot().some((m) => m.id === created.id),
@@ -164,7 +164,7 @@ test("removePreviewMeeting removes created meeting cleanly", () => {
   )
 })
 
-test("localStorage quota failure preserves newly created db_basic session in memory even when old localStorage data remains readable", () => {
+test("localStorage quota failure preserves newly created pti_basic session in memory even when old localStorage data remains readable", () => {
   const prevWindow = globalThis.window
   const storageMap = new Map()
   let failWrites = false
@@ -208,23 +208,23 @@ test("localStorage quota failure preserves newly created db_basic session in mem
     failWrites = true
     const second = createPreviewMeeting({
       code: "RSABCDE2",
-      title: "Praktikum Relasi Basis Data",
-      contextId: "db_basic",
+      title: "Praktikum PTI",
+      contextId: "pti_basic",
       scheduleLabel: "Baru dibuat · Hari ini",
     })
     assert.equal(second.code, "RSABCDE2")
-    assert.equal(second.contextId, "db_basic")
+    assert.equal(second.contextId, "pti_basic")
 
     // 3. Subsequent reads across Pre-Join & Live Room must NOT be overwritten by stale localStorage
     const resolvedSecond = resolvePreviewMeeting("RSABCDE2")
-    assert.equal(resolvedSecond.title, "Praktikum Relasi Basis Data")
-    assert.equal(resolvedSecond.contextId, "db_basic")
-    assert.equal(resolvePreviewMeeting(second.id).contextId, "db_basic")
+    assert.equal(resolvedSecond.title, "Praktikum PTI")
+    assert.equal(resolvedSecond.contextId, "pti_basic")
+    assert.equal(resolvePreviewMeeting(second.id).contextId, "pti_basic")
 
     // Existing RSABCDE1 remains intact alongside RSABCDE2
     assert.equal(resolvePreviewMeeting("RSABCDE1").contextId, "ipa_wujud")
     const list = getPreviewMeetingsSnapshot()
-    assert.ok(list.some((m) => m.code === "RSABCDE2" && m.contextId === "db_basic"))
+    assert.ok(list.some((m) => m.code === "RSABCDE2" && m.contextId === "pti_basic"))
     assert.ok(list.some((m) => m.code === "RSABCDE1" && m.contextId === "ipa_wujud"))
     assert.equal(isPreviewStorageDegraded(), true)
   } finally {
@@ -280,11 +280,11 @@ test("cross-tab storage clear resets memoryFallback when clean, while quota-degr
 
     createPreviewMeeting({
       code: "RSDB0001",
-      title: "Sesi Basis Data Tab 1",
-      contextId: "db_basic",
+      title: "Sesi PTI Tab 1",
+      contextId: "pti_basic",
       scheduleLabel: "Hari ini",
     })
-    assert.equal(resolvePreviewMeeting("RSDB0001").contextId, "db_basic")
+    assert.equal(resolvePreviewMeeting("RSDB0001").contextId, "pti_basic")
 
     // Another tab calls localStorage.clear() -> event.key === null
     storageMap.clear()
@@ -301,8 +301,8 @@ test("cross-tab storage clear resets memoryFallback when clean, while quota-degr
     failWrites = true
     createPreviewMeeting({
       code: "RSDB0002",
-      title: "Sesi Basis Data Belum Tersimpan",
-      contextId: "db_basic",
+      title: "Sesi PTI Belum Tersimpan",
+      contextId: "pti_basic",
       scheduleLabel: "Hari ini",
     })
     assert.equal(isPreviewStorageDegraded(), true)
@@ -332,7 +332,7 @@ test("cross-tab storage clear resets memoryFallback when clean, while quota-degr
 
     // Tab 1's unsaved session must survive the cross-tab storage event
     assert.equal(isPreviewStorageDegraded(), true)
-    assert.equal(resolvePreviewMeeting("RSDB0002").contextId, "db_basic")
+    assert.equal(resolvePreviewMeeting("RSDB0002").contextId, "pti_basic")
 
     unsub()
   } finally {
@@ -364,14 +364,44 @@ test("markPreviewMeetingEnded marks active meeting as Selesai and ended", () => 
   )
 })
 
-test("getPreviewRoomSamples returns context-matched preview text without leaking IPA to db_basic or math_bangun_datar", () => {
-  const dbSample = getPreviewRoomSamples("db_basic")
+test("getPreviewRoomSamples returns context-matched preview text without leaking IPA to pti_basic or math_bangun_datar", () => {
+  const ptiSample = getPreviewRoomSamples("pti_basic")
   const mathSample = getPreviewRoomSamples("math_bangun_datar")
   const ipaSample = getPreviewRoomSamples("ipa_wujud")
 
-  assert.equal(dbSample.segment.text_id.toLowerCase().includes("mencair"), false)
+  assert.equal(ptiSample.segment.text_id.toLowerCase().includes("mencair"), false)
   assert.equal(mathSample.segment.text_id.toLowerCase().includes("mencair"), false)
-  assert.ok(dbSample.segment.text_id.toLowerCase().includes("kunci utama"))
+  assert.ok(ptiSample.segment.text_id.toLowerCase().includes("perangkat keras"))
   assert.ok(mathSample.segment.text_id.toLowerCase().includes("persegi"))
   assert.ok(ipaSample.segment.text_id.toLowerCase().includes("mencair"))
+})
+
+
+test("PTI replaces Basis Data in new selections only", () => {
+  assert.deepEqual(LEARNING_CONTEXT_OPTIONS.map(({ id }) => id),
+    ["general", "ipa_wujud", "math_bangun_datar", "pti_basic"])
+  assert.equal(getLearningContextMeta("db_basic").shortLabel, "Basis Data")
+  assert.equal(getLearningContextMeta("pti_basic").shortLabel, "PTI")
+})
+
+test("unreviewed Live lesson examples never claim sign support", () => {
+  for (const id of ["ipa_wujud", "math_bangun_datar", "pti_basic"]) {
+    const { segment } = getPreviewRoomSamples(id)
+    assert.equal(segment.mode, "text_only", id)
+    assert.equal(segment.animation_plan, null, id)
+  }
+})
+
+test("Live and Studio offer all three lessons with ten distinct catalog terms each", () => {
+  const catalog = new URL("../../../assets/catalog/", import.meta.url)
+  const read = (name) => readFileSync(new URL(name, catalog), "utf8")
+  const { contexts } = JSON.parse(read("contexts.json"))
+  const terms = read("glossary.jsonl").trim().split(/\r?\n/).map((line) => JSON.parse(line))
+  const labels = ({ id, label }) => ({ id, label })
+  assert.deepEqual(LEARNING_CONTEXT_OPTIONS.map(labels), contexts.map(labels))
+  for (const { id, hint } of LEARNING_CONTEXT_OPTIONS.slice(1)) {
+    const words = terms.filter((t) => t.context_id === id).map((t) => t.term_id)
+    assert.equal(new Set(words).size, 10)
+    for (const word of words) assert.ok(hint.includes(word), id + " missing " + word)
+  }
 })

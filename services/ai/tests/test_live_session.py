@@ -14,7 +14,7 @@ from stt import local
 from translation.resolver import Clip, Rule
 
 ROOM, USER = UUID(int=1), UUID(int=2)
-CONTEXTS = ("general", "ipa_wujud", "math_bangun_datar", "db_basic")
+CONTEXTS = ("general", "ipa_wujud", "math_bangun_datar", "pti_basic", "db_basic")
 
 
 @pytest.fixture
@@ -63,7 +63,7 @@ def setup(monkeypatch):
                 "test",
                 "approved",
                 "fixture",
-                context_id="db_basic",
+                context_id="pti_basic",
             )
         ],
         manifest={"demo": Clip("clip", 900, "rig", "lib", "test", "approved")},
@@ -109,7 +109,7 @@ def test_context_and_room_guard(setup, context):
             assert not room.connect.call_args.kwargs["options"].auto_subscribe
             result = session.bridge.translate("kata uji")
             assert result.context_id == context
-            assert bool(result.cues) == (context == "db_basic")
+            assert bool(result.cues) == (context == "pti_basic")
             assert not session.set_floor(ROOM, 2, USER)
             assert not session.set_floor(USER, 3, USER)
             assert not session.set_floor(ROOM, 3, UUID(int=99))

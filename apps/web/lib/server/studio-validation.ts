@@ -173,7 +173,7 @@ export function validateStudioUploadInitInput(
         code: "INVALID_INPUT",
         status: 400,
         message:
-          "Konteks belajar tidak valid. Pilih general, ipa_wujud, math_bangun_datar, atau db_basic.",
+          "Konteks belajar tidak valid. Pilih general, ipa_wujud, math_bangun_datar, atau pti_basic.",
       }
     }
     contextId = raw.context_id as LearningContextId

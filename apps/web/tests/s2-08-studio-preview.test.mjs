@@ -131,12 +131,18 @@ test("computeStudioCanRetry follows fail-closed studio-v1.md rules", () => {
 })
 
 test("manifest interval lookup uses half-open [start_ms, end_ms) and isolates 4 FR-13 contexts", () => {
-  const dbManifest = buildPreviewManifestForContext("a1", "db_basic", 30)
+  const ptiManifest = buildPreviewManifestForContext("a1", "pti_basic", 30)
   const ipaManifest = buildPreviewManifestForContext("a2", "ipa_wujud", 30)
 
-  assert.equal(dbManifest.context_id, "db_basic")
+  assert.equal(ptiManifest.context_id, "pti_basic")
+  assert.equal(ptiManifest.glossary_version, "0.2.0")
+  assert.match(ptiManifest.segments[0].text_id, /perangkat keras/i)
+  assert.ok(ptiManifest.segments.every((s) => s.mode === "text_only" && !s.cues.length))
+  const old = buildPreviewManifestForContext("old", "db_basic", 30)
+  assert.equal(old.context_id, "db_basic")
+  assert.match(old.segments[0].text_id, /basis data/i)
   assert.equal(
-    dbManifest.segments.some((s) => s.text_id.toLowerCase().includes("mencair")),
+    ptiManifest.segments.some((s) => s.text_id.toLowerCase().includes("mencair")),
     false
   )
 
@@ -184,20 +190,20 @@ test("preview studio store persists contextId, enforces 1 active job rule, and s
       false
     )
 
-    // Create a db_basic asset while another processing job exists -> enters queued
+    // Create a pti_basic asset while another processing job exists -> enters queued
     failWrites = true
     const created = createStudioPreviewAsset({
-      title: "Praktikum Relasi Basis Data",
-      contextId: "db_basic",
+      title: "Praktikum PTI",
+      contextId: "pti_basic",
       format: "MP4",
       durationSec: 120,
       sizeBytes: 22_000_000,
     })
 
-    assert.equal(created.contextId, "db_basic")
+    assert.equal(created.contextId, "pti_basic")
     assert.equal(created.status, "queued")
     assert.equal(isStudioPreviewStorageDegraded(), true)
-    assert.equal(findStudioPreviewAsset(created.id)?.contextId, "db_basic")
+    assert.equal(findStudioPreviewAsset(created.id)?.contextId, "pti_basic")
 
     advanceStudioPreviewAssetToReady(created.id)
     assert.equal(findStudioPreviewAsset(created.id)?.status, "ready")

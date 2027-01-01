@@ -2,6 +2,7 @@
 
 import Link from "next/link"
 import { AppShell } from "@/components/layout/app-shell"
+import { LEARNING_CONTEXT_OPTIONS } from "@/features/live/contracts"
 
 const LIVE_STATUS_ITEMS = [
   {
@@ -46,10 +47,10 @@ const COMPETITION_SCOPE_ITEMS = [
     label: "Percakapan & kegiatan kelas",
     pill: "70 entri unik",
   },
-  {
-    label: "3 materi (IPA, Matematika, Basis Data)",
-    pill: "30 entri unik",
-  },
+  ...LEARNING_CONTEXT_OPTIONS.filter(({ id }) => id !== "general").map(({ label }) => ({
+    label,
+    pill: "10 istilah",
+  })),
   {
     label: "Abjad (pengejaan terbatas <=5 huruf)",
     pill: "A-Z (26 bentuk)",

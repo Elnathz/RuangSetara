@@ -57,7 +57,7 @@ RuangSetara adalah aplikasi web full-stack yang mengubah ucapan bahasa Indonesia
 
 Guidebook menyebut 6 Januari (hal. 5) vs 10 Januari, 23.59 WIB (hal. 6). Rencana pengguna 10 Januari perlu bukti panitia. Siapkan RC 5 Januari untuk antisipasi tanggal 6; target internal MVP+demo 8 Januari, maksimum 9 Januari. Jadwal resmi mengalahkan rencana internal.
 
-Keputusan revisi 27 Desember: tiga materi tetap, masing-masing 10 entri unik (IPA Perubahan Wujud Benda, Matematika Bangun Datar, Informatika Dasar Basis Data) + 70 umum. Rilis hanya jumlah benar-benar approved; alfabet/angka terpisah. P0 Live, Studio, Minta Ulang, selector konteks, resolver dan hybrid offline library; P1 reverse camera tetap frozen sampai gate P0.
+Keputusan revisi 31 Desember: tiga materi tetap, masing-masing 10 entri unik (IPA Perubahan Wujud Benda, Matematika Bangun Datar, Pengantar Teknologi Informasi (PTI) tentang perangkat keras dan perangkat lunak) + 70 umum. Rilis hanya jumlah benar-benar approved; alfabet/angka terpisah. P0 Live, Studio, Minta Ulang, selector konteks, resolver dan hybrid offline library; P1 reverse camera tetap frozen sampai gate P0.
 
 ### 1.3 Cara menggunakan TDD
 
@@ -84,7 +84,7 @@ Keputusan revisi 27 Desember: tiga materi tetap, masing-masing 10 entri unik (IP
 | FR-09 | Studio menggunakan engine yang sama, hasil dapat diputar ulang, sinkron pada play/pause/seek | 2.4.2, 2.4.5 |
 | FR-10 | Koleksi privat, cari, edit judul/deskripsi, retry tanpa sumber duplikat, hapus | 2.4.3, 2.4.6 |
 | FR-11 | Avatar semi-realistis, satu rig standar, preferensi privat, satu avatar stabil dahulu, karakter kedua jika lulus | 2.5 |
-| FR-13 | Konteks umum/IPA/matematika/basis data pada Live dan Studio, glosarium, alias, resolver approved-only, fallback | 2.5.2a |
+| FR-13 | Konteks umum/IPA/matematika/PTI pada Live dan Studio, glosarium, alias, resolver approved-only, fallback | 2.5.2a |
 | FR-14 | Hybrid offline video + landmark sequence + keyframe image refinement, retarget, QA dan versioned approved library | 2.5.2b |
 | FR-12 | Perlindungan kapasitas, status kegagalan, hak penggunaan, privasi dan operasional minimum | 2.6, 4.1-4.3 |
 
@@ -226,7 +226,7 @@ Semua timestamp database menggunakan timestamptz UTC. Saat tampil gunakan zona A
 
 Profile photo disimpan pada bucket terkontrol. Tidak ada tabel sekolah, kelas, tugas, nilai, disabilitas, atau rekaman percakapan Live. P1 notifikasi tambahan menggunakan notification metadata bila diimplementasikan, bukan informasi percakapan. Sign library dan dataset registry disimpan sebagai manifest versioned di repository/artifact, bukan koleksi video mentah di PostgreSQL. Foreign key current_result_id ditambahkan setelah studio_results dibuat, pointer hanya boleh menunjuk result milik asset yang sama.
 
-**Schema tambahan FR-13.** Tambahkan context_id NOT NULL DEFAULT general pada meetings dan studio_assets, allowlist general / ipa_wujud / math_bangun_datar / db_basic. Isi record lama general pada migrasi. Host hanya dapat mengubah context sebelum start; Studio context immutable setelah enqueue (buat proses baru secara eksplisit jika perlu). Simpan context_id, glossary_version, library_version pada segment/manifest metadata. Topic/deskripsi bebas tetap bukan context_id. Registry file JSON version-controlled (bukan LMS atau RAG); DB hanya menyimpan versi, ID konteks dan hasil. API server memvalidasi enum dan hak akses.
+**Schema tambahan FR-13.** Tambahkan context_id NOT NULL DEFAULT general pada meetings dan studio_assets, pilihan baru general / ipa_wujud / math_bangun_datar / pti_basic. Pertahankan db_basic pada data lama tanpa menafsirkan ulang sebagai PTI. Tolak pembuatan dan peralihan baru ke db_basic. Host hanya dapat mengubah context sebelum start; Studio context immutable setelah enqueue (buat proses baru secara eksplisit jika perlu). Simpan context_id, glossary_version, library_version pada segment/manifest metadata. Topic/deskripsi bebas tetap bukan context_id. Registry file JSON version-controlled (bukan LMS atau RAG); DB hanya menyimpan versi, ID konteks dan hasil. API server memvalidasi enum dan hak akses.
 
 ### 5.3 Index, transaksi dan RLS
 
@@ -398,7 +398,7 @@ Tahap implementasi:
 
 **Konteks P0 dan implementasi saat ini.** Resolver yang ada baru melakukan exact full-phrase match ke satu clip approved dengan review_ref, rig dan library kompatibel. Pertahankan guard ini. Implementasi baru: normalize → tentukan context_id dari metadata → cari alias full phrase dalam paket dan umum → reject ambiguity/negasi jika aturan tidak cocok → periksa semantic review → resolve clip approved → sequence; multi-clip hanya rule tervalidasi (bukan gabung kata otomatis). NLP tidak membuat motion atau mengubah isi ajar. Tidak ada upload pengetahuan wajib maupun LLM/RAG. PDF/PPT extraction P2 hanya menyarankan terminologi, butuh review pengajar dan tidak menambahkan clip.
 
-Contoh: pada db_basic, “primary key” dan “kunci utama” mengarah ke concept db.primary_key; pada general jangan tebak konsep database. “Primary key itu bukan foreign key” tidak boleh menjatuhkan negasi. Jika full phrase belum approved, teks-only. H₂O tetap teks/notasi berdasarkan STT dan aturan teruji. Pada math_bangun_datar, “luas persegi adalah sisi kali sisi” hanya divisualkan jika aturan dan urutan lengkap approved; slide tetap terlihat. Pada IPA, “es mencair” membutuhkan padanan lengkap.
+Pada pti_basic, “peramban” dan “browser” merujuk ke pti.peramban. Pertahankan negasi pada “Monitor bukan perangkat lunak”. Tampilkan teks bila padanan lengkap belum disetujui. H₂O tetap teks/notasi berdasarkan STT dan aturan teruji. Pada math_bangun_datar, “luas persegi adalah sisi kali sisi” hanya divisualkan jika aturan dan urutan lengkap approved; slide tetap terlihat. Pada IPA, “es mencair” membutuhkan padanan lengkap.
 
 Kontrak fungsi: resolve(text_original, context_id, glossary_version, library_version, rig_version) → {subtitle_original, context_id, matched_concept_ids, coverage_mode, unsupported_spans, reason, visual_plan, versions}. Unknown context HTTP 400; alias collision → ambiguous_context; missing approved → missing_approved_clip. Raw subtitle tidak ditimpa. Unit test minimal exact, alias, context collision, negation, unseen terms, missing/mismatched clip, general default, stale version dan timing.
 
@@ -423,7 +423,7 @@ Contoh struktur registry (ilustrasi ID dan review status, bukan klaim isyarat te
 
 Registry menyimpan gloss_id unik, kategori (classroom/topic/alphabet/number), variant, aliases, source_dataset/version/label, clip checksum, license, reviewer_code, tanggal review, outcome dan alasan. Hanya approved masuk manifest rilis. Alias tidak menambah hitungan kosakata. P1 koreksi subtitle hanya re-run segment teks ke resolver dan sequencer, bukan STT.
 
-Registry konteks: contexts.json menyimpan id, label, target_count dan version. glossary.jsonl: concept_id, context_id, category, term_id, aliases[], definition_id, example_utterances[], source_ref, gloss_id nullable, status, semantic_review_ref. Satu konsep unik dihitung sekali walau punya alias. Entry planned/found tidak boleh masuk runtime approved mapping. Contoh kebutuhan db.primary_key: primary key/kunci utama, definisi “atribut unik yang mengidentifikasi baris”, review pending, gloss_id null. Contoh bentuk kontrak; bukan klaim ada isyarat.
+Registry konteks: contexts.json menyimpan id, label, target_count dan version. glossary.jsonl: concept_id, context_id, category, term_id, aliases[], definition_id, example_utterances[], source_ref, gloss_id nullable, status, semantic_review_ref. Satu konsep unik dihitung sekali walau punya alias. Entry planned/found tidak boleh masuk runtime approved mapping. Contoh pti.peramban memiliki alias browser, status planned dan gloss_id null. Contoh bentuk kontrak; bukan klaim ada isyarat.
 
 ### 9.3 Aturan fallback dan timing
 
@@ -465,7 +465,7 @@ Buat assets/catalog/coverage.csv: target_id, context_id, category, term_id, glos
 | Umum kelas | 70 | Sapaan, instruksi, pertanyaan, tanggapan, aktivitas, waktu, komunikasi dan Minta Ulang. |
 | IPA: Perubahan Wujud Benda | 10 | padat, cair, gas, panas, dingin, mencair, membeku, menguap, mengembun, menyublim. |
 | Matematika: Bangun Datar | 10 | persegi, persegi panjang, segitiga, lingkaran, sisi, sudut, luas, keliling, panjang, lebar. |
-| Informatika: Dasar Basis Data | 10 | basis data, tabel, baris, kolom, data, tipe data, kunci utama, kunci asing, relasi, kueri. |
+| PTI: Perangkat Keras dan Perangkat Lunak | 10 | komputer, perangkat keras, monitor, keyboard, mouse, perangkat lunak, sistem operasi, aplikasi, program, peramban. |
 | Total | 100 | 70 umum + 10 + 10 + 10. Abjad A-Z (26) dan angka 0-10 (11) dilaporkan terpisah. |
 
 D1/D2/D3 dipakai untuk audit umum dan motion; D1/D4/D5/D7/D8 untuk referensi bentuk, abjad dan beberapa label umum. D1 menyediakan video dan JPG frame: pasangkan berdasarkan video ID, waktu/frame_index/FPS dan checksum, verifikasi benar klip yang sama. D3 kandidat sequence siap pakai; WBS mencatat enam array kandidat 30×447, mapping dimensi, koordinat dan varian tetap harus dicek. Tidak ada bukti sumber publik tersebut memiliki seluruh 30 istilah khusus. Prioritaskan izin, reviewer dan kebutuhan materi. Jika tidak ditemukan, catat gap dan teks-only. P1 10 kelas terpisah (tidak dihitung dua kali).

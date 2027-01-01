@@ -29,6 +29,11 @@ class ContextRegistry:
     context_ids: frozenset[str]
     target_counts: Mapping[str, int]
 
+    @property
+    def readable_context_ids(self) -> frozenset[str]:
+        """Keep existing rooms and Studio assets readable after retiring Basis Data."""
+        return self.context_ids | {"db_basic"}
+
 
 @dataclass(frozen=True)
 class Rule:

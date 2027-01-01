@@ -188,7 +188,7 @@ test("studio-api covers list, upload init (4 FR-13 contexts + errors), detail, p
   assert.equal(listed.data[0].can_retry, false)
 
   // 2. Upload init across all 4 FR-13 contexts
-  for (const ctx of ["general", "ipa_wujud", "math_bangun_datar", "db_basic"]) {
+  for (const ctx of ["general", "ipa_wujud", "math_bangun_datar", "pti_basic"]) {
     const initRes = await initStudioUpload(
       {
         title: `Materi ${ctx}`,
@@ -494,4 +494,36 @@ test("file-selection-controller ignores slow stale file A (both success and fail
   // Dispose revokes currently active URL (aman-f.mp4)
   controller.dispose()
   assert.ok(revokedUrls.includes(createdUrls[5]))
+})
+
+
+test("read current and historical FR-13 identifiers without relabeling", async () => {
+  const { normalizeStudioContextId } = await import("../features/studio/studio-api.ts")
+  for (const id of ["pti_basic", "db_basic"]) {
+    assert.equal(normalizeStudioContextId(id), id)
+  }
+  assert.equal(normalizeStudioContextId("unknown"), "general")
+})
+
+test("retry aset Basis Data memakai ID asal tanpa mengirim konteks baru", async () => {
+  const id = "550e8400-e29b-41d4-a716-446655440000"
+  const asset = { asset_id: id, context_id: "db_basic", status: "failed", can_retry: true }
+  const fetchImpl = async (url, init) => {
+    if (url === `/api/v1/studio/assets/${id}/retry`) {
+      assert.equal(init.method, "POST")
+      assert.equal(init.body, undefined)
+      asset.status = "queued"
+      asset.can_retry = false
+      return jsonResponse({ data: { asset_id: id, status: asset.status }, request_id: "retry" })
+    }
+    assert.equal(url, `/api/v1/studio/assets/${id}`)
+    return jsonResponse({ data: asset, request_id: "detail" })
+  }
+  const before = await getStudioAssetDetail(id, { fetchImpl })
+  assert.equal(before.data.context_id, "db_basic")
+  const retry = await retryStudioAsset(id, { fetchImpl })
+  assert.equal(retry.ok, true)
+  const after = await getStudioAssetDetail(id, { fetchImpl })
+  assert.equal(after.data.status, "queued")
+  assert.equal(after.data.context_id, "db_basic")
 })

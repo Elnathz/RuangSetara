@@ -4,13 +4,13 @@ export type LearningContextId =
   | "general"
   | "ipa_wujud"
   | "math_bangun_datar"
-  | "db_basic"
+  | "pti_basic"
 
 export const ALLOWED_CONTEXT_IDS: ReadonlySet<LearningContextId> = new Set([
   "general",
   "ipa_wujud",
   "math_bangun_datar",
-  "db_basic",
+  "pti_basic",
 ])
 
 export interface CreateMeetingInput {
@@ -145,7 +145,7 @@ export function validateCreateMeetingInput(
       return {
         ok: false,
         message:
-          "Konteks belajar tidak valid. Pilih general, ipa_wujud, math_bangun_datar, atau db_basic.",
+          "Konteks belajar tidak valid. Pilih general, ipa_wujud, math_bangun_datar, atau pti_basic.",
       }
     }
     contextId = raw.context_id as LearningContextId
@@ -231,7 +231,7 @@ export function validatePatchMeetingInput(
       return {
         ok: false,
         message:
-          "Konteks belajar tidak valid. Pilih general, ipa_wujud, math_bangun_datar, atau db_basic.",
+          "Konteks belajar tidak valid. Pilih general, ipa_wujud, math_bangun_datar, atau pti_basic.",
       }
     }
     patch.context_id = raw.context_id as LearningContextId

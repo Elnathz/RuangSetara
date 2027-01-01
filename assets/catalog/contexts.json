@@ -1,5 +1,5 @@
 {
-  "version": "0.1.0",
+  "version": "0.2.0",
   "default_context_id": "general",
   "contexts": [
     {
@@ -18,8 +18,8 @@
       "target_count": 10
     },
     {
-      "id": "db_basic",
-      "label": "Informatika: Dasar Basis Data",
+      "id": "pti_basic",
+      "label": "PTI: Perangkat Keras dan Perangkat Lunak",
       "target_count": 10
     }
   ]
