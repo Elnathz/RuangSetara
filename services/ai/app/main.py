@@ -1,5 +1,7 @@
 from fastapi import FastAPI
 
+from studio.upload import router as studio_upload_router
+
 app = FastAPI(
     title="RuangSetara AI",
     version="0.1.0",
@@ -7,6 +9,7 @@ app = FastAPI(
     redoc_url=None,
     openapi_url=None,
 )
+app.include_router(studio_upload_router)
 
 
 @app.get("/healthz")

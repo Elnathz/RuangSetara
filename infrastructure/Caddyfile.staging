@@ -1,9 +1,17 @@
 {$APP_DOMAIN} {
     @protected {
-        not path /api/v1/webhooks/livekit /api/v1/webhooks/livekit/*
+        not path /api/v1/webhooks/livekit /api/v1/webhooks/livekit/* /uploads/*
     }
     basic_auth @protected {
         {$STAGING_USER} {$STAGING_PASSWORD_HASH}
     }
-    reverse_proxy web:3000
+    handle /uploads/* {
+        request_body {
+            max_size 155MB
+        }
+        reverse_proxy ai:8000
+    }
+    handle {
+        reverse_proxy web:3000
+    }
 }
