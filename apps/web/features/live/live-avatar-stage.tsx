@@ -54,9 +54,9 @@ const TURN_TONE_CLASSES: Record<
   LiveAvatarPresentation["turnIndicator"]["tone"],
   string
 > = {
-  waiting: "bg-[#31293f] text-[#e6deed]",
+  waiting: "bg-[#1b1822] text-[#e6deed]",
   processing: "bg-[#1e3a5f] text-[#dbeafe]",
-  ready: "bg-[#14532d] text-[#dcfce7]",
+  ready: "bg-[#dcfce7] text-[#15803d]",
   warning: "bg-[#4a3b14] text-[#fef3c7]",
   error: "bg-[#4c1d28] text-[#fee2e2]",
 }
@@ -119,11 +119,11 @@ export function LiveAvatarStage({
       data-testid="live-avatar-stage"
       data-vrm-model={spec.filename}
       className={[
-        "flex min-w-0 flex-col gap-2.5 rounded-[20px] border border-[#322b40] bg-[#262130] p-3 lg:min-h-0 lg:overflow-hidden",
+        "flex min-w-0 flex-col gap-3.5 rounded-[20px] bg-[#262130] p-[18px] shadow-[0_12px_32px_-4px_rgba(36,18,54,0.06),0_2px_6px_0_rgba(36,18,54,0.04)] lg:min-h-0 lg:overflow-hidden",
         enabled ? "" : "hidden",
       ].join(" ")}
     >
-      {/* Top status badge & Issue #33 turn indicator */}
+      {/* Top status badge & Issue #33 turn indicator (Figma 497:1060) */}
       <div className="flex shrink-0 flex-wrap items-center justify-between gap-2">
         <StatusBadge
           tone={presentation.badgeTone}
@@ -131,7 +131,7 @@ export function LiveAvatarStage({
         />
         <span
           className={[
-            "inline-flex max-w-full items-center truncate rounded-full px-2.5 py-0.5 text-[10px] font-semibold",
+            "inline-flex max-w-full items-center truncate rounded-full px-2.5 py-1 text-[10px] font-semibold",
             TURN_TONE_CLASSES[presentation.turnIndicator.tone],
           ].join(" ")}
           title={presentation.turnIndicator.helper}
@@ -140,8 +140,8 @@ export function LiveAvatarStage({
         </span>
       </div>
 
-      {/* Real 3D VRM Canvas stage */}
-      <div className="relative flex min-h-[240px] flex-1 flex-col overflow-hidden rounded-[16px] bg-[#f4edf8] lg:min-h-0">
+      {/* Real 3D VRM Canvas stage on Figma dark canvas #1b1822 (Figma 497:1064) */}
+      <div className="relative flex min-h-[240px] flex-1 flex-col overflow-hidden rounded-[16px] bg-[#1b1822] lg:min-h-0">
         {hasMounted3D ? (
           <LazyAvatarCanvas
             avatarId={avatarId}
@@ -168,13 +168,13 @@ export function LiveAvatarStage({
           <div
             role="status"
             aria-live="polite"
-            className="pointer-events-none absolute inset-0 flex flex-col items-center justify-center gap-2 bg-[#f4edf8]/90 p-4 text-center"
+            className="pointer-events-none absolute inset-0 flex flex-col items-center justify-center gap-2 bg-[#1b1822]/90 p-4 text-center"
           >
-            <span className="h-6 w-6 animate-spin rounded-full border-2 border-[#9317a8] border-t-transparent" />
-            <p className="text-xs font-semibold text-[#1e1e24]">
+            <span className="h-6 w-6 animate-spin rounded-full border-2 border-[#f8dcff] border-t-transparent" />
+            <p className="text-xs font-semibold text-white">
               Memuat {spec.label}...
             </p>
-            <p className="max-w-[220px] text-[11px] text-[#52525b]">
+            <p className="max-w-[220px] text-[11px] text-[#d8d0dc]">
               Subtitle Bahasa Indonesia tetap aktif selama avatar 3D disiapkan.
             </p>
           </div>
@@ -209,12 +209,12 @@ export function LiveAvatarStage({
         {presentation.avatarHelperText}
       </p>
 
-      {/* Compact footer row matching Figma 497:1012: Wanita | Pria + Perbesar */}
+      {/* Compact footer row matching Figma 497:1074: Wanita | Pria + Perbesar */}
       <div className="flex shrink-0 items-center justify-between gap-2">
         <div
           role="group"
           aria-label="Pilih karakter avatar BISINDO"
-          className="inline-flex rounded-full bg-[#1b1822] p-0.5"
+          className="inline-flex gap-1 rounded-full bg-[#1b1822] p-1"
         >
           {(
             [
@@ -230,10 +230,10 @@ export function LiveAvatarStage({
                 aria-pressed={selected}
                 onClick={() => onSelectAvatar(opt.id)}
                 className={[
-                  "min-h-11 rounded-full px-3.5 text-[12px] font-bold transition-colors focus-visible:outline focus-visible:outline-[3px] focus-visible:outline-offset-2 focus-visible:outline-[#fdfb95]",
+                  "min-h-10 rounded-full px-3 text-[11px] font-semibold transition-colors focus-visible:outline focus-visible:outline-[3px] focus-visible:outline-offset-2 focus-visible:outline-[#fdfb95]",
                   selected
                     ? "bg-[#9312aa] text-white"
-                    : "text-[#d8d0dc] hover:text-white",
+                    : "text-[#b8b0c4] hover:text-white",
                 ].join(" ")}
               >
                 {opt.label}
@@ -247,10 +247,10 @@ export function LiveAvatarStage({
           aria-pressed={avatarSize === "large"}
           onClick={onToggleAvatarSize}
           className={[
-            "inline-flex min-h-11 items-center gap-1.5 rounded-full px-3 text-[12px] font-semibold transition-colors focus-visible:outline focus-visible:outline-[3px] focus-visible:outline-offset-2 focus-visible:outline-[#fdfb95]",
+            "inline-flex min-h-11 items-center gap-1.5 rounded-full px-3 text-[11px] font-semibold transition-colors focus-visible:outline focus-visible:outline-[3px] focus-visible:outline-offset-2 focus-visible:outline-[#fdfb95]",
             avatarSize === "large"
               ? "bg-[#f8dcff] text-[#6f0d82]"
-              : "bg-[#1b1822] text-[#e6deed] hover:bg-[#332c40]",
+              : "bg-[#1b1822] text-[#f8dcff] hover:bg-[#332c40]",
           ].join(" ")}
         >
           <MaximizeIcon className="h-3.5 w-3.5" />

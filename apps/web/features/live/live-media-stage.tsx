@@ -1,17 +1,46 @@
 "use client"
 
-import { useEffect, useRef } from "react"
+import { useEffect, useRef, useState, useSyncExternalStore } from "react"
 import type { LocalTrack, RemoteTrack } from "livekit-client"
-import { ScreenShareIcon } from "@/components/ui"
+import { HandRaiseIcon, MicOffIcon, ScreenShareIcon } from "@/components/ui"
 import type { LearningContextId, LiveRole } from "./contracts"
+import {
+  getStageGridPageSize,
+  paginateStageTiles,
+  resolveLiveMediaStageLayout,
+  type LiveStageParticipantTile,
+} from "./live-media-stage-layout"
 import type {
   LiveKitConnectionStatus,
   LocalMediaState,
   RemoteMediaParticipant,
 } from "./livekit-room-controller"
-import type { ServerSnapshotParticipant } from "./meetings-api"
+import type {
+  ServerHandRaiseEntry,
+  ServerSnapshotParticipant,
+} from "./meetings-api"
 
 type AttachableTrack = LocalTrack | RemoteTrack
+
+const COMPACT_VIEWPORT_QUERY = "(max-width: 639px)"
+
+function subscribeCompactViewport(onStoreChange: () => void): () => void {
+  if (typeof window === "undefined" || !window.matchMedia) {
+    return () => {}
+  }
+  const mediaQuery = window.matchMedia(COMPACT_VIEWPORT_QUERY)
+  mediaQuery.addEventListener("change", onStoreChange)
+  return () => mediaQuery.removeEventListener("change", onStoreChange)
+}
+
+function getCompactViewportSnapshot(): boolean {
+  if (typeof window === "undefined" || !window.matchMedia) return false
+  return window.matchMedia(COMPACT_VIEWPORT_QUERY).matches
+}
+
+function getServerCompactViewportSnapshot(): boolean {
+  return false
+}
 
 function LiveTrackVideo({
   track,
@@ -55,6 +84,43 @@ function LiveTrackVideo({
   )
 }
 
+function FallbackMediaStreamVideo({
+  stream,
+  mirrored = false,
+  fit = "cover",
+  className = "",
+}: {
+  stream: MediaStream
+  mirrored?: boolean
+  fit?: "cover" | "contain"
+  className?: string
+}) {
+  const videoRef = useRef<HTMLVideoElement | null>(null)
+
+  useEffect(() => {
+    if (videoRef.current) {
+      videoRef.current.srcObject = stream
+    }
+  }, [stream])
+
+  return (
+    <video
+      ref={videoRef}
+      autoPlay
+      playsInline
+      muted
+      className={[
+        "h-full w-full",
+        fit === "contain" ? "bg-black object-contain" : "object-cover",
+        mirrored ? "scale-x-[-1]" : "",
+        className,
+      ]
+        .filter(Boolean)
+        .join(" ")}
+    />
+  )
+}
+
 function LiveTrackAudio({ track }: { track: RemoteTrack }) {
   const audioRef = useRef<HTMLAudioElement | null>(null)
 
@@ -80,6 +146,115 @@ function getInitials(name: string): string {
   return `${parts[0][0]}${parts[1][0]}`.toUpperCase()
 }
 
+function ParticipantTileCard({
+  tile,
+  fallbackLocalCameraStream,
+  compact = false,
+}: {
+  tile: LiveStageParticipantTile
+  fallbackLocalCameraStream: MediaStream | null
+  compact?: boolean
+}) {
+  const hasVideo =
+    Boolean(tile.cameraTrack) ||
+    (tile.useFallbackLocalCamera && Boolean(fallbackLocalCameraStream))
+
+  return (
+    <div
+      data-testid={tile.isSelf ? "live-tile-self" : `live-tile-${tile.identity}`}
+      className={[
+        "relative flex items-center justify-center overflow-hidden bg-[#241e30]",
+        compact
+          ? "h-[84px] w-[140px] shrink-0 rounded-[12px] sm:h-[94px] sm:w-[158px]"
+          : "min-h-[112px] rounded-[16px] sm:min-h-[136px]",
+        tile.isActiveSpeaker
+          ? "ring-2 ring-[#fdfb95]"
+          : "border border-[#332b42]",
+      ].join(" ")}
+    >
+      {tile.cameraTrack ? (
+        <LiveTrackVideo
+          track={tile.cameraTrack}
+          muted={tile.isSelf}
+          mirrored={tile.isSelf}
+          className="absolute inset-0"
+        />
+      ) : tile.useFallbackLocalCamera && fallbackLocalCameraStream ? (
+        <FallbackMediaStreamVideo
+          stream={fallbackLocalCameraStream}
+          mirrored
+          className="absolute inset-0"
+        />
+      ) : (
+        <div className="flex flex-col items-center justify-center gap-1 px-3 pb-7 text-center sm:pb-6">
+          <span
+            aria-hidden="true"
+            className={[
+              "flex items-center justify-center rounded-full font-bold",
+              compact
+                ? "h-9 w-9 text-[12px]"
+                : "h-10 w-10 text-[14px] sm:h-14 sm:w-14 sm:text-[18px]",
+              tile.isSelf || tile.role === "host"
+                ? "bg-[#9312aa] text-white"
+                : "bg-[#3c2d54] text-[#f8dcff]",
+            ].join(" ")}
+          >
+            {getInitials(tile.displayName)}
+          </span>
+          {!compact ? (
+            <span className="hidden text-[11px] font-medium text-[#b8b0c4] sm:inline">
+              Kamera mati
+            </span>
+          ) : null}
+        </div>
+      )}
+
+      {/* Top-right badges: active speaker / raised hand */}
+      {tile.isActiveSpeaker || tile.handRaised ? (
+        <div className="absolute right-2 top-2 z-10 flex items-center gap-1">
+          {tile.isActiveSpeaker ? (
+            <span className="rounded-full bg-[#fdfb95] px-2 py-0.5 text-[10px] font-bold text-[#1e1e24]">
+              Pembicara
+            </span>
+          ) : null}
+          {tile.handRaised ? (
+            <span
+              aria-label={`${tile.displayName} mengangkat tangan`}
+              className="inline-flex h-6 w-6 items-center justify-center rounded-full bg-[#fdfb95] text-[#1e1e24]"
+            >
+              <HandRaiseIcon className="h-3.5 w-3.5" />
+            </span>
+          ) : null}
+        </div>
+      ) : null}
+
+      {/* Bottom-left Google Meet participant pill */}
+      <div
+        className={[
+          "absolute bottom-2 left-2 z-10 inline-flex max-w-[calc(100%-16px)] items-center gap-1.5 rounded-full bg-[#1b1822]/85 px-2.5 py-1 text-white backdrop-blur-sm",
+          compact ? "text-[10px]" : "text-[11px]",
+          hasVideo ? "" : "border border-[#383047]",
+        ].join(" ")}
+      >
+        {tile.micMuted ? (
+          <MicOffIcon
+            aria-label="Mikrofon mati"
+            className="h-3 w-3 shrink-0 text-[#fca5a5]"
+          />
+        ) : (
+          <span
+            aria-hidden="true"
+            className="h-2 w-2 shrink-0 rounded-full bg-[#4ade80]"
+          />
+        )}
+        <span className="truncate font-semibold">
+          {tile.isSelf ? `${tile.displayName} (Anda)` : tile.displayName}
+        </span>
+      </div>
+    </div>
+  )
+}
+
 export interface LiveMediaStageProps {
   isServerMeeting: boolean
   livekitStatus: LiveKitConnectionStatus
@@ -89,17 +264,26 @@ export interface LiveMediaStageProps {
   contextShortLabel: string
   contextHint: string
   role: LiveRole
+  selfUserId: string | null
   displayName: string
   selfMicEnabled: boolean
   selfHandRaised: boolean
   activeSpeakerId: string | null
   botIdentity: string | null
   roster: readonly ServerSnapshotParticipant[]
+  raisedHands: readonly ServerHandRaiseEntry[]
   localMedia: LocalMediaState
   fallbackLocalCameraStream: MediaStream | null
   fallbackLocalScreenStream: MediaStream | null
   remoteParticipants: readonly RemoteMediaParticipant[]
   previewCaptionHint: string | null
+}
+
+function getParticipantGridColsClass(visibleCount: number): string {
+  if (visibleCount <= 1) return "grid-cols-1"
+  if (visibleCount === 2) return "grid-cols-1 sm:grid-cols-2"
+  if (visibleCount <= 4) return "grid-cols-2"
+  return "grid-cols-2 sm:grid-cols-3"
 }
 
 export function LiveMediaStage({
@@ -111,198 +295,220 @@ export function LiveMediaStage({
   contextShortLabel,
   contextHint,
   role,
+  selfUserId,
   displayName,
   selfMicEnabled,
   selfHandRaised,
   activeSpeakerId,
   botIdentity,
   roster,
+  raisedHands,
   localMedia,
   fallbackLocalCameraStream,
   fallbackLocalScreenStream,
   remoteParticipants,
   previewCaptionHint,
 }: LiveMediaStageProps) {
-  const fallbackLocalVideoRef = useRef<HTMLVideoElement | null>(null)
-  const fallbackScreenVideoRef = useRef<HTMLVideoElement | null>(null)
+  const isCompactViewport = useSyncExternalStore(
+    subscribeCompactViewport,
+    getCompactViewportSnapshot,
+    getServerCompactViewportSnapshot
+  )
+  const [gridPageIndex, setGridPageIndex] = useState(0)
 
-  useEffect(() => {
-    if (fallbackLocalVideoRef.current) {
-      fallbackLocalVideoRef.current.srcObject = fallbackLocalCameraStream
-    }
-  }, [fallbackLocalCameraStream])
-
-  useEffect(() => {
-    if (fallbackScreenVideoRef.current) {
-      fallbackScreenVideoRef.current.srcObject = fallbackLocalScreenStream
-    }
-  }, [fallbackLocalScreenStream])
-
-  const humanRemotes = remoteParticipants.filter((p) => {
-    if (
-      botIdentity &&
-      p.identity.toLowerCase() === botIdentity.trim().toLowerCase()
-    ) {
-      return false
-    }
-    return !p.identity.toLowerCase().startsWith("rs-bot-")
+  const layout = resolveLiveMediaStageLayout({
+    selfUserId,
+    displayName,
+    role,
+    selfMicEnabled,
+    selfHandRaised,
+    activeSpeakerId,
+    botIdentity,
+    roster,
+    raisedHands,
+    localMedia,
+    hasFallbackLocalCamera: Boolean(fallbackLocalCameraStream),
+    hasFallbackLocalScreen: Boolean(fallbackLocalScreenStream),
+    remoteParticipants,
   })
 
-  const resolveDisplayName = (identity: string, fallbackName: string) => {
-    const member = roster.find(
-      (entry) => entry.id.toLowerCase() === identity.toLowerCase()
-    )
-    return member?.display_name ?? fallbackName
-  }
+  const pageSize = getStageGridPageSize(isCompactViewport)
+  const paginated = paginateStageTiles(layout.tiles, gridPageIndex, pageSize)
 
-  const remoteScreenOwner = humanRemotes.find((p) => Boolean(p.screenTrack))
-  const hasLocalLiveKitScreen = Boolean(localMedia.screenTrack)
-  const hasLocalFallbackScreen =
-    !hasLocalLiveKitScreen && Boolean(fallbackLocalScreenStream)
-  const hasLocalLiveKitCamera = Boolean(
-    localMedia.cameraEnabled && localMedia.cameraTrack
-  )
-  const hasLocalFallbackCamera =
-    !hasLocalLiveKitCamera && Boolean(fallbackLocalCameraStream)
-  const remoteCameras = humanRemotes.filter((p) => Boolean(p.cameraTrack))
-
-  const hasAnyLiveVideo = Boolean(
-    remoteScreenOwner ||
-      hasLocalLiveKitScreen ||
-      hasLocalFallbackScreen ||
-      remoteCameras.length > 0 ||
-      hasLocalLiveKitCamera ||
-      hasLocalFallbackCamera
-  )
+  const stageHeightClass =
+    layout.mode === "participant_grid"
+      ? "min-h-[280px] max-h-[48dvh] lg:min-h-0 lg:max-h-none lg:flex-1"
+      : layout.mode === "empty_slide"
+        ? "min-h-[260px] lg:min-h-0 lg:flex-1"
+        : "aspect-video lg:aspect-auto lg:min-h-0 lg:flex-1"
 
   return (
     <section
       aria-label="Area materi dan pembicara"
-      className="relative flex aspect-video w-full flex-col overflow-hidden rounded-[20px] border border-[#2e283b] bg-[#14111a] lg:aspect-auto lg:min-h-0 lg:flex-1"
+      data-stage-mode={layout.mode}
+      className={[
+        "relative flex w-full flex-col overflow-hidden rounded-[20px] bg-[#14111a] shadow-[0_8px_18px_-3px_rgba(36,18,54,0.05),0_2px_4px_0_rgba(36,18,54,0.03)]",
+        stageHeightClass,
+      ].join(" ")}
     >
       {/* Hidden audio tracks for all connected remote human participants */}
-      {humanRemotes.map((remote) =>
+      {layout.humanRemotes.map((remote) =>
         remote.audioTrack ? (
-          <LiveTrackAudio key={`aud-${remote.identity}`} track={remote.audioTrack} />
+          <LiveTrackAudio
+            key={`aud-${remote.identity}`}
+            track={remote.audioTrack}
+          />
         ) : null
       )}
 
-      {remoteScreenOwner && remoteScreenOwner.screenTrack ? (
-        <>
-          <LiveTrackVideo
-            track={remoteScreenOwner.screenTrack}
-            fit="contain"
-            className="absolute inset-0"
-          />
-          <div className="absolute left-3.5 top-3.5 z-10 inline-flex items-center gap-2 rounded-full bg-[#1b1822]/90 px-3 py-1.5 text-[12px] font-semibold text-white backdrop-blur-sm">
-            <ScreenShareIcon className="h-3.5 w-3.5 text-[#f8dcff]" />
-            <span>
-              {resolveDisplayName(
-                remoteScreenOwner.identity,
-                remoteScreenOwner.name
-              )}{" "}
-              sedang berbagi layar
-            </span>
-          </div>
-        </>
-      ) : hasLocalLiveKitScreen && localMedia.screenTrack ? (
-        <>
-          <LiveTrackVideo
-            track={localMedia.screenTrack}
-            muted
-            fit="contain"
-            className="absolute inset-0"
-          />
-          <div className="absolute left-3.5 top-3.5 z-10 inline-flex items-center gap-2 rounded-full bg-[#1b1822]/90 px-3 py-1.5 text-[12px] font-semibold text-white backdrop-blur-sm">
-            <ScreenShareIcon className="h-3.5 w-3.5 text-[#f8dcff]" />
-            <span>Anda sedang berbagi layar</span>
-          </div>
-        </>
-      ) : hasLocalFallbackScreen ? (
-        <>
-          <video
-            ref={fallbackScreenVideoRef}
-            autoPlay
-            playsInline
-            muted
-            className="absolute inset-0 h-full w-full bg-black object-contain"
-          />
-          <div className="absolute left-3.5 top-3.5 z-10 inline-flex items-center gap-2 rounded-full bg-[#1b1822]/90 px-3 py-1.5 text-[12px] font-semibold text-white backdrop-blur-sm">
-            <ScreenShareIcon className="h-3.5 w-3.5 text-[#f8dcff]" />
-            <span>Anda sedang berbagi layar</span>
-          </div>
-        </>
-      ) : remoteCameras.length > 0 ? (
-        <div
-          className={[
-            "grid h-full w-full gap-2 p-2.5",
-            remoteCameras.length === 1
-              ? "grid-cols-1"
-              : remoteCameras.length <= 4
-                ? "grid-cols-2"
-                : "grid-cols-3",
-          ].join(" ")}
-        >
-          {remoteCameras.map((remote) => {
-            const label = resolveDisplayName(remote.identity, remote.name)
-            const isSpeaking =
-              Boolean(activeSpeakerId) &&
-              activeSpeakerId?.toLowerCase() === remote.identity.toLowerCase()
-            return (
-              <div
-                key={`cam-${remote.identity}`}
-                className={[
-                  "relative overflow-hidden rounded-[14px] bg-[#1e1928]",
-                  isSpeaking ? "ring-2 ring-[#fdfb95]" : "border border-[#2f283e]",
-                ].join(" ")}
-              >
-                {remote.cameraTrack ? (
-                  <LiveTrackVideo track={remote.cameraTrack} />
-                ) : null}
-                <div className="absolute bottom-2.5 left-2.5 inline-flex max-w-[calc(100%-20px)] items-center gap-2 rounded-full bg-[#1b1822]/85 px-3 py-1 text-[11px] font-semibold text-white backdrop-blur-sm">
-                  <span className="truncate">{label}</span>
-                  {isSpeaking ? (
-                    <span className="shrink-0 rounded-full bg-[#fdfb95] px-1.5 py-0.5 text-[9px] font-bold text-[#1e1e24]">
-                      Pembicara
-                    </span>
-                  ) : null}
-                </div>
-              </div>
-            )
-          })}
+      {layout.mode === "screen_share" ? (
+        <div className="flex h-full min-h-0 w-full flex-col">
+          <div className="relative min-h-0 flex-1 overflow-hidden bg-black">
+            {layout.screenTrack ? (
+              <LiveTrackVideo
+                track={layout.screenTrack}
+                muted={layout.screenIsLocal}
+                fit="contain"
+                className="absolute inset-0"
+              />
+            ) : layout.useFallbackLocalScreen && fallbackLocalScreenStream ? (
+              <FallbackMediaStreamVideo
+                stream={fallbackLocalScreenStream}
+                fit="contain"
+                className="absolute inset-0"
+              />
+            ) : null}
 
-          {hasLocalLiveKitCamera && localMedia.cameraTrack ? (
-            <div className="absolute right-3.5 bottom-3.5 z-10 h-28 w-40 overflow-hidden rounded-[14px] border border-[#4a415d] bg-black shadow-lg sm:h-32 sm:w-48">
-              <LiveTrackVideo track={localMedia.cameraTrack} muted mirrored />
-              <span className="absolute bottom-1.5 left-2 rounded-full bg-[#1b1822]/85 px-2 py-0.5 text-[10px] font-semibold text-white">
-                Anda
-              </span>
+            {layout.screenOwnerLabel ? (
+              <div className="absolute left-3.5 top-3.5 z-10 inline-flex items-center gap-2 rounded-full bg-[#1b1822]/90 px-3 py-1.5 text-[12px] font-semibold text-white backdrop-blur-sm">
+                <ScreenShareIcon className="h-3.5 w-3.5 text-[#f8dcff]" />
+                <span>{layout.screenOwnerLabel}</span>
+              </div>
+            ) : null}
+          </div>
+
+          {layout.showFilmstrip ? (
+            <div
+              aria-label="Deretan kamera peserta"
+              className="flex shrink-0 items-center gap-2 overflow-x-auto border-t border-[#2b2438] bg-[#181421] p-2"
+            >
+              {layout.tiles.map((tile) => (
+                <ParticipantTileCard
+                  key={tile.key}
+                  tile={tile}
+                  fallbackLocalCameraStream={fallbackLocalCameraStream}
+                  compact
+                />
+              ))}
             </div>
           ) : null}
         </div>
-      ) : hasLocalLiveKitCamera && localMedia.cameraTrack ? (
-        <LiveTrackVideo
-          track={localMedia.cameraTrack}
-          muted
-          mirrored
-          className="absolute inset-0"
-        />
-      ) : hasLocalFallbackCamera ? (
-        <video
-          ref={fallbackLocalVideoRef}
-          autoPlay
-          playsInline
-          muted
-          className="absolute inset-0 h-full w-full scale-x-[-1] object-cover"
-        />
+      ) : layout.mode === "participant_grid" ? (
+        <div className="flex h-full min-h-0 w-full flex-col">
+          <div
+            aria-label="Grid peserta ruang pertemuan"
+            className="min-h-0 flex-1 overflow-y-auto p-2.5 sm:p-3"
+          >
+            <div
+              className={[
+                "grid h-full min-h-full w-full auto-rows-fr gap-2 sm:gap-2.5",
+                getParticipantGridColsClass(paginated.visibleTiles.length),
+              ].join(" ")}
+            >
+              {paginated.visibleTiles.map((tile) => (
+                <ParticipantTileCard
+                  key={tile.key}
+                  tile={tile}
+                  fallbackLocalCameraStream={fallbackLocalCameraStream}
+                />
+              ))}
+            </div>
+          </div>
+
+          {paginated.totalPages > 1 ? (
+            <nav
+              aria-label="Navigasi halaman peserta"
+              data-testid="live-grid-pagination"
+              className="flex shrink-0 items-center justify-between gap-2 border-t border-[#2b2438] bg-[#181421] px-3 py-2"
+            >
+              <button
+                type="button"
+                disabled={!paginated.hasPrev}
+                aria-label="Halaman peserta sebelumnya"
+                onClick={() =>
+                  setGridPageIndex(Math.max(0, paginated.pageIndex - 1))
+                }
+                className="inline-flex min-h-11 items-center rounded-full bg-[#262130] px-3.5 text-[11px] font-semibold text-white transition-colors hover:bg-[#352e42] focus-visible:outline focus-visible:outline-[3px] focus-visible:outline-offset-2 focus-visible:outline-[#fdfb95] disabled:cursor-not-allowed disabled:opacity-45"
+              >
+                Sebelumnya
+              </button>
+
+              <p
+                aria-live="polite"
+                className="text-center text-[11px] font-semibold text-[#e6deed]"
+              >
+                Hal {paginated.pageIndex + 1}/{paginated.totalPages} · Peserta{" "}
+                {paginated.rangeStart}-{paginated.rangeEnd} dari{" "}
+                {paginated.totalTiles}
+              </p>
+
+              <button
+                type="button"
+                disabled={!paginated.hasNext}
+                aria-label="Halaman peserta berikutnya"
+                onClick={() =>
+                  setGridPageIndex(
+                    Math.min(paginated.totalPages - 1, paginated.pageIndex + 1)
+                  )
+                }
+                className="inline-flex min-h-11 items-center rounded-full bg-[#9312aa] px-3.5 text-[11px] font-semibold text-white transition-colors hover:bg-[#7b0f8f] focus-visible:outline focus-visible:outline-[3px] focus-visible:outline-offset-2 focus-visible:outline-[#fdfb95] disabled:cursor-not-allowed disabled:opacity-45"
+              >
+                Berikutnya
+              </button>
+            </nav>
+          ) : null}
+        </div>
+      ) : layout.mode === "solo_camera" ? (
+        <div className="relative h-full w-full">
+          {localMedia.cameraEnabled && localMedia.cameraTrack ? (
+            <LiveTrackVideo
+              track={localMedia.cameraTrack}
+              muted
+              mirrored
+              className="absolute inset-0"
+            />
+          ) : fallbackLocalCameraStream ? (
+            <FallbackMediaStreamVideo
+              stream={fallbackLocalCameraStream}
+              mirrored
+              className="absolute inset-0"
+            />
+          ) : null}
+
+          <div className="absolute bottom-3.5 left-3.5 z-10 inline-flex max-w-[calc(100%-28px)] items-center gap-2.5 rounded-full border border-[#3d354d] bg-[#1b1822]/90 py-1.5 pl-2 pr-4 text-white shadow-lg backdrop-blur-sm">
+            <span
+              aria-hidden="true"
+              className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-[#9312aa] text-[11px] font-bold text-white"
+            >
+              {getInitials(displayName)}
+            </span>
+            <span className="truncate text-[12px] font-semibold text-white">
+              {displayName}
+            </span>
+            <span className="shrink-0 text-[11px] text-[#d8d0dc]">
+              · {selfMicEnabled ? "Mikrofon aktif" : "Mikrofon mati"}
+              {selfHandRaised ? " · Angkat tangan" : ""}
+            </span>
+          </div>
+        </div>
       ) : (
-        /* Clean context & room stage when no video/screen track is currently active */
-        <div className="flex h-full w-full flex-col justify-between bg-white p-5 text-[#1e1e24] sm:p-7">
+        /* Clean context & room stage matching Figma 497:1032 when alone with no video/screen track active */
+        <div className="flex h-full w-full flex-col justify-between bg-white px-6 pt-6 pb-5 text-[#1e1e24] sm:px-9 sm:pt-7 sm:pb-6">
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <span className="rounded-full bg-[#f4f1f8] px-3 py-1 text-[11px] font-semibold text-[#52525b]">
+            <span className="rounded-full bg-[#f7f7fa] px-3 py-1 text-[11px] font-semibold text-[#5c5c66]">
               {isServerMeeting
                 ? livekitStatus === "connected"
-                  ? "Ruang LiveKit aktif · Kamera & berbagi layar belum dinyalakan"
+                  ? "Ruang LiveKit aktif · Menunggu peserta atau kamera dinyalakan"
                   : livekitStatus === "connecting" ||
                       livekitStatus === "reconnecting"
                     ? "Menyambungkan ke server media LiveKit..."
@@ -314,89 +520,74 @@ export function LiveMediaStage({
             </span>
           </div>
 
-          <div className="my-auto space-y-4 py-3">
-            <div className="space-y-1.5">
-              <h2 className="font-display text-[22px] font-bold leading-[1.2] tracking-[-0.02em] text-[#1e1e24] sm:text-[30px]">
+          <div className="my-auto space-y-[18px] py-3">
+            <div className="space-y-2">
+              <h2 className="font-display text-[24px] font-extrabold leading-[1.15] tracking-[-0.02em] text-[#1e1e24] sm:text-[34px]">
                 {meetingTitle}
               </h2>
-              <p className="max-w-xl text-[13px] leading-relaxed text-[#6b6b76] sm:text-[14px]">
+              <p className="max-w-2xl text-[14px] leading-relaxed text-[#5c5c66] sm:text-[16px]">
                 {contextHint}
               </p>
             </div>
 
             {contextId === "ipa_wujud" ? (
-              <div className="flex flex-wrap items-center gap-2.5 pt-1 text-[13px] font-bold">
-                <span className="rounded-[12px] bg-[#f8dcff] px-5 py-2.5 text-[#6f0d82]">
+              <div className="flex flex-wrap items-center gap-3 pt-0.5 sm:gap-4">
+                <span className="rounded-[16px] bg-[#f8dcff] px-6 py-3.5 text-[16px] font-bold text-[#6f0d82] sm:px-7 sm:py-[18px] sm:text-[18px]">
                   Padat
                 </span>
-                <span aria-hidden="true" className="text-[#6b6b76]">
+                <span
+                  aria-hidden="true"
+                  className="text-[20px] font-bold text-[#5c5c66] sm:text-[22px]"
+                >
                   →
                 </span>
-                <span className="rounded-[12px] bg-[#fdfb95] px-5 py-2.5 text-[#4a4300]">
+                <span className="rounded-[16px] bg-[#fdfb95] px-6 py-3.5 text-[16px] font-bold text-[#4a4300] sm:px-7 sm:py-[18px] sm:text-[18px]">
                   Cair
                 </span>
-                <span aria-hidden="true" className="text-[#6b6b76]">
+                <span
+                  aria-hidden="true"
+                  className="text-[20px] font-bold text-[#5c5c66] sm:text-[22px]"
+                >
                   →
                 </span>
-                <span className="rounded-[12px] bg-[#dbeafe] px-5 py-2.5 text-[#1d4ed8]">
+                <span className="rounded-[16px] bg-[#dbeafe] px-6 py-3.5 text-[16px] font-bold text-[#1d4ed8] sm:px-7 sm:py-[18px] sm:text-[18px]">
                   Gas
                 </span>
               </div>
             ) : null}
 
             {previewCaptionHint ? (
-              <p className="text-[13px] font-semibold text-[#6f0d82]">
+              <p className="text-[14px] font-semibold text-[#6f0d82] sm:text-[15px]">
                 {previewCaptionHint}
               </p>
             ) : (
-              <p className="text-[13px] font-medium text-[#52525b]">
-                Konteks materi aktif: {contextShortLabel}.{" "}
-                {humanRemotes.length > 0
-                  ? `${humanRemotes.length} peserta lain terhubung lewat audio LiveKit.`
-                  : "Nyalakan kamera, mikrofon, atau berbagi layar di bilah kontrol bawah."}
+              <p className="text-[14px] font-semibold text-[#6f0d82] sm:text-[15px]">
+                Konteks materi aktif: {contextShortLabel}. Nyalakan kamera,
+                mikrofon, atau berbagi layar di bilah kontrol bawah.
               </p>
             )}
           </div>
 
           <div className="flex flex-col gap-2.5 sm:flex-row sm:items-center sm:justify-between">
-            <div className="inline-flex w-fit items-center gap-2.5 rounded-full bg-[#1b1822] py-1.5 pl-2 pr-4 text-white">
+            <div className="inline-flex w-fit items-center gap-3 rounded-full bg-[#1b1822] py-2 pl-3 pr-3.5 text-white">
               <span
                 aria-hidden="true"
-                className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-[#9312aa] text-[11px] font-bold text-white"
+                className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-[#9312aa] text-[10px] font-bold text-white"
               >
                 {getInitials(displayName)}
               </span>
               <span className="truncate text-[12px] font-semibold">
                 {displayName} ·{" "}
-                {role === "host" ? "Host" : "Peserta"}
+                {role === "host" ? "Host / Pembicara" : "Peserta"}
                 {selfMicEnabled ? " · Mikrofon aktif" : " · Mikrofon mati"}
               </span>
             </div>
-            <span className="text-[11px] text-[#6b6b76]">
+            <span className="text-[11px] font-medium text-[#5c5c66]">
               Aktifkan kamera atau Bagikan layar di bilah bawah
             </span>
           </div>
         </div>
       )}
-
-      {/* Floating Google Meet speaker pill on bottom-left when live video/screen is active */}
-      {hasAnyLiveVideo ? (
-        <div className="absolute bottom-3.5 left-3.5 z-10 inline-flex max-w-[calc(100%-28px)] items-center gap-2.5 rounded-full border border-[#3d354d] bg-[#1b1822]/90 py-1.5 pl-2 pr-4 text-white shadow-lg backdrop-blur-sm">
-          <span
-            aria-hidden="true"
-            className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-[#9312aa] text-[11px] font-bold text-white"
-          >
-            {getInitials(displayName)}
-          </span>
-          <span className="truncate text-[12px] font-semibold text-white">
-            {displayName}
-          </span>
-          <span className="shrink-0 text-[11px] text-[#d8d0dc]">
-            · {selfMicEnabled ? "Mikrofon aktif" : "Mikrofon mati"}
-            {selfHandRaised ? " · Angkat tangan" : ""}
-          </span>
-        </div>
-      ) : null}
     </section>
   )
 }

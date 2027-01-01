@@ -49,6 +49,7 @@ import {
   refreshAccountSession,
   subscribeAccountSession,
 } from "@/features/auth/account-session"
+import type { RemoteTrack } from "livekit-client"
 import type { SequenceCueChangeEvent } from "@/features/avatar/vrm-engine"
 import {
   CHAT_RATE_LIMIT_COUNT,
@@ -157,6 +158,64 @@ function formatNowTime(): string {
   const hh = String(now.getHours()).padStart(2, "0")
   const mm = String(now.getMinutes()).padStart(2, "0")
   return `${hh}.${mm}`
+}
+
+function formatElapsedClock(totalSeconds: number): string {
+  const safe = Math.max(0, Math.floor(totalSeconds))
+  const hours = Math.floor(safe / 3600)
+  const mins = Math.floor((safe % 3600) / 60)
+  const secs = safe % 60
+  return [hours, mins, secs].map((v) => String(v).padStart(2, "0")).join(":")
+}
+
+function createPreviewSimulatedCameraTrack(
+  label: string,
+  accentHex: string
+): { track: RemoteTrack; stop: () => void } | null {
+  if (typeof document === "undefined") return null
+  const canvas = document.createElement("canvas")
+  canvas.width = 320
+  canvas.height = 180
+  const ctx = canvas.getContext("2d")
+  if (!ctx || typeof canvas.captureStream !== "function") return null
+
+  ctx.fillStyle = "#1f192b"
+  ctx.fillRect(0, 0, canvas.width, canvas.height)
+  ctx.fillStyle = accentHex
+  ctx.beginPath()
+  ctx.arc(160, 74, 34, 0, Math.PI * 2)
+  ctx.fill()
+  ctx.fillStyle = "#ffffff"
+  ctx.font = "bold 20px sans-serif"
+  ctx.textAlign = "center"
+  ctx.textBaseline = "middle"
+  ctx.fillText(label.slice(0, 2).toUpperCase(), 160, 74)
+  ctx.font = "600 13px sans-serif"
+  ctx.fillStyle = "#e6deed"
+  ctx.fillText(`Kamera pratinjau: ${label}`, 160, 134)
+
+  const stream = canvas.captureStream(1)
+  const track = {
+    attach(el: HTMLMediaElement) {
+      el.srcObject = stream
+      return el
+    },
+    detach(el?: HTMLMediaElement) {
+      if (el && el.srcObject === stream) {
+        el.srcObject = null
+      }
+      return []
+    },
+  } as unknown as RemoteTrack
+
+  return {
+    track,
+    stop: () => {
+      for (const mediaTrack of stream.getTracks()) {
+        mediaTrack.stop()
+      }
+    },
+  }
 }
 
 const EMPTY_LIVE_CLIP_SNAPSHOT: StudioClipCacheSnapshot = {
@@ -378,6 +437,8 @@ export function LiveRoomView({
   )
   const [repeatCooldownUntilMs, setRepeatCooldownUntilMs] = useState(0)
   const [cooldownNowMs, setCooldownNowMs] = useState(0)
+  const [elapsedSeconds, setElapsedSeconds] = useState<number | null>(null)
+  const sessionClockStartRef = useRef<number | null>(null)
   const [repeatNotice, setRepeatNotice] = useState<{
     tone: "info" | "success" | "warning" | "error"
     message: string
@@ -399,6 +460,10 @@ export function LiveRoomView({
   )
   const [mobileMoreOpen, setMobileMoreOpen] = useState(false)
   const [qaSimulatorOpen, setQaSimulatorOpen] = useState(false)
+  const [simulateTenPreview, setSimulateTenPreview] = useState(false)
+  const [previewSimulatedRemotes, setPreviewSimulatedRemotes] = useState<
+    readonly RemoteMediaParticipant[]
+  >([])
   const [copiedCode, setCopiedCode] = useState(false)
 
   const [endDialogOpen, setEndDialogOpen] = useState(false)
@@ -743,6 +808,70 @@ export function LiveRoomView({
     const id = window.setInterval(tick, 500)
     return () => window.clearInterval(id)
   }, [repeatCooldownUntilMs])
+
+  useEffect(() => {
+    if (isServerMeeting || !simulateTenPreview) {
+      return
+    }
+    const cleanups: Array<() => void> = []
+    const colors = ["#9312aa", "#2563eb", "#0f766e", "#b45309"]
+    const generated: RemoteMediaParticipant[] = Array.from(
+      { length: 9 },
+      (_, idx) => {
+        const num = idx + 2
+        const name = `Peserta ${String(num).padStart(2, "0")}`
+        const cameraOn = num === 2 || num === 5 || num === 9 || num === 10
+        let cameraTrack: RemoteTrack | null = null
+        if (cameraOn) {
+          const created = createPreviewSimulatedCameraTrack(
+            `P${num}`,
+            colors[idx % colors.length]
+          )
+          if (created) {
+            cameraTrack = created.track
+            cleanups.push(created.stop)
+          }
+        }
+        return {
+          identity: `preview-user-${num}`,
+          name,
+          cameraTrack,
+          audioTrack: null,
+          screenTrack: null,
+          cameraMuted: !cameraOn,
+          micMuted: num % 2 === 1,
+        }
+      }
+    )
+    const frameId = window.requestAnimationFrame(() => {
+      setPreviewSimulatedRemotes(generated)
+    })
+    return () => {
+      window.cancelAnimationFrame(frameId)
+      for (const stop of cleanups) stop()
+      setPreviewSimulatedRemotes([])
+    }
+  }, [isServerMeeting, simulateTenPreview])
+
+  useEffect(() => {
+    if (connectionState !== "connected" || sessionEnded || ejectedMessage) {
+      return
+    }
+    if (sessionClockStartRef.current === null) {
+      sessionClockStartRef.current = Date.now()
+    }
+    const updateElapsed = () => {
+      if (sessionClockStartRef.current === null) return
+      setElapsedSeconds(
+        Math.max(
+          0,
+          Math.floor((Date.now() - sessionClockStartRef.current) / 1000)
+        )
+      )
+    }
+    const id = window.setInterval(updateElapsed, 1000)
+    return () => window.clearInterval(id)
+  }, [connectionState, ejectedMessage, sessionEnded])
 
   const {
     usingLiveKitMedia,
@@ -1796,51 +1925,53 @@ export function LiveRoomView({
   const desktopGridClass =
     avatarEnabled && sidePanelOpen
       ? avatarSize === "large"
-        ? "lg:grid-cols-[minmax(0,1fr)_380px_288px]"
-        : "lg:grid-cols-[minmax(0,1fr)_312px_288px]"
+        ? "lg:grid-cols-[minmax(0,1fr)_396px_276px]"
+        : "lg:grid-cols-[minmax(0,1fr)_332px_276px]"
       : avatarEnabled
         ? avatarSize === "large"
           ? "lg:grid-cols-[minmax(0,1fr)_420px]"
-          : "lg:grid-cols-[minmax(0,1fr)_340px]"
+          : "lg:grid-cols-[minmax(0,1fr)_348px]"
         : sidePanelOpen
-          ? "lg:grid-cols-[minmax(0,1fr)_304px]"
+          ? "lg:grid-cols-[minmax(0,1fr)_292px]"
           : "lg:grid-cols-1"
 
   return (
     <div className="flex min-h-dvh flex-col bg-[#1b1822] text-white lg:h-dvh lg:overflow-hidden">
-      {/* Compact Google Meet + Figma 497:1012 / 547:969 topbar */}
-      <header className="sticky top-0 z-30 shrink-0 border-b border-[#2a2436] bg-[#1b1822]">
-        <div className="mx-auto flex min-h-[58px] w-full max-w-[1600px] flex-wrap items-center justify-between gap-2.5 px-3 py-2 sm:px-5">
-          <div className="flex min-w-0 items-center gap-2.5">
+      {/* Compact Google Meet + Figma 497:1012 topbar */}
+      <header className="sticky top-0 z-30 shrink-0 bg-[#1b1822] shadow-[0_8px_18px_-3px_rgba(36,18,54,0.05),0_2px_4px_0_rgba(36,18,54,0.03)]">
+        <div className="mx-auto flex min-h-[64px] w-full max-w-[1600px] flex-wrap items-center justify-between gap-2.5 px-4 py-2 sm:px-6">
+          <div className="flex min-w-0 items-center gap-3.5">
             <Link
               href="/dashboard"
-              className="inline-flex shrink-0 items-center gap-2 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#f8dcff]"
+              className="inline-flex shrink-0 items-center gap-2.5 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#f8dcff]"
             >
               <Image
                 src="/images/live/icon-logo.svg"
                 alt=""
-                width={26}
-                height={26}
-                className="h-[26px] w-[26px] shrink-0"
+                width={30}
+                height={30}
+                className="h-[30px] w-[30px] shrink-0"
               />
-              <span className="font-display hidden text-[15px] font-bold tracking-[-0.02em] text-white sm:inline">
+              <span className="font-display hidden text-[16px] font-bold tracking-[-0.02em] text-white sm:inline">
                 RuangSetara
               </span>
             </Link>
 
             <span
               aria-hidden="true"
-              className="hidden h-4 w-px bg-[#383148] sm:inline-block"
-            />
+              className="hidden text-[14px] text-[#3e364d] sm:inline"
+            >
+              |
+            </span>
 
-            <h1 className="truncate text-[14px] font-semibold text-white sm:text-[15px]">
+            <h1 className="truncate text-[14px] font-bold text-white sm:text-[15px]">
               {meetingMeta.title}
             </h1>
 
             <button
               type="button"
               onClick={() => void handleCopyCode()}
-              className="inline-flex min-h-7 shrink-0 items-center gap-1.5 rounded-full bg-[#262130] px-2.5 py-0.5 text-[11px] font-semibold text-[#e6deed] transition-colors hover:bg-[#352e42]"
+              className="inline-flex min-h-7 shrink-0 items-center gap-1.5 rounded-full bg-[#262130] px-2.5 py-1 text-[11px] font-semibold text-[#f8dcff] transition-colors hover:bg-[#352e42]"
             >
               <span>{meetingMeta.code}</span>
               <CopyIcon className="h-3 w-3 text-[#f8dcff]" />
@@ -1854,21 +1985,23 @@ export function LiveRoomView({
 
             <span
               title={contextMeta.label}
-              className="hidden shrink-0 items-center rounded-full border border-[#5a3276] bg-[#301e40] px-2.5 py-0.5 text-[11px] font-semibold text-[#f8dcff] xl:inline-flex"
+              className="hidden shrink-0 items-center rounded-full border border-[#5a3276] bg-[#301e40] px-2.5 py-1 text-[11px] font-semibold text-[#f8dcff] xl:inline-flex"
             >
               {contextMeta.shortLabel}
             </span>
           </div>
 
-          <div className="flex flex-wrap items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2.5">
             <span
               className={[
-                "inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-[11px] font-bold",
+                "inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-[11px] font-semibold",
                 connectionState === "connected"
-                  ? "bg-[#f8dcff] text-[#6f0d82]"
+                  ? isServerMeeting
+                    ? "bg-[#fee2e2] text-[#b91c1c]"
+                    : "bg-[#f8dcff] text-[#6f0d82]"
                   : connectionState === "reconnecting"
                     ? "bg-[#fef3c7] text-[#92400e]"
-                    : "bg-[#fee2e2] text-[#991b1b]",
+                    : "bg-[#fee2e2] text-[#b91c1c]",
               ].join(" ")}
             >
               <span
@@ -1876,27 +2009,33 @@ export function LiveRoomView({
                 className={[
                   "h-2 w-2 rounded-full",
                   connectionState === "connected"
-                    ? "bg-[#9312aa]"
+                    ? isServerMeeting
+                      ? "bg-[#b91c1c]"
+                      : "bg-[#9312aa]"
                     : connectionState === "reconnecting"
                       ? "bg-[#d97706]"
-                      : "bg-[#991b1b]",
+                      : "bg-[#b91c1c]",
                 ].join(" ")}
               />
               <span>
                 {!isServerMeeting
                   ? connectionState === "connected"
-                    ? "Pratinjau lokal"
+                    ? elapsedSeconds !== null
+                      ? `Pratinjau lokal · ${formatElapsedClock(elapsedSeconds)}`
+                      : "Pratinjau lokal"
                     : connectionState === "reconnecting"
                       ? "Menyambung..."
                       : "Terputus"
                   : livekitStatus === "connected"
-                    ? "LiveKit terhubung"
+                    ? elapsedSeconds !== null
+                      ? `Langsung · ${formatElapsedClock(elapsedSeconds)}`
+                      : "Langsung"
                     : livekitStatus === "connecting" ||
                         livekitStatus === "reconnecting"
-                      ? "Menyambung LiveKit..."
+                      ? "Menyambung..."
                       : livekitStatus === "error"
-                        ? "LiveKit terganggu"
-                        : "Menunggu LiveKit"}
+                        ? "Koneksi terganggu"
+                        : "Menunggu koneksi"}
               </span>
             </span>
 
@@ -1910,7 +2049,7 @@ export function LiveRoomView({
                 setSidePanelOpen(true)
                 setActiveTab("participants")
               }}
-              className="inline-flex min-h-8 items-center gap-1.5 rounded-full bg-[#262130] px-3 py-1 text-[12px] font-semibold text-[#e6deed] transition-colors hover:bg-[#352e42]"
+              className="inline-flex min-h-8 items-center gap-1.5 rounded-full bg-[#262130] px-2.5 py-1 text-[11px] font-semibold text-white transition-colors hover:bg-[#352e42]"
             >
               <UsersIcon className="h-3.5 w-3.5 text-[#c7bdd2]" />
               <span>
@@ -1924,14 +2063,16 @@ export function LiveRoomView({
               ) : null}
             </button>
 
-            <button
-              type="button"
-              onClick={() => setQaSimulatorOpen((prev) => !prev)}
-              aria-expanded={qaSimulatorOpen}
-              className="min-h-8 rounded-full border border-[#3c344c] bg-[#262130] px-3 text-[11px] font-semibold text-[#e6deed] transition-colors hover:bg-[#352e42]"
-            >
-              Uji kondisi
-            </button>
+            {!isServerMeeting ? (
+              <button
+                type="button"
+                onClick={() => setQaSimulatorOpen((prev) => !prev)}
+                aria-expanded={qaSimulatorOpen}
+                className="min-h-8 rounded-full border border-[#3c344c] bg-[#262130] px-3 text-[11px] font-semibold text-[#e6deed] transition-colors hover:bg-[#352e42]"
+              >
+                Uji kondisi
+              </button>
+            ) : null}
           </div>
         </div>
 
@@ -1954,6 +2095,23 @@ export function LiveRoomView({
                     className="min-h-8 rounded-full bg-[#f8dcff] px-3 text-[11px] font-semibold text-[#6f0d82] hover:bg-[#f2c6ff]"
                   >
                     Ganti ke {role === "host" ? "Peserta" : "Host"}
+                  </button>
+                ) : null}
+                {!isServerMeeting ? (
+                  <button
+                    type="button"
+                    aria-pressed={simulateTenPreview}
+                    onClick={() => setSimulateTenPreview((prev) => !prev)}
+                    className={[
+                      "min-h-8 rounded-full px-3 text-[11px] font-semibold transition-colors",
+                      simulateTenPreview
+                        ? "bg-[#fdfb95] text-[#1e1e24]"
+                        : "border border-[#4a415d] bg-[#1b1822] text-white hover:bg-[#31293f]",
+                    ].join(" ")}
+                  >
+                    {simulateTenPreview
+                      ? "Matikan Simulasi 10 Peserta"
+                      : "Simulasi 10 Peserta"}
                   </button>
                 ) : null}
                 <button
@@ -1996,10 +2154,10 @@ export function LiveRoomView({
         ) : null}
       </header>
 
-      {/* Main Viewport-Locked Workspace (zero page scroll on desktop lg+) */}
+      {/* Main Viewport-Locked Workspace (Figma 497:1030) */}
       <main
         id="konten-utama"
-        className="mx-auto flex w-full max-w-[1600px] flex-1 flex-col gap-2.5 px-3 py-2.5 sm:px-4 sm:py-3 lg:min-h-0 lg:overflow-hidden"
+        className="mx-auto flex w-full max-w-[1600px] flex-1 flex-col gap-3 px-3 py-3 sm:px-5 sm:pt-4 sm:pb-3 lg:min-h-0 lg:overflow-hidden"
       >
         {/* Polite status announcement region */}
         <div aria-live="polite" aria-atomic="true" className="sr-only">
@@ -2153,10 +2311,10 @@ export function LiveRoomView({
 
         {/* 3-Column Google Meet Grid: Stage + Subtitle | Visual BISINDO | White Side Drawer */}
         <div
-          className={`grid flex-1 gap-3 lg:min-h-0 lg:overflow-hidden ${desktopGridClass}`}
+          className={`grid flex-1 gap-4 lg:min-h-0 lg:overflow-hidden ${desktopGridClass}`}
         >
           {/* Column 1: LiveKit Media Stage + Compact Subtitle Strip */}
-          <div className="flex min-w-0 flex-col gap-2.5 lg:min-h-0 lg:overflow-hidden">
+          <div className="flex min-w-0 flex-col gap-3 lg:min-h-0 lg:overflow-hidden">
             <LiveMediaStage
               isServerMeeting={isServerMeeting}
               livekitStatus={livekitStatus}
@@ -2166,12 +2324,33 @@ export function LiveRoomView({
               contextShortLabel={contextMeta.shortLabel}
               contextHint={contextMeta.hint}
               role={role}
+              selfUserId={selfUserId}
               displayName={displayName}
               selfMicEnabled={effectiveMicEnabled}
               selfHandRaised={selfHandRaised}
-              activeSpeakerId={serverActiveSpeakerId}
+              activeSpeakerId={
+                isServerMeeting
+                  ? serverActiveSpeakerId
+                  : simulateTenPreview
+                    ? "preview-user-2"
+                    : null
+              }
               botIdentity={dcState?.botIdentity ?? null}
               roster={serverRoster}
+              raisedHands={
+                isServerMeeting
+                  ? serverRaisedHands
+                  : simulateTenPreview
+                    ? [
+                        {
+                          user_id: "preview-user-10",
+                          display_name: "Peserta 10",
+                          raised: true,
+                          updated_at: "2027-01-01T03:00:00Z",
+                        },
+                      ]
+                    : []
+              }
               localMedia={localLiveKitMedia}
               fallbackLocalCameraStream={
                 !isServerMeeting && media.cameraEnabled
@@ -2181,7 +2360,13 @@ export function LiveRoomView({
               fallbackLocalScreenStream={
                 !isServerMeeting ? media.screenStream : null
               }
-              remoteParticipants={remoteMediaParticipants}
+              remoteParticipants={
+                isServerMeeting
+                  ? remoteMediaParticipants
+                  : simulateTenPreview
+                    ? previewSimulatedRemotes
+                    : []
+              }
               previewCaptionHint={
                 !isServerMeeting
                   ? translationStatus === "idle"
@@ -2191,25 +2376,25 @@ export function LiveRoomView({
               }
             />
 
-            {/* Compact single-strip Subtitle bar matching Figma 497:1012 */}
+            {/* Compact single-strip Subtitle bar matching Figma 497:1055 */}
             {captionsEnabled ? (
               <section
                 aria-label="Subtitle bahasa Indonesia"
-                className="flex shrink-0 flex-wrap items-center justify-between gap-2.5 rounded-[16px] border border-[#322b40] bg-[#262130] px-4 py-2.5"
+                className="flex shrink-0 flex-wrap items-center justify-between gap-3 rounded-[14px] bg-[#262130] px-5 py-3"
               >
-                <div className="flex min-w-0 flex-1 items-center gap-2.5">
-                  <span className="shrink-0 rounded-full bg-[#fdfb95] px-2.5 py-0.5 text-[11px] font-extrabold text-[#1e1e24]">
+                <div className="flex min-w-0 flex-1 items-center gap-3">
+                  <span className="shrink-0 rounded-full bg-[#fdfb95] px-2.5 py-1 text-[10px] font-bold text-[#1e1e24]">
                     CC
                   </span>
                   <p
                     className={[
                       "min-w-0 flex-1 leading-snug text-white",
                       captionSize === "large"
-                        ? "text-[16px] font-medium sm:text-[18px]"
-                        : "text-[13px] font-medium sm:text-[14px]",
+                        ? "text-[18px] font-semibold sm:text-[20px]"
+                        : "text-[14px] font-semibold sm:text-[16px]",
                     ].join(" ")}
                   >
-                    <span className="font-semibold text-[#f8dcff]">
+                    <span className="text-[#f8dcff]">
                       {livePresentation.subtitleSpeakerName}:
                     </span>{" "}
                     {livePresentation.subtitleText
@@ -2229,7 +2414,7 @@ export function LiveRoomView({
                           captionSize === "normal" ? "large" : "normal",
                       })
                     }
-                    className="min-h-8 rounded-full border border-[#4a415d] bg-[#1b1822] px-2.5 text-[11px] font-semibold text-[#e6deed] hover:bg-[#352e42]"
+                    className="min-h-8 rounded-full bg-[#1b1822] px-3 text-[11px] font-semibold text-[#e6deed] transition-colors hover:bg-[#352e42]"
                   >
                     {captionSize === "large" ? "Teks Besar" : "Teks Normal"}
                   </button>
@@ -2264,17 +2449,17 @@ export function LiveRoomView({
             onSequenceCueChange={handleAvatarSequenceCueChange}
           />
 
-          {/* Column 3: Crisp White Side Drawer (internally scrollable, pinned tabs & input) */}
+          {/* Column 3: Crisp White Side Drawer (Figma 497:1083) */}
           {sidePanelOpen ? (
             <aside
               aria-label="Panel komunikasi ruang pertemuan"
-              className="flex min-w-0 flex-col overflow-hidden rounded-[20px] bg-white text-[#1e1e24] lg:min-h-0"
+              className="flex min-w-0 flex-col overflow-hidden rounded-[20px] bg-white text-[#1e1e24] shadow-[0_12px_32px_-4px_rgba(36,18,54,0.06),0_2px_6px_0_rgba(36,18,54,0.04)] lg:min-h-0"
             >
-              {/* WAI-ARIA pill tablist */}
+              {/* WAI-ARIA pill tablist (Figma 497:1084) */}
               <div
                 role="tablist"
                 aria-label="Tab panel pertemuan"
-                className="grid shrink-0 grid-cols-3 gap-1 border-b border-[#ece7f2] p-2"
+                className="flex shrink-0 items-center gap-1.5 px-4 pt-4 pb-2.5"
               >
                 {(
                   [
@@ -2313,13 +2498,13 @@ export function LiveRoomView({
                       onClick={() => setActiveTab(tab.id)}
                       onKeyDown={(event) => handleTabKeyDown(event, index)}
                       className={[
-                        "min-h-10 rounded-full px-2 text-[12px] font-bold transition-colors",
+                        "min-h-9 flex-1 whitespace-nowrap rounded-full px-2.5 text-[11px] font-semibold transition-colors",
                         selected && tab.id === "repeat"
                           ? "bg-[#fdfb95] text-[#4a4300]"
                           : selected
                             ? "bg-[#f8dcff] text-[#6f0d82]"
                             : isRepeatHighlight
-                              ? "bg-[#fefce8] text-[#4a4300] hover:bg-[#fdfb95]"
+                              ? "bg-[#fdfb95] text-[#4a4300] hover:bg-[#fcf874]"
                               : "bg-[#f7f7fa] text-[#52525b] hover:bg-[#efeaf5] hover:text-[#1e1e24]",
                       ].join(" ")}
                     >
@@ -2329,7 +2514,7 @@ export function LiveRoomView({
                 })}
               </div>
 
-              {/* Tab 1: Diskusi (internally scrollable messages + pinned bottom input) */}
+              {/* Tab 1: Diskusi (Figma 497:1091) */}
               {activeTab === "chat" ? (
                 <div
                   role="tabpanel"
@@ -2337,29 +2522,26 @@ export function LiveRoomView({
                   aria-labelledby="tab-chat"
                   className="flex min-h-0 flex-1 flex-col overflow-hidden"
                 >
-                  <div className="flex-1 space-y-2.5 overflow-y-auto p-3.5">
-                    <ul className="space-y-2">
+                  <div className="flex-1 space-y-2.5 overflow-y-auto px-4 py-1.5">
+                    <ul className="space-y-2.5">
                       {chatMessages.map((msg) => (
                         <li
                           key={msg.id}
-                          className="rounded-[14px] bg-[#f7f7fa] p-3"
+                          className="rounded-[12px] bg-[#f7f7fa] px-3 py-2.5 shadow-[0_8px_18px_-3px_rgba(36,18,54,0.05),0_2px_4px_0_rgba(36,18,54,0.03)]"
                         >
                           <div className="flex items-center justify-between gap-2">
-                            <span
-                              className={[
-                                "text-[12px] font-bold",
-                                msg.senderRole === "host"
-                                  ? "text-[#9312aa]"
-                                  : "text-[#1e1e24]",
-                              ].join(" ")}
-                            >
+                            <span className="text-[11px] font-bold text-[#6f0d82]">
                               {msg.senderName}
+                              {msg.senderRole === "host" &&
+                              !msg.senderName.includes("Host")
+                                ? " (Host)"
+                                : ""}
                             </span>
-                            <span className="text-[11px] text-[#6b6b76]">
+                            <span className="text-[10px] text-[#5c5c66]">
                               {msg.sentAtLabel}
                             </span>
                           </div>
-                          <p className="mt-1 break-words text-[13px] leading-relaxed text-[#33333d]">
+                          <p className="mt-1 break-words text-[12px] leading-[1.4] text-[#1e1e24]">
                             {msg.text}
                           </p>
                         </li>
@@ -2367,16 +2549,16 @@ export function LiveRoomView({
                     </ul>
 
                     {latestPendingRepeat ? (
-                      <div className="space-y-2 rounded-[16px] border border-[#ebe36c] bg-[#fdfb95] p-3.5 text-[#1e1e24]">
+                      <div className="space-y-2 rounded-[14px] bg-[#fdfb95] px-3.5 py-3 text-[#1e1e24] shadow-[0_8px_18px_-3px_rgba(36,18,54,0.05),0_2px_4px_0_rgba(36,18,54,0.03)]">
                         <div className="flex items-center justify-between gap-2">
-                          <span className="text-[12px] font-bold text-[#4a4300]">
+                          <span className="text-[11px] font-bold text-[#1e1e24]">
                             Minta Ulang · {latestPendingRepeat.requesterName}
                           </span>
-                          <span className="rounded-full bg-white px-2 py-0.5 text-[10px] font-bold text-[#4a4300]">
+                          <span className="rounded-full bg-white px-2.5 py-1 text-[9px] font-semibold text-[#4a4300]">
                             Baru
                           </span>
                         </div>
-                        <p className="text-[12px] leading-relaxed text-[#1e1e24]">
+                        <p className="text-[11px] font-medium leading-[1.4] text-[#4a4300]">
                           {latestPendingRepeat.contextText
                             ? `"${latestPendingRepeat.contextText}"`
                             : "Meminta pengulangan penjelasan terbaru."}
@@ -2396,7 +2578,7 @@ export function LiveRoomView({
                                     "acknowledged"
                                   )
                                 }
-                                className="min-h-11 flex-1 cursor-pointer rounded-full bg-white px-3 text-[12px] font-bold text-[#6f0d82] ring-1 ring-[#9312aa]/40 transition-colors hover:bg-[#fdf4ff] disabled:cursor-not-allowed disabled:opacity-60"
+                                className="min-h-10 flex-1 cursor-pointer rounded-full bg-white px-3 text-[11px] font-semibold text-[#6f0d82] transition-colors hover:bg-[#fdf4ff] disabled:cursor-not-allowed disabled:opacity-60"
                               >
                                 Tanggapi
                               </button>
@@ -2413,12 +2595,12 @@ export function LiveRoomView({
                                   "closed"
                                 )
                               }
-                              className="min-h-11 flex-1 cursor-pointer rounded-full bg-[#9312aa] px-3 text-[12px] font-semibold text-white transition-colors hover:bg-[#7b0f8f] disabled:cursor-not-allowed disabled:opacity-60"
+                              className="min-h-10 flex-1 cursor-pointer rounded-full bg-[#9312aa] px-3 text-[11px] font-semibold text-white shadow-[0_2px_4px_rgba(147,18,170,0.08),0_6px_16px_-2px_rgba(147,18,170,0.16)] transition-colors hover:bg-[#7b0f8f] disabled:cursor-not-allowed disabled:opacity-60"
                             >
                               {repeatActionBusyId ===
                               latestPendingRepeat.requestId
                                 ? "Menyimpan..."
-                                : "Tandai Selesai"}
+                                : "Tandai selesai"}
                             </button>
                           </div>
                         ) : null}
@@ -2429,12 +2611,12 @@ export function LiveRoomView({
                   <form
                     onSubmit={handleSendChat}
                     noValidate
-                    className="shrink-0 space-y-1.5 border-t border-[#ece7f2] bg-white p-3"
+                    className="shrink-0 space-y-1.5 bg-white px-4 pt-2.5 pb-4"
                   >
                     <label htmlFor="live-chat-input" className="sr-only">
                       Kirim pesan diskusi
                     </label>
-                    <div className="flex items-center gap-2">
+                    <div className="flex items-center gap-2 rounded-full bg-[#f7f7fa] py-1.5 pl-3.5 pr-1.5 focus-within:ring-2 focus-within:ring-[#9312aa]">
                       <input
                         id="live-chat-input"
                         type="text"
@@ -2448,12 +2630,12 @@ export function LiveRoomView({
                           }
                         }}
                         placeholder="Tulis pesan..."
-                        className="min-h-10 min-w-0 flex-1 rounded-full border border-[#e3dce7] bg-[#f7f7fa] px-3.5 text-[13px] text-[#1e1e24] placeholder:text-[#6b6b76] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#9312aa] disabled:opacity-60"
+                        className="min-h-9 min-w-0 flex-1 bg-transparent text-[12px] text-[#1e1e24] placeholder:text-[#5c5c66] focus:outline-none disabled:opacity-60"
                       />
                       <button
                         type="submit"
                         disabled={chatSending}
-                        className="min-h-10 shrink-0 rounded-full bg-[#9312aa] px-4 text-[12px] font-semibold text-white transition-colors hover:bg-[#7b0f8f] disabled:opacity-60"
+                        className="min-h-9 shrink-0 rounded-full bg-[#9312aa] px-3.5 text-[11px] font-semibold text-white shadow-[0_2px_4px_rgba(147,18,170,0.08),0_6px_16px_-2px_rgba(147,18,170,0.16)] transition-colors hover:bg-[#7b0f8f] disabled:opacity-60"
                       >
                         {chatSending ? "Mengirim..." : "Kirim"}
                       </button>
@@ -2778,8 +2960,8 @@ export function LiveRoomView({
         </div>
       </main>
 
-      {/* Centered Google Meet Control Dock matching Figma 497:1012 & 547:969 */}
-      <footer className="sticky bottom-0 z-20 shrink-0 border-t border-[#2a2436] bg-[#1b1822] pb-[env(safe-area-inset-bottom)]">
+      {/* Centered Google Meet Control Dock matching Figma 497:1116 */}
+      <footer className="sticky bottom-0 z-20 shrink-0 border-t border-[#2a2436] bg-[#1b1822] pb-[env(safe-area-inset-bottom)] md:border-t-0">
         {/* Mobile expandable tray */}
         {mobileMoreOpen ? (
           <div className="border-b border-[#2e283b] bg-[#241f2d] px-3 py-2.5 md:hidden">
@@ -2959,8 +3141,8 @@ export function LiveRoomView({
           </button>
         </div>
 
-        {/* Desktop & Tablet Centered Control Dock (wraps cleanly at 768px-1020px with zero clipping) */}
-        <div className="mx-auto hidden min-h-[70px] max-w-[1600px] flex-wrap items-center justify-center gap-2 px-3 py-2.5 md:flex lg:gap-2.5 lg:px-5">
+        {/* Desktop & Tablet Centered Control Dock (Figma 497:1116) */}
+        <div className="mx-auto hidden min-h-[78px] max-w-[1600px] flex-wrap items-center justify-center gap-2.5 px-4 py-3 md:flex lg:gap-3 lg:px-6">
           <button
             type="button"
             aria-pressed={effectiveMicEnabled}
@@ -2969,7 +3151,7 @@ export function LiveRoomView({
             }
             onClick={() => void handleToggleMic()}
             className={[
-              "flex h-[44px] w-[44px] shrink-0 items-center justify-center rounded-full transition-colors",
+              "flex h-[46px] w-[46px] shrink-0 items-center justify-center rounded-full transition-colors",
               effectiveMicEnabled
                 ? "bg-[#9312aa] text-white hover:bg-[#7b0f8f]"
                 : "bg-white text-[#1e1e24] hover:bg-[#f4eff6]",
@@ -2978,7 +3160,15 @@ export function LiveRoomView({
             {effectiveMicEnabled ? (
               <MicIcon className="h-5 w-5" />
             ) : (
-              <MicOffIcon className="h-5 w-5" />
+              // eslint-disable-next-line @next/next/no-img-element
+              <img
+                src="/images/live/icon-mic-muted.svg"
+                alt=""
+                aria-hidden="true"
+                width={18}
+                height={18}
+                className="h-[18px] w-[18px] shrink-0"
+              />
             )}
           </button>
 
@@ -2990,7 +3180,7 @@ export function LiveRoomView({
             }
             onClick={() => void handleToggleCamera()}
             className={[
-              "flex h-[44px] w-[44px] shrink-0 items-center justify-center rounded-full transition-colors",
+              "flex h-[46px] w-[46px] shrink-0 items-center justify-center rounded-full transition-colors",
               effectiveCameraEnabled
                 ? "bg-[#9312aa] text-white hover:bg-[#7b0f8f]"
                 : "bg-[#262130] text-white hover:bg-[#352e42]",
@@ -2999,7 +3189,15 @@ export function LiveRoomView({
             {effectiveCameraEnabled ? (
               <VideoLiveIcon className="h-5 w-5" />
             ) : (
-              <CameraOffIcon className="h-5 w-5" />
+              // eslint-disable-next-line @next/next/no-img-element
+              <img
+                src="/images/live/icon-cam.svg"
+                alt=""
+                aria-hidden="true"
+                width={20}
+                height={20}
+                className="h-5 w-5 shrink-0"
+              />
             )}
           </button>
 
@@ -3009,7 +3207,7 @@ export function LiveRoomView({
             aria-pressed={effectiveScreenActive}
             onClick={() => void handleToggleScreenShare()}
             className={[
-              "inline-flex min-h-[42px] shrink-0 items-center gap-1.5 rounded-full px-3 text-[12px] font-semibold transition-colors disabled:cursor-not-allowed disabled:opacity-55 lg:gap-2 lg:px-4 lg:text-[13px]",
+              "inline-flex min-h-[44px] shrink-0 items-center gap-1.5 rounded-full px-4 text-[12px] font-semibold shadow-[0_8px_18px_-3px_rgba(36,18,54,0.05),0_2px_4px_0_rgba(36,18,54,0.03)] transition-colors disabled:cursor-not-allowed disabled:opacity-55 lg:gap-2",
               effectiveScreenActive
                 ? "bg-[#9312aa] text-white hover:bg-[#7b0f8f]"
                 : "bg-[#262130] text-white hover:bg-[#352e42]",
@@ -3027,7 +3225,7 @@ export function LiveRoomView({
             disabled={handActionBusy}
             onClick={() => void handleToggleHand()}
             className={[
-              "inline-flex min-h-[44px] shrink-0 cursor-pointer items-center gap-1.5 rounded-full px-3 text-[12px] font-semibold transition-colors disabled:cursor-not-allowed disabled:opacity-60 lg:gap-2 lg:px-4 lg:text-[13px]",
+              "inline-flex min-h-[44px] shrink-0 cursor-pointer items-center gap-1.5 rounded-full px-4 text-[12px] font-semibold shadow-[0_8px_18px_-3px_rgba(36,18,54,0.05),0_2px_4px_0_rgba(36,18,54,0.03)] transition-colors disabled:cursor-not-allowed disabled:opacity-60 lg:gap-2",
               selfHandRaised
                 ? "bg-[#fdfb95] text-[#1e1e24]"
                 : "bg-[#262130] text-white hover:bg-[#352e42]",
@@ -3051,7 +3249,7 @@ export function LiveRoomView({
                 hasContextSegmentAvailable ? "context" : "general"
               )
             }
-            className="inline-flex min-h-[44px] shrink-0 cursor-pointer items-center gap-1.5 rounded-full bg-[#fdfb95] px-3 text-[12px] font-bold text-[#1e1e24] transition-colors hover:bg-[#fcf874] disabled:cursor-not-allowed disabled:opacity-60 lg:gap-2 lg:px-4 lg:text-[13px]"
+            className="inline-flex min-h-[44px] shrink-0 cursor-pointer items-center gap-1.5 rounded-full bg-[#fdfb95] px-[18px] text-[12px] font-semibold text-[#1e1e24] shadow-[0_8px_18px_-3px_rgba(36,18,54,0.05),0_2px_4px_0_rgba(36,18,54,0.03)] transition-colors hover:bg-[#fcf874] disabled:cursor-not-allowed disabled:opacity-60 lg:gap-2"
           >
             <RepeatHandIcon className="h-4 w-4" />
             <span>
@@ -3066,7 +3264,7 @@ export function LiveRoomView({
               updateVisualPreference({ captionsEnabled: !captionsEnabled })
             }
             className={[
-              "inline-flex min-h-[42px] shrink-0 items-center gap-1.5 rounded-full px-3 text-[12px] font-bold transition-colors lg:px-4 lg:text-[13px]",
+              "inline-flex min-h-[44px] shrink-0 items-center gap-1.5 rounded-full px-3.5 text-[12px] font-semibold shadow-[0_8px_18px_-3px_rgba(36,18,54,0.05),0_2px_4px_0_rgba(36,18,54,0.03)] transition-colors",
               captionsEnabled
                 ? "bg-[#f8dcff] text-[#6f0d82] hover:bg-[#f2c6ff]"
                 : "bg-[#262130] text-[#e6deed] hover:bg-[#352e42]",
@@ -3083,7 +3281,7 @@ export function LiveRoomView({
               updateVisualPreference({ avatarEnabled: !avatarEnabled })
             }
             className={[
-              "inline-flex min-h-[42px] shrink-0 items-center gap-1.5 rounded-full px-3 text-[12px] font-bold transition-colors lg:px-4 lg:text-[13px]",
+              "inline-flex min-h-[44px] shrink-0 items-center gap-1.5 rounded-full px-3.5 text-[12px] font-semibold shadow-[0_8px_18px_-3px_rgba(36,18,54,0.05),0_2px_4px_0_rgba(36,18,54,0.03)] transition-colors",
               avatarEnabled
                 ? "bg-[#f8dcff] text-[#6f0d82] hover:bg-[#f2c6ff]"
                 : "bg-[#262130] text-[#e6deed] hover:bg-[#352e42]",
@@ -3098,7 +3296,7 @@ export function LiveRoomView({
             aria-expanded={sidePanelOpen}
             onClick={() => setSidePanelOpen((prev) => !prev)}
             className={[
-              "inline-flex min-h-[42px] shrink-0 items-center gap-1.5 rounded-full px-3 text-[12px] font-semibold transition-colors lg:px-4 lg:text-[13px]",
+              "inline-flex min-h-[44px] shrink-0 items-center gap-1.5 rounded-full px-3.5 text-[12px] font-semibold shadow-[0_8px_18px_-3px_rgba(36,18,54,0.05),0_2px_4px_0_rgba(36,18,54,0.03)] transition-colors",
               sidePanelOpen
                 ? "bg-[#342c44] text-white ring-1 ring-[#7c5699]"
                 : "bg-[#262130] text-[#e6deed] hover:bg-[#352e42]",
@@ -3119,7 +3317,7 @@ export function LiveRoomView({
                 void handleLeaveOnly()
               }
             }}
-            className="inline-flex min-h-[42px] shrink-0 items-center gap-1.5 rounded-full bg-[#dc2626] px-4 text-[12px] font-bold text-white transition-colors hover:bg-[#b91c1c] disabled:opacity-60 lg:gap-2 lg:px-5 lg:text-[13px]"
+            className="inline-flex min-h-[44px] shrink-0 items-center gap-1.5 rounded-full bg-[#dc2626] px-5 text-[12px] font-semibold text-white shadow-[0_2px_4px_rgba(147,18,170,0.08),0_6px_16px_-2px_rgba(147,18,170,0.16)] transition-colors hover:bg-[#b91c1c] disabled:opacity-60 lg:gap-2"
           >
             <PhoneOffIcon className="h-4 w-4" />
             <span>
