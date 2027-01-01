@@ -167,7 +167,7 @@ export async function createLiveKitBotToken(
   const token = new AccessToken(apiKey, apiSecret, {
     identity,
     name: "RuangSetara Translator Bot",
-    ttl: params.ttlSeconds ?? 3600,
+    ttl: params.ttlSeconds ?? LIVEKIT_TOKEN_TTL_SECONDS,
     metadata: JSON.stringify({ role: "bot" }),
   })
 

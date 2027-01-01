@@ -1,4 +1,8 @@
-import { stopAiLiveSession } from "@/lib/server/ai-live-client"
+import {
+  buildActiveMeetingMembersFilter,
+  shouldStopLiveBotAfterWebhookLeave,
+  stopAiLiveSession,
+} from "@/lib/server/ai-live-client"
 import {
   apiError,
   apiSuccess,
@@ -243,19 +247,29 @@ export async function POST(request: Request): Promise<Response> {
     }
 
     // Reconcile when the last human participant leaves while the AI bot is still in the room,
-    // so the bot disconnects promptly and does not hold the single global active room slot.
+    // including the normal UI leave flow where POST /leave already set state='left'
+    // (finalOutcome='ignored_not_joined'), while ignoring expired 'reserved' seats.
     if (
       eventType === "participant_left" &&
-      finalOutcome === "left" &&
+      (finalOutcome === "left" || finalOutcome === "ignored_not_joined") &&
       row.meeting_id
     ) {
-      const { count } = await adminSupabase
+      const nowIso = new Date().toISOString()
+      const { count, error: countError } = await adminSupabase
         .from("meeting_members")
         .select("user_id", { count: "exact", head: true })
         .eq("meeting_id", row.meeting_id)
-        .in("state", ["joined", "reserved"])
+        .or(buildActiveMeetingMembersFilter(nowIso))
 
-      if (count === 0) {
+      if (
+        shouldStopLiveBotAfterWebhookLeave({
+          eventType,
+          finalOutcome,
+          meetingId: row.meeting_id,
+          activeMemberCount: count,
+          countError,
+        })
+      ) {
         await stopAiLiveSession({ roomId: row.meeting_id, requestId })
       }
     }

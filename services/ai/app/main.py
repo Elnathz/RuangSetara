@@ -42,7 +42,9 @@ def _require_internal_token(
             detail={"code": "PROVIDER_UNAVAILABLE", "message": "INTERNAL_API_TOKEN belum dikonfigurasi."},
         )
     provided = (x_internal_token or "").strip()
-    if not provided or not hmac.compare_digest(provided, expected):
+    if not provided or not hmac.compare_digest(
+        provided.encode("utf-8"), expected.encode("utf-8")
+    ):
         raise HTTPException(
             status_code=401,
             detail={"code": "AUTH_REQUIRED", "message": "Token internal tidak valid."},

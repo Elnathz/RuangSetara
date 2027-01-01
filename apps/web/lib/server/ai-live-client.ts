@@ -529,3 +529,26 @@ export async function reconcileActiveMeetingBotStart(deps: {
     translationStatus,
   }
 }
+
+export function buildActiveMeetingMembersFilter(nowIso: string): string {
+  return `state.eq.joined,and(state.eq.reserved,reserved_until.gt.${nowIso})`
+}
+
+export function shouldStopLiveBotAfterWebhookLeave(params: {
+  eventType: string
+  finalOutcome: string
+  meetingId: string | null | undefined
+  activeMemberCount: number | null
+  countError: unknown
+}): boolean {
+  if (params.eventType !== "participant_left") return false
+  if (
+    params.finalOutcome !== "left" &&
+    params.finalOutcome !== "ignored_not_joined"
+  ) {
+    return false
+  }
+  if (!params.meetingId || !params.meetingId.trim()) return false
+  if (params.countError) return false
+  return params.activeMemberCount === 0
+}

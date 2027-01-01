@@ -2,10 +2,12 @@ import assert from "node:assert/strict"
 import test from "node:test"
 
 import {
+  buildActiveMeetingMembersFilter,
   getAiLiveSessionStatus,
   normalizeLiveBridgeStatus,
   reconcileActiveMeetingBotStart,
   setAiLiveSpeaker,
+  shouldStopLiveBotAfterWebhookLeave,
   startAiLiveSession,
   stopAiLiveSession,
   validateSpeakerFloorInput,
@@ -537,4 +539,80 @@ test("reconcileActiveMeetingBotStart protects in-flight startup, keeps healthy s
   assert.equal(thrownRes.action, "restarted")
   assert.equal(thrownRes.roomEpoch, 3)
   assert.equal(thrownRes.translationStatus, "disrupted")
+})
+
+test("webhook participant_left bot cleanup handles ignored_not_joined and filters expired reservations", () => {
+  const nowIso = "2027-01-01T17:30:00.000Z"
+  assert.equal(
+    buildActiveMeetingMembersFilter(nowIso),
+    `state.eq.joined,and(state.eq.reserved,reserved_until.gt.${nowIso})`
+  )
+
+  const meetingId = "00000000-0000-4000-8000-000000000901"
+
+  // Normal UI leave (POST /leave already set state='left') arrives as ignored_not_joined
+  assert.equal(
+    shouldStopLiveBotAfterWebhookLeave({
+      eventType: "participant_left",
+      finalOutcome: "ignored_not_joined",
+      meetingId,
+      activeMemberCount: 0,
+      countError: null,
+    }),
+    true
+  )
+
+  // Direct LiveKit disconnect arrives as left
+  assert.equal(
+    shouldStopLiveBotAfterWebhookLeave({
+      eventType: "participant_left",
+      finalOutcome: "left",
+      meetingId,
+      activeMemberCount: 0,
+      countError: null,
+    }),
+    true
+  )
+
+  // Must NOT stop bot on DB count error, remaining active/valid-reserved member, other outcomes, or missing meetingId
+  assert.equal(
+    shouldStopLiveBotAfterWebhookLeave({
+      eventType: "participant_left",
+      finalOutcome: "ignored_not_joined",
+      meetingId,
+      activeMemberCount: 0,
+      countError: { message: "db timeout" },
+    }),
+    false
+  )
+  assert.equal(
+    shouldStopLiveBotAfterWebhookLeave({
+      eventType: "participant_left",
+      finalOutcome: "left",
+      meetingId,
+      activeMemberCount: 1,
+      countError: null,
+    }),
+    false
+  )
+  assert.equal(
+    shouldStopLiveBotAfterWebhookLeave({
+      eventType: "participant_left",
+      finalOutcome: "left_other_sid_active",
+      meetingId,
+      activeMemberCount: 0,
+      countError: null,
+    }),
+    false
+  )
+  assert.equal(
+    shouldStopLiveBotAfterWebhookLeave({
+      eventType: "participant_left",
+      finalOutcome: "ignored_not_joined",
+      meetingId: null,
+      activeMemberCount: 0,
+      countError: null,
+    }),
+    false
+  )
 })

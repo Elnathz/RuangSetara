@@ -132,6 +132,14 @@ export async function POST(
       .returns<{ id: string; display_name: string; role: string }[]>()
 
     if (rosterError) {
+      const msg = rosterError.message ?? ""
+      if (rosterError.code === "42501" || msg.includes("FORBIDDEN")) {
+        return apiError(
+          "ROOM_NOT_ACTIVE",
+          "Sesi pertemuan sudah tidak aktif atau akses Anda berubah.",
+          { status: 409, requestId }
+        )
+      }
       return apiError(
         "INTERNAL_ERROR",
         "Gagal memverifikasi daftar peserta aktif.",
