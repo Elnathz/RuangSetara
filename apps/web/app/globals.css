@@ -147,14 +147,35 @@ html[data-high-contrast="true"] textarea {
 }
 
 html[data-high-contrast="true"] :focus-visible {
-  outline: 3px solid #570966;
+  outline: 3px solid var(--rs-focus);
   outline-offset: 2px;
 }
 
-html[data-high-contrast="true"] [data-subtitle-bar="true"] :focus-visible,
-html[data-high-contrast="true"] .bg-\[\#1b1822\] :focus-visible,
-html[data-high-contrast="true"] .bg-\[\#262130\] :focus-visible {
-  outline-color: #fdfb95;
+html[data-high-contrast="true"] [data-subtitle-bar="true"],
+html[data-high-contrast="true"]
+  .bg-\[\#1b1822\]:not(button):not(a):not(input):not(select):not(textarea),
+html[data-high-contrast="true"]
+  .bg-\[\#262130\]:not(button):not(a):not(input):not(select):not(textarea),
+html[data-high-contrast="true"]
+  .bg-\[\#241f2d\]:not(button):not(a):not(input):not(select):not(textarea),
+html[data-high-contrast="true"]
+  .bg-\[\#14111a\]:not(button):not(a):not(input):not(select):not(textarea),
+html[data-high-contrast="true"]
+  .bg-\[\#181421\]:not(button):not(a):not(input):not(select):not(textarea) {
+  --rs-focus: #fdfb95;
+}
+
+html[data-high-contrast="true"]
+  .bg-white:not(button):not(a):not(input):not(select):not(textarea),
+html[data-high-contrast="true"]
+  .bg-\[\#f8f6fb\]:not(button):not(a):not(input):not(select):not(textarea),
+html[data-high-contrast="true"]
+  .bg-\[\#f7f7fa\]:not(button):not(a):not(input):not(select):not(textarea),
+html[data-high-contrast="true"]
+  .bg-\[\#fdfb95\]:not(button):not(a):not(input):not(select):not(textarea),
+html[data-high-contrast="true"]
+  .bg-\[\#fefce8\]:not(button):not(a):not(input):not(select):not(textarea) {
+  --rs-focus: #570966;
 }
 
 @keyframes rs-float-slow {

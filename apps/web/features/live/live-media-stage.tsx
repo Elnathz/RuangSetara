@@ -134,8 +134,12 @@ function LiveTrackAudio({
 
   useEffect(() => {
     mutedRef.current = muted
-    if (audioRef.current) {
-      audioRef.current.muted = muted
+    const el = audioRef.current
+    if (el) {
+      el.muted = muted
+      if (!muted && el.paused) {
+        void el.play().catch(() => {})
+      }
     }
   }, [muted])
 
@@ -373,7 +377,7 @@ export function LiveMediaStage({
     layout.mode === "participant_grid"
       ? "min-h-[280px] max-h-[48dvh] lg:min-h-0 lg:max-h-none lg:flex-1"
       : layout.mode === "screen_share"
-        ? "min-h-[280px] max-h-[52dvh] lg:min-h-0 lg:max-h-none lg:flex-1"
+        ? "h-[46dvh] min-h-[280px] max-h-[52dvh] lg:h-auto lg:min-h-0 lg:max-h-none lg:flex-1"
         : layout.mode === "empty_slide"
           ? "min-h-[260px] lg:min-h-0 lg:flex-1"
           : "aspect-video lg:aspect-auto lg:min-h-0 lg:flex-1"
@@ -399,8 +403,11 @@ export function LiveMediaStage({
       )}
 
       {layout.mode === "screen_share" ? (
-        <div className="flex h-full min-h-0 w-full flex-col">
-          <div className="relative min-h-0 flex-1 overflow-hidden bg-black">
+        <div className="flex min-h-0 w-full flex-1 flex-col">
+          <div
+            data-testid="live-screen-share-video"
+            className="relative min-h-0 flex-1 overflow-hidden bg-black"
+          >
             {layout.screenTrack ? (
               <LiveTrackVideo
                 track={layout.screenTrack}

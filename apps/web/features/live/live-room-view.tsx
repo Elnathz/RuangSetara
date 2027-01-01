@@ -3038,6 +3038,7 @@ export function LiveRoomView({
               <button
                 type="button"
                 aria-pressed={soundEnabled}
+                aria-label="Suara pembicara"
                 onClick={() =>
                   updateVisualPreference({ soundEnabled: !soundEnabled })
                 }
@@ -3306,11 +3307,7 @@ export function LiveRoomView({
           <button
             type="button"
             aria-pressed={soundEnabled}
-            aria-label={
-              soundEnabled
-                ? "Senyapkan suara pembicara"
-                : "Aktifkan suara pembicara"
-            }
+            aria-label="Suara pembicara"
             onClick={() =>
               updateVisualPreference({ soundEnabled: !soundEnabled })
             }

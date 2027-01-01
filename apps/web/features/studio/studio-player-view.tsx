@@ -35,6 +35,12 @@ import {
   type AvatarCharacterOption,
   type VisualScaleOption,
 } from "@/features/auth/accessibility-preferences"
+import {
+  getAccountSessionSnapshot,
+  getServerAccountSessionSnapshot,
+  patchMyProfile,
+  subscribeAccountSession,
+} from "@/features/auth/account-session"
 import { buildCueSequenceFromStudioManifest } from "@/features/avatar/cue-sequencer"
 import { getLearningContextMeta } from "@/features/live/contracts"
 import {
@@ -106,6 +112,11 @@ export function StudioPlayerView({ assetId }: StudioPlayerViewProps) {
   const router = useRouter()
   const isValidId = isStudioUuid(assetId)
 
+  const session = useSyncExternalStore(
+    subscribeAccountSession,
+    getAccountSessionSnapshot,
+    getServerAccountSessionSnapshot
+  )
   const prefs = useSyncExternalStore(
     subscribePreferences,
     getPreferencesSnapshot,
@@ -557,6 +568,9 @@ export function StudioPlayerView({ assetId }: StudioPlayerViewProps) {
         description:
           "Preferensi tampilan diterapkan pada pemutar ini, tetapi penyimpanan lokal browser tidak tersedia.",
       })
+    }
+    if (session.status === "authenticated") {
+      void patchMyProfile(patch)
     }
   }
 
@@ -1727,11 +1741,7 @@ export function StudioPlayerView({ assetId }: StudioPlayerViewProps) {
                         <button
                           type="button"
                           aria-pressed={soundEnabled}
-                          aria-label={
-                            soundEnabled
-                              ? "Senyapkan suara media"
-                              : "Aktifkan suara media"
-                          }
+                          aria-label="Suara media"
                           onClick={() =>
                             updateVisualPreference({
                               soundEnabled: !soundEnabled,
