@@ -6,10 +6,12 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         ca-certificates cmake curl g++ make \
     && rm -rf /var/lib/apt/lists/*
 WORKDIR /src
+COPY services/ai/stt/encoder_abort.cmake /encoder_abort.cmake
 RUN curl -fsSL "https://github.com/ggml-org/whisper.cpp/archive/refs/tags/${WHISPER_CPP_VERSION}.tar.gz" \
         -o whisper.tar.gz \
     && tar -xzf whisper.tar.gz --strip-components=1 \
     && rm whisper.tar.gz \
+    && cmake -P /encoder_abort.cmake \
     && cmake -B build \
         -DCMAKE_BUILD_TYPE=Release \
         -DCMAKE_INSTALL_PREFIX=/opt/whisper \
