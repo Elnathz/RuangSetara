@@ -12,11 +12,8 @@ import {
   VideoLiveIcon,
 } from "@/components/ui"
 import {
-  getHighContrastSnapshot,
   getPreferencesSnapshot,
-  getServerHighContrastSnapshot,
   getServerPreferencesSnapshot,
-  subscribeHighContrast,
   subscribePreferences,
 } from "@/features/auth/accessibility-preferences"
 import {
@@ -115,11 +112,6 @@ export function AppShell({
     getPreferencesSnapshot,
     getServerPreferencesSnapshot
   )
-  const highContrast = useSyncExternalStore(
-    subscribeHighContrast,
-    getHighContrastSnapshot,
-    getServerHighContrastSnapshot
-  )
   const session = useSyncExternalStore(
     subscribeAccountSession,
     getAccountSessionSnapshot,
@@ -129,14 +121,6 @@ export function AppShell({
   useEffect(() => {
     void refreshAccountSession()
   }, [])
-
-  useEffect(() => {
-    if (typeof document !== "undefined") {
-      document.documentElement.dataset.highContrast = highContrast
-        ? "true"
-        : "false"
-    }
-  }, [highContrast])
 
   const isAuthenticated = session.status === "authenticated" && Boolean(session.profile)
   const displayName =
@@ -283,7 +267,7 @@ export function AppShell({
               type="button"
               disabled={loggingOut}
               onClick={() => void handleLogout()}
-              className="flex min-h-10 w-full items-center justify-center rounded-[12px] border border-[#e3dce7] bg-white px-3 text-[12px] font-semibold text-[#52525b] transition-colors hover:border-[#fca5a5] hover:bg-[#fee2e2] hover:text-[#b91c1c] disabled:opacity-60"
+              className="flex min-h-11 w-full items-center justify-center rounded-[12px] border border-[#e3dce7] bg-white px-3 text-[12px] font-semibold text-[#52525b] transition-colors hover:border-[#fca5a5] hover:bg-[#fee2e2] hover:text-[#b91c1c] disabled:opacity-60"
             >
               {loggingOut ? "Keluar..." : "Keluar akun"}
             </button>
@@ -338,7 +322,7 @@ export function AppShell({
               <Link
                 href="/settings"
                 className={[
-                  "hidden min-h-9 items-center gap-1.5 rounded-full px-3 py-1 text-[11px] font-semibold transition-colors sm:inline-flex",
+                  "hidden min-h-11 items-center gap-1.5 rounded-full px-3.5 py-1 text-[11px] font-semibold transition-colors sm:inline-flex",
                   accessibilityActive
                     ? "bg-[#fdf4ff] text-[#6f0d82] hover:bg-[#f8dcff]"
                     : "bg-[#f4f1f8] text-[#52525b] hover:bg-[#eae4f0]",

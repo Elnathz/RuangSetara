@@ -44,6 +44,7 @@ export interface LiveAvatarStageProps {
   activeSpeakerEpoch: number | null
   liveSessionActive: boolean
   presentation: LiveAvatarPresentation
+  forceNoWebGL?: boolean
   onSelectAvatar: (avatarId: AvatarCharacterOption) => void
   onToggleAvatarSize: () => void
   onEngineFallbackChange?: (isFallback: boolean) => void
@@ -72,15 +73,25 @@ export function LiveAvatarStage({
   activeSpeakerEpoch,
   liveSessionActive,
   presentation,
+  forceNoWebGL = false,
   onSelectAvatar,
   onToggleAvatarSize,
   onEngineFallbackChange,
   onSequenceCueChange,
 }: LiveAvatarStageProps) {
-  const [engineState, setEngineState] = useState<AvatarEngineState>("loading")
+  const [engineState, setEngineState] = useState<AvatarEngineState>(
+    forceNoWebGL ? "fallback_no_webgl" : "loading"
+  )
+  const [prevForceNoWebGL, setPrevForceNoWebGL] = useState(forceNoWebGL)
   const [engineError, setEngineError] = useState<string | null>(null)
   const [reloadNonce, setReloadNonce] = useState(0)
   const [hasMounted3D, setHasMounted3D] = useState(enabled)
+
+  if (prevForceNoWebGL !== forceNoWebGL) {
+    setPrevForceNoWebGL(forceNoWebGL)
+    setEngineError(null)
+    setEngineState(forceNoWebGL ? "fallback_no_webgl" : "loading")
+  }
 
   if (enabled && !hasMounted3D) {
     setHasMounted3D(true)
@@ -107,6 +118,7 @@ export function LiveAvatarStage({
   }
 
   const isFallback =
+    forceNoWebGL ||
     engineState === "fallback_no_webgl" ||
     engineState === "fallback_context_lost" ||
     engineState === "fallback_load_error"
@@ -159,6 +171,7 @@ export function LiveAvatarStage({
             activeSpeakerEpoch={activeSpeakerEpoch}
             liveSessionActive={liveSessionActive}
             reloadNonce={reloadNonce}
+            forceNoWebGL={forceNoWebGL}
             onStateChange={handleStateChange}
             onSequenceCueChange={onSequenceCueChange}
           />
@@ -230,7 +243,7 @@ export function LiveAvatarStage({
                 aria-pressed={selected}
                 onClick={() => onSelectAvatar(opt.id)}
                 className={[
-                  "min-h-10 rounded-full px-3 text-[11px] font-semibold transition-colors focus-visible:outline focus-visible:outline-[3px] focus-visible:outline-offset-2 focus-visible:outline-[#fdfb95]",
+                  "min-h-11 rounded-full px-3.5 text-[11px] font-semibold transition-colors focus-visible:outline focus-visible:outline-[3px] focus-visible:outline-offset-2 focus-visible:outline-[#fdfb95]",
                   selected
                     ? "bg-[#9312aa] text-white"
                     : "text-[#b8b0c4] hover:text-white",

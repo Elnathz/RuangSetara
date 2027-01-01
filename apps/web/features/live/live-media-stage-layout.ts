@@ -54,6 +54,19 @@ export function getStageGridPageSize(isCompactViewport: boolean): number {
   return isCompactViewport ? 4 : 6
 }
 
+export function clampStageGridPageIndex(
+  requestedPageIndex: number,
+  totalTiles: number,
+  pageSize: number
+): number {
+  const safePageSize = Math.max(1, Math.floor(pageSize))
+  const totalPages = Math.max(1, Math.ceil(Math.max(0, totalTiles) / safePageSize))
+  const safeRequested = Number.isFinite(requestedPageIndex)
+    ? Math.floor(requestedPageIndex)
+    : 0
+  return Math.max(0, Math.min(totalPages - 1, safeRequested))
+}
+
 export function paginateStageTiles(
   tiles: readonly LiveStageParticipantTile[],
   requestedPageIndex: number,
@@ -62,10 +75,11 @@ export function paginateStageTiles(
   const safePageSize = Math.max(1, Math.floor(pageSize))
   const totalTiles = tiles.length
   const totalPages = Math.max(1, Math.ceil(totalTiles / safePageSize))
-  const safeRequested = Number.isFinite(requestedPageIndex)
-    ? Math.floor(requestedPageIndex)
-    : 0
-  const pageIndex = Math.max(0, Math.min(totalPages - 1, safeRequested))
+  const pageIndex = clampStageGridPageIndex(
+    requestedPageIndex,
+    totalTiles,
+    safePageSize
+  )
   const startIdx = pageIndex * safePageSize
   const visibleTiles = tiles.slice(startIdx, startIdx + safePageSize)
 

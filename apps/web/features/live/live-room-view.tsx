@@ -33,6 +33,8 @@ import {
   StatusBadge,
   UsersIcon,
   VideoLiveIcon,
+  VolumeOffIcon,
+  VolumeOnIcon,
 } from "@/components/ui"
 import { buildLoginRedirectHref } from "@/features/api/client"
 import {
@@ -461,6 +463,7 @@ export function LiveRoomView({
   const [mobileMoreOpen, setMobileMoreOpen] = useState(false)
   const [qaSimulatorOpen, setQaSimulatorOpen] = useState(false)
   const [simulateTenPreview, setSimulateTenPreview] = useState(false)
+  const [simulateNoWebGL, setSimulateNoWebGL] = useState(false)
   const [previewSimulatedRemotes, setPreviewSimulatedRemotes] = useState<
     readonly RemoteMediaParticipant[]
   >([])
@@ -480,6 +483,9 @@ export function LiveRoomView({
   const [localCaptionsEnabled, setLocalCaptionsEnabled] = useState<
     boolean | null
   >(null)
+  const [localSoundEnabled, setLocalSoundEnabled] = useState<boolean | null>(
+    null
+  )
   const [localAvatarSize, setLocalAvatarSize] = useState<
     "normal" | "large" | null
   >(null)
@@ -491,6 +497,7 @@ export function LiveRoomView({
 
   const avatarEnabled = localAvatarEnabled ?? prefs.avatarEnabled
   const captionsEnabled = localCaptionsEnabled ?? prefs.captionsEnabled
+  const soundEnabled = localSoundEnabled ?? prefs.soundEnabled
   const avatarSize = localAvatarSize ?? prefs.avatarSize
   const captionSize = localCaptionSize ?? prefs.captionSize
   const preferredAvatar = localPreferredAvatar ?? prefs.preferredAvatar
@@ -1313,6 +1320,7 @@ export function LiveRoomView({
     patch: Partial<{
       avatarEnabled: boolean
       captionsEnabled: boolean
+      soundEnabled: boolean
       avatarSize: "normal" | "large"
       captionSize: "normal" | "large"
       preferredAvatar: AvatarCharacterOption
@@ -1323,6 +1331,9 @@ export function LiveRoomView({
     }
     if (patch.captionsEnabled !== undefined) {
       setLocalCaptionsEnabled(patch.captionsEnabled)
+    }
+    if (patch.soundEnabled !== undefined) {
+      setLocalSoundEnabled(patch.soundEnabled)
     }
     if (patch.avatarSize !== undefined) {
       setLocalAvatarSize(patch.avatarSize)
@@ -2103,7 +2114,7 @@ export function LiveRoomView({
                     aria-pressed={simulateTenPreview}
                     onClick={() => setSimulateTenPreview((prev) => !prev)}
                     className={[
-                      "min-h-8 rounded-full px-3 text-[11px] font-semibold transition-colors",
+                      "min-h-10 rounded-full px-3 text-[11px] font-semibold transition-colors",
                       simulateTenPreview
                         ? "bg-[#fdfb95] text-[#1e1e24]"
                         : "border border-[#4a415d] bg-[#1b1822] text-white hover:bg-[#31293f]",
@@ -2112,6 +2123,23 @@ export function LiveRoomView({
                     {simulateTenPreview
                       ? "Matikan Simulasi 10 Peserta"
                       : "Simulasi 10 Peserta"}
+                  </button>
+                ) : null}
+                {!isServerMeeting ? (
+                  <button
+                    type="button"
+                    aria-pressed={simulateNoWebGL}
+                    onClick={() => setSimulateNoWebGL((prev) => !prev)}
+                    className={[
+                      "min-h-10 rounded-full px-3 text-[11px] font-semibold transition-colors",
+                      simulateNoWebGL
+                        ? "bg-[#fdfb95] text-[#1e1e24]"
+                        : "border border-[#4a415d] bg-[#1b1822] text-white hover:bg-[#31293f]",
+                    ].join(" ")}
+                  >
+                    {simulateNoWebGL
+                      ? "Pulihkan WebGL 3D"
+                      : "Simulasi Tanpa WebGL"}
                   </button>
                 ) : null}
                 <button
@@ -2374,12 +2402,14 @@ export function LiveRoomView({
                     : `Contoh pratinjau (${contextMeta.shortLabel}): ${activeSegment.text_id}`
                   : null
               }
+              speakerMuted={!soundEnabled}
             />
 
             {/* Compact single-strip Subtitle bar matching Figma 497:1055 */}
             {captionsEnabled ? (
               <section
                 aria-label="Subtitle bahasa Indonesia"
+                data-subtitle-bar="true"
                 className="flex shrink-0 flex-wrap items-center justify-between gap-3 rounded-[14px] bg-[#262130] px-5 py-3"
               >
                 <div className="flex min-w-0 flex-1 items-center gap-3">
@@ -2387,6 +2417,7 @@ export function LiveRoomView({
                     CC
                   </span>
                   <p
+                    aria-live="polite"
                     className={[
                       "min-w-0 flex-1 leading-snug text-white",
                       captionSize === "large"
@@ -2408,13 +2439,14 @@ export function LiveRoomView({
                 <div className="flex shrink-0 items-center gap-1.5">
                   <button
                     type="button"
+                    aria-pressed={captionSize === "large"}
                     onClick={() =>
                       updateVisualPreference({
                         captionSize:
                           captionSize === "normal" ? "large" : "normal",
                       })
                     }
-                    className="min-h-8 rounded-full bg-[#1b1822] px-3 text-[11px] font-semibold text-[#e6deed] transition-colors hover:bg-[#352e42]"
+                    className="min-h-11 rounded-full bg-[#1b1822] px-3.5 text-[11px] font-semibold text-[#e6deed] transition-colors hover:bg-[#352e42]"
                   >
                     {captionSize === "large" ? "Teks Besar" : "Teks Normal"}
                   </button>
@@ -2437,6 +2469,7 @@ export function LiveRoomView({
               isServerMeeting && !sessionEnded && !ejectedMessage
             }
             presentation={livePresentation}
+            forceNoWebGL={!isServerMeeting && simulateNoWebGL}
             onSelectAvatar={(nextId) =>
               updateVisualPreference({ preferredAvatar: nextId })
             }
@@ -2498,7 +2531,7 @@ export function LiveRoomView({
                       onClick={() => setActiveTab(tab.id)}
                       onKeyDown={(event) => handleTabKeyDown(event, index)}
                       className={[
-                        "min-h-9 flex-1 whitespace-nowrap rounded-full px-2.5 text-[11px] font-semibold transition-colors",
+                        "min-h-11 flex-1 whitespace-nowrap rounded-full px-2.5 text-[11px] font-semibold transition-colors",
                         selected && tab.id === "repeat"
                           ? "bg-[#fdfb95] text-[#4a4300]"
                           : selected
@@ -2578,7 +2611,7 @@ export function LiveRoomView({
                                     "acknowledged"
                                   )
                                 }
-                                className="min-h-10 flex-1 cursor-pointer rounded-full bg-white px-3 text-[11px] font-semibold text-[#6f0d82] transition-colors hover:bg-[#fdf4ff] disabled:cursor-not-allowed disabled:opacity-60"
+                                className="min-h-11 flex-1 cursor-pointer rounded-full bg-white px-3 text-[11px] font-semibold text-[#6f0d82] transition-colors hover:bg-[#fdf4ff] disabled:cursor-not-allowed disabled:opacity-60"
                               >
                                 Tanggapi
                               </button>
@@ -2595,7 +2628,7 @@ export function LiveRoomView({
                                   "closed"
                                 )
                               }
-                              className="min-h-10 flex-1 cursor-pointer rounded-full bg-[#9312aa] px-3 text-[11px] font-semibold text-white shadow-[0_2px_4px_rgba(147,18,170,0.08),0_6px_16px_-2px_rgba(147,18,170,0.16)] transition-colors hover:bg-[#7b0f8f] disabled:cursor-not-allowed disabled:opacity-60"
+                              className="min-h-11 flex-1 cursor-pointer rounded-full bg-[#9312aa] px-3 text-[11px] font-semibold text-white shadow-[0_2px_4px_rgba(147,18,170,0.08),0_6px_16px_-2px_rgba(147,18,170,0.16)] transition-colors hover:bg-[#7b0f8f] disabled:cursor-not-allowed disabled:opacity-60"
                             >
                               {repeatActionBusyId ===
                               latestPendingRepeat.requestId
@@ -2630,12 +2663,12 @@ export function LiveRoomView({
                           }
                         }}
                         placeholder="Tulis pesan..."
-                        className="min-h-9 min-w-0 flex-1 bg-transparent text-[12px] text-[#1e1e24] placeholder:text-[#5c5c66] focus:outline-none disabled:opacity-60"
+                        className="min-h-11 min-w-0 flex-1 bg-transparent text-[12px] text-[#1e1e24] placeholder:text-[#5c5c66] focus:outline-none disabled:opacity-60"
                       />
                       <button
                         type="submit"
                         disabled={chatSending}
-                        className="min-h-9 shrink-0 rounded-full bg-[#9312aa] px-3.5 text-[11px] font-semibold text-white shadow-[0_2px_4px_rgba(147,18,170,0.08),0_6px_16px_-2px_rgba(147,18,170,0.16)] transition-colors hover:bg-[#7b0f8f] disabled:opacity-60"
+                        className="min-h-11 shrink-0 rounded-full bg-[#9312aa] px-4 text-[11px] font-semibold text-white shadow-[0_2px_4px_rgba(147,18,170,0.08),0_6px_16px_-2px_rgba(147,18,170,0.16)] transition-colors hover:bg-[#7b0f8f] disabled:opacity-60"
                       >
                         {chatSending ? "Mengirim..." : "Kirim"}
                       </button>
@@ -2972,7 +3005,7 @@ export function LiveRoomView({
                 aria-pressed={effectiveScreenActive}
                 onClick={() => void handleToggleScreenShare()}
                 className={[
-                  "inline-flex min-h-10 items-center gap-1.5 rounded-full px-3.5 text-[12px] font-semibold disabled:cursor-not-allowed disabled:opacity-55",
+                  "inline-flex min-h-11 items-center gap-1.5 rounded-full px-3.5 text-[12px] font-semibold disabled:cursor-not-allowed disabled:opacity-55",
                   effectiveScreenActive
                     ? "bg-[#9312aa] text-white"
                     : "border border-[#453c57] bg-[#1b1822] text-white",
@@ -3004,12 +3037,33 @@ export function LiveRoomView({
 
               <button
                 type="button"
+                aria-pressed={soundEnabled}
+                onClick={() =>
+                  updateVisualPreference({ soundEnabled: !soundEnabled })
+                }
+                className={[
+                  "inline-flex min-h-11 items-center gap-1.5 rounded-full px-3.5 text-[12px] font-bold",
+                  soundEnabled
+                    ? "bg-[#f8dcff] text-[#6f0d82]"
+                    : "border border-[#453c57] bg-[#1b1822] text-white",
+                ].join(" ")}
+              >
+                {soundEnabled ? (
+                  <VolumeOnIcon className="h-4 w-4" />
+                ) : (
+                  <VolumeOffIcon className="h-4 w-4" />
+                )}
+                <span>{soundEnabled ? "Suara" : "Senyap"}</span>
+              </button>
+
+              <button
+                type="button"
                 aria-pressed={captionsEnabled}
                 onClick={() =>
                   updateVisualPreference({ captionsEnabled: !captionsEnabled })
                 }
                 className={[
-                  "inline-flex min-h-10 items-center gap-1.5 rounded-full px-3.5 text-[12px] font-bold",
+                  "inline-flex min-h-11 items-center gap-1.5 rounded-full px-3.5 text-[12px] font-bold",
                   captionsEnabled
                     ? "bg-[#f8dcff] text-[#6f0d82]"
                     : "border border-[#453c57] bg-[#1b1822] text-white",
@@ -3026,7 +3080,7 @@ export function LiveRoomView({
                   updateVisualPreference({ avatarEnabled: !avatarEnabled })
                 }
                 className={[
-                  "inline-flex min-h-10 items-center gap-1.5 rounded-full px-3.5 text-[12px] font-bold",
+                  "inline-flex min-h-11 items-center gap-1.5 rounded-full px-3.5 text-[12px] font-bold",
                   avatarEnabled
                     ? "bg-[#f8dcff] text-[#6f0d82]"
                     : "border border-[#453c57] bg-[#1b1822] text-white",
@@ -3189,15 +3243,7 @@ export function LiveRoomView({
             {effectiveCameraEnabled ? (
               <VideoLiveIcon className="h-5 w-5" />
             ) : (
-              // eslint-disable-next-line @next/next/no-img-element
-              <img
-                src="/images/live/icon-cam.svg"
-                alt=""
-                aria-hidden="true"
-                width={20}
-                height={20}
-                className="h-5 w-5 shrink-0"
-              />
+              <CameraOffIcon className="h-5 w-5" />
             )}
           </button>
 
@@ -3255,6 +3301,32 @@ export function LiveRoomView({
             <span>
               {repeatSubmitting ? "Mengirim..." : "Minta Ulang"}
             </span>
+          </button>
+
+          <button
+            type="button"
+            aria-pressed={soundEnabled}
+            aria-label={
+              soundEnabled
+                ? "Senyapkan suara pembicara"
+                : "Aktifkan suara pembicara"
+            }
+            onClick={() =>
+              updateVisualPreference({ soundEnabled: !soundEnabled })
+            }
+            className={[
+              "inline-flex min-h-[44px] shrink-0 items-center gap-1.5 rounded-full px-3.5 text-[12px] font-semibold shadow-[0_8px_18px_-3px_rgba(36,18,54,0.05),0_2px_4px_0_rgba(36,18,54,0.03)] transition-colors",
+              soundEnabled
+                ? "bg-[#f8dcff] text-[#6f0d82] hover:bg-[#f2c6ff]"
+                : "bg-[#262130] text-[#e6deed] hover:bg-[#352e42]",
+            ].join(" ")}
+          >
+            {soundEnabled ? (
+              <VolumeOnIcon className="h-4 w-4" />
+            ) : (
+              <VolumeOffIcon className="h-4 w-4" />
+            )}
+            <span>{soundEnabled ? "Suara" : "Senyap"}</span>
           </button>
 
           <button
