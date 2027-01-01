@@ -65,8 +65,87 @@ def test_live_reuses_small_and_releases_studio(children, monkeypatch):
     asyncio.run(scenario())
 
 
+@pytest.mark.parametrize("broken", [False, True])
+def test_cancel_after_response_header_drains_only_one_reply(children, monkeypatch, broken):
+    async def scenario():
+        scripts, started = children
+        scripts.append(CHILD)
+        if broken:
+            scripts[0] = CHILD.replace(
+                "w.write(len(text).to_bytes(4, 'little') + text)",
+                "w.write((3).to_bytes(4, 'little') + b'd'); break",
+            )
+        async with local.SpeechWorker().live_session() as live:
+            header = asyncio.Event()
+            release = asyncio.Event()
+            reader = started[0].stdout
+            read = reader.readexactly
+
+            async def delay_body(size):
+                if size == 3:
+                    header.set()
+                    await release.wait()
+                return await read(size)
+
+            monkeypatch.setattr(reader, "readexactly", delay_body)
+            old = asyncio.create_task(live(PCM))
+            await asyncio.wait_for(header.wait(), 2)
+            old.cancel()
+            next_word = asyncio.create_task(live(b"\x02\x00" * 4800))
+            await asyncio.sleep(0)
+            release.set()
+            with pytest.raises(asyncio.CancelledError):
+                await old
+            assert await asyncio.wait_for(next_word, 2) == "tiga"
+            assert len(started) == (2 if broken else 1)
+        assert all(child.returncode is not None for child in started)
+
+    asyncio.run(scenario())
+
+
+def test_double_cancel_during_drain_stops_child_without_leaking_task(children, monkeypatch):
+    async def scenario():
+        loop = asyncio.get_running_loop()
+        loop_errors = []
+        loop.set_exception_handler(lambda _loop, ctx: loop_errors.append(ctx))
+        scripts, started = children
+        scripts.append(CHILD)
+        async with local.SpeechWorker().live_session() as live:
+            header = asyncio.Event()
+            release = asyncio.Event()
+            reader = started[0].stdout
+            read = reader.readexactly
+
+            async def delay_body(size):
+                if size == 3:
+                    header.set()
+                    await release.wait()
+                return await read(size)
+
+            monkeypatch.setattr(reader, "readexactly", delay_body)
+            old = asyncio.create_task(live(PCM))
+            await asyncio.wait_for(header.wait(), 2)
+            old.cancel()
+            await asyncio.sleep(0)
+            # Second cancellation during the drain window must abort immediately.
+            old.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(old, 0.3)
+            assert started[0].returncode is not None
+            assert await asyncio.wait_for(live(b"\x02\x00" * 4800), 2) == "tiga"
+            assert len(started) == 2
+        await asyncio.sleep(0)
+        assert not loop_errors
+        assert all(child.returncode is not None for child in started)
+
+    asyncio.run(scenario())
+
+
 def test_cancelled_request_never_reuses_unread_response(children):
     async def scenario():
+        loop = asyncio.get_running_loop()
+        loop_errors = []
+        loop.set_exception_handler(lambda _loop, ctx: loop_errors.append(ctx))
         scripts, started = children
         scripts.insert(0, CHILD.replace("text = b'dua'", "import time; time.sleep(60); text = b'dua'"))
         async with local.SpeechWorker().live_session() as live:
@@ -75,6 +154,8 @@ def test_cancelled_request_never_reuses_unread_response(children):
             assert started[0].returncode is not None
             assert await live(b"\x02\x00" * 4800) == "tiga"
             assert len(started) == 2
+        await asyncio.sleep(0)
+        assert not loop_errors
         assert started[-1].returncode is not None
 
     asyncio.run(scenario())

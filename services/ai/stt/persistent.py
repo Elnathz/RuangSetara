@@ -5,6 +5,8 @@ from pathlib import Path
 
 from live.segmenter import FRAME_BYTES, MAX_SEGMENT_BYTES
 
+CANCEL_DRAIN_SECONDS = 0.6
+
 
 class PersistentWhisper:
     def __init__(self, executable: str, weights: Path):
@@ -31,25 +33,49 @@ class PersistentWhisper:
                 await self._stop()
                 raise
 
+    async def _exchange(self, child: asyncio.subprocess.Process, pcm: bytes) -> str:
+        async with asyncio.timeout(8):
+            child.stdin.write(len(pcm).to_bytes(4, "little") + pcm)
+            await child.stdin.drain()
+            size = int.from_bytes(await child.stdout.readexactly(4), "little")
+            if size > 16384:
+                raise RuntimeError("Oversized Whisper response")
+            data = await child.stdout.readexactly(size)
+            return " ".join(data.decode("utf-8").split())
+
     async def transcribe(self, pcm: bytes) -> str:
         if not pcm or len(pcm) % FRAME_BYTES or len(pcm) > MAX_SEGMENT_BYTES:
             raise ValueError("Expected complete 20 ms frames, up to 5 seconds")
         await self.start()
         child = self._child
         assert child is not None
+        exchange = asyncio.create_task(self._exchange(child, pcm))
         try:
-            async with asyncio.timeout(8):
-                child.stdin.write(len(pcm).to_bytes(4, "little") + pcm)
-                await child.stdin.drain()
-                size = int.from_bytes(await child.stdout.readexactly(4), "little")
-                if size > 16384:
-                    raise RuntimeError("Oversized Whisper response")
-                data = await child.stdout.readexactly(size)
-                return " ".join(data.decode("utf-8").split())
-        except BaseException:
-            # Discard the entire pipe before accepting another speaker's audio.
-            await self._stop()
+            return await asyncio.shield(exchange)
+        except asyncio.CancelledError:
+            # Keep the worker slot until this reader consumes the entire old reply.
+            if self._closed:
+                await self._abort(exchange)
+                raise
+            try:
+                async with asyncio.timeout(CANCEL_DRAIN_SECONDS):
+                    await asyncio.shield(exchange)
+            except BaseException:
+                await self._abort(exchange)
             raise
+        except BaseException:
+            await self._abort(exchange)
+            raise
+
+    async def _abort(self, exchange: asyncio.Task[str]) -> None:
+        exchange.cancel()
+        try:
+            await self._stop()
+        finally:
+            try:
+                await exchange
+            except BaseException:
+                pass
 
     async def _stop(self):
         child, self._child = self._child, None
