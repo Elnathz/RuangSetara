@@ -38,6 +38,7 @@ registerHooks({
 })
 
 const {
+  clampStageGridPageIndex,
   getStageGridPageSize,
   paginateStageTiles,
   resolveLiveMediaStageLayout,
@@ -138,6 +139,7 @@ test("remote participants with cameras off render Google Meet participant_grid w
   assert.equal(layout.tiles[0].identity, P2_ID)
   assert.equal(layout.tiles[0].displayName, "Budi")
   assert.equal(layout.tiles[0].isActiveSpeaker, true)
+  assert.equal(layout.tiles[0].handRaised, false)
   assert.equal(layout.tiles[0].micMuted, false)
 
   const raniTile = layout.tiles.find((t) => t.identity === P1_ID)
@@ -280,4 +282,10 @@ test("10 participants with mixed cameras on/off paginate cleanly for mobile (390
   assert.equal(clamped.pageIndex, 0)
   assert.equal(clamped.totalPages, 1)
   assert.equal(clamped.visibleTiles.length, 3)
+
+  // Persisted pageIndex clamps back to 0 when count drops from 10 to 3 so growing back stays on page 0
+  const afterDrop = clampStageGridPageIndex(2, 3, mobilePageSize)
+  assert.equal(afterDrop, 0)
+  const afterRegrow = clampStageGridPageIndex(afterDrop, 10, mobilePageSize)
+  assert.equal(afterRegrow, 0)
 })

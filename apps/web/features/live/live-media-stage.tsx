@@ -5,6 +5,7 @@ import type { LocalTrack, RemoteTrack } from "livekit-client"
 import { HandRaiseIcon, MicOffIcon, ScreenShareIcon } from "@/components/ui"
 import type { LearningContextId, LiveRole } from "./contracts"
 import {
+  clampStageGridPageIndex,
   getStageGridPageSize,
   paginateStageTiles,
   resolveLiveMediaStageLayout,
@@ -121,19 +122,46 @@ function FallbackMediaStreamVideo({
   )
 }
 
-function LiveTrackAudio({ track }: { track: RemoteTrack }) {
+function LiveTrackAudio({
+  track,
+  muted = false,
+}: {
+  track: RemoteTrack
+  muted?: boolean
+}) {
   const audioRef = useRef<HTMLAudioElement | null>(null)
+  const mutedRef = useRef(muted)
+
+  useEffect(() => {
+    mutedRef.current = muted
+    const el = audioRef.current
+    if (el) {
+      el.muted = muted
+      if (!muted && el.paused) {
+        void el.play().catch(() => {})
+      }
+    }
+  }, [muted])
 
   useEffect(() => {
     const el = audioRef.current
     if (!el) return
+    el.muted = mutedRef.current
     track.attach(el)
     return () => {
       track.detach(el)
     }
   }, [track])
 
-  return <audio ref={audioRef} autoPlay playsInline className="sr-only" />
+  return (
+    <audio
+      ref={audioRef}
+      autoPlay
+      playsInline
+      muted={muted}
+      className="sr-only"
+    />
+  )
 }
 
 function getInitials(name: string): string {
@@ -165,7 +193,7 @@ function ParticipantTileCard({
       className={[
         "relative flex items-center justify-center overflow-hidden bg-[#241e30]",
         compact
-          ? "h-[84px] w-[140px] shrink-0 rounded-[12px] sm:h-[94px] sm:w-[158px]"
+          ? "h-[68px] w-[112px] shrink-0 rounded-[12px] sm:h-[94px] sm:w-[158px]"
           : "min-h-[112px] rounded-[16px] sm:min-h-[136px]",
         tile.isActiveSpeaker
           ? "ring-2 ring-[#fdfb95]"
@@ -277,6 +305,7 @@ export interface LiveMediaStageProps {
   fallbackLocalScreenStream: MediaStream | null
   remoteParticipants: readonly RemoteMediaParticipant[]
   previewCaptionHint: string | null
+  speakerMuted?: boolean
 }
 
 function getParticipantGridColsClass(visibleCount: number): string {
@@ -308,6 +337,7 @@ export function LiveMediaStage({
   fallbackLocalScreenStream,
   remoteParticipants,
   previewCaptionHint,
+  speakerMuted = false,
 }: LiveMediaStageProps) {
   const isCompactViewport = useSyncExternalStore(
     subscribeCompactViewport,
@@ -333,14 +363,24 @@ export function LiveMediaStage({
   })
 
   const pageSize = getStageGridPageSize(isCompactViewport)
-  const paginated = paginateStageTiles(layout.tiles, gridPageIndex, pageSize)
+  const clampedPageIndex = clampStageGridPageIndex(
+    gridPageIndex,
+    layout.tiles.length,
+    pageSize
+  )
+  if (clampedPageIndex !== gridPageIndex) {
+    setGridPageIndex(clampedPageIndex)
+  }
+  const paginated = paginateStageTiles(layout.tiles, clampedPageIndex, pageSize)
 
   const stageHeightClass =
     layout.mode === "participant_grid"
       ? "min-h-[280px] max-h-[48dvh] lg:min-h-0 lg:max-h-none lg:flex-1"
-      : layout.mode === "empty_slide"
-        ? "min-h-[260px] lg:min-h-0 lg:flex-1"
-        : "aspect-video lg:aspect-auto lg:min-h-0 lg:flex-1"
+      : layout.mode === "screen_share"
+        ? "h-[46dvh] min-h-[280px] max-h-[52dvh] lg:h-auto lg:min-h-0 lg:max-h-none lg:flex-1"
+        : layout.mode === "empty_slide"
+          ? "min-h-[260px] lg:min-h-0 lg:flex-1"
+          : "aspect-video lg:aspect-auto lg:min-h-0 lg:flex-1"
 
   return (
     <section
@@ -357,13 +397,17 @@ export function LiveMediaStage({
           <LiveTrackAudio
             key={`aud-${remote.identity}`}
             track={remote.audioTrack}
+            muted={speakerMuted}
           />
         ) : null
       )}
 
       {layout.mode === "screen_share" ? (
-        <div className="flex h-full min-h-0 w-full flex-col">
-          <div className="relative min-h-0 flex-1 overflow-hidden bg-black">
+        <div className="flex min-h-0 w-full flex-1 flex-col">
+          <div
+            data-testid="live-screen-share-video"
+            className="relative min-h-0 flex-1 overflow-hidden bg-black"
+          >
             {layout.screenTrack ? (
               <LiveTrackVideo
                 track={layout.screenTrack}
@@ -411,7 +455,7 @@ export function LiveMediaStage({
           >
             <div
               className={[
-                "grid h-full min-h-full w-full auto-rows-fr gap-2 sm:gap-2.5",
+                "grid min-h-full w-full auto-rows-fr gap-2 sm:gap-2.5",
                 getParticipantGridColsClass(paginated.visibleTiles.length),
               ].join(" ")}
             >

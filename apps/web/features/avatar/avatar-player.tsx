@@ -379,7 +379,10 @@ export function AvatarPlayer({
       ) : null}
 
       {/* High-contrast subtitle bar: ALWAYS visible when captionsEnabled */}
-      <div className="bg-[#26202b] px-4 py-4 text-white sm:px-5">
+      <div
+        data-subtitle-bar="true"
+        className="bg-[#26202b] px-4 py-4 text-white sm:px-5"
+      >
         <div className="flex flex-wrap items-center justify-between gap-2 pb-1.5 text-xs text-[#e3dce7]">
           <span className="font-semibold">
             {speakerLabel ? `Subtitle · ${speakerLabel}` : "Subtitle Bahasa Indonesia"}
