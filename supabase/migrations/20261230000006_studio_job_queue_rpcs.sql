@@ -432,6 +432,7 @@ DECLARE
   v_job public.studio_jobs%ROWTYPE;
   v_asset public.studio_assets%ROWTYPE;
   v_claim_token uuid;
+  v_now timestamptz;
 BEGIN
   SELECT *
   INTO v_capacity
@@ -505,13 +506,15 @@ BEGIN
       CONTINUE;
     END IF;
 
+    v_now := clock_timestamp();
+
     IF v_asset.deleted_at IS NOT NULL OR v_asset.status = 'deleting' THEN
       UPDATE public.studio_jobs j
       SET
         status = 'cancelled',
         lease_until = NULL,
         heartbeat_at = NULL,
-        finished_at = coalesce(j.finished_at, now())
+        finished_at = coalesce(j.finished_at, v_now)
       WHERE j.id = v_job.id;
       CONTINUE;
     END IF;
@@ -537,9 +540,9 @@ BEGIN
       status = 'running',
       claim_token = v_claim_token,
       stage = coalesce(j.stage, 'validating'),
-      lease_until = now() + make_interval(secs => v_lease_secs),
-      heartbeat_at = now(),
-      started_at = coalesce(j.started_at, now())
+      lease_until = v_now + make_interval(secs => v_lease_secs),
+      heartbeat_at = v_now,
+      started_at = coalesce(j.started_at, v_now)
     WHERE j.id = v_job.id
     RETURNING * INTO v_job;
 
@@ -600,6 +603,7 @@ DECLARE
   v_live_active boolean := false;
   v_job public.studio_jobs%ROWTYPE;
   v_asset public.studio_assets%ROWTYPE;
+  v_now timestamptz;
 BEGIN
   IF p_job_id IS NULL OR p_claim_token IS NULL THEN
     RAISE EXCEPTION 'INVALID_INPUT' USING ERRCODE = '22023';
@@ -627,6 +631,8 @@ BEGIN
     RETURN;
   END IF;
 
+  v_now := clock_timestamp();
+
   IF v_job.status <> 'running' THEN
     RETURN QUERY SELECT false, false, v_job.status;
     RETURN;
@@ -637,7 +643,7 @@ BEGIN
     RETURN;
   END IF;
 
-  IF v_job.lease_until IS NOT NULL AND v_job.lease_until < now() THEN
+  IF v_job.lease_until IS NULL OR v_job.lease_until <= v_now THEN
     RETURN QUERY SELECT false, false, 'lease_expired'::text;
     RETURN;
   END IF;
@@ -654,7 +660,7 @@ BEGIN
       claim_token = NULL,
       lease_until = NULL,
       heartbeat_at = NULL,
-      finished_at = coalesce(j.finished_at, now())
+      finished_at = coalesce(j.finished_at, v_now)
     WHERE j.id = p_job_id;
     RETURN QUERY SELECT false, false, 'cancelled'::text;
     RETURN;
@@ -662,8 +668,8 @@ BEGIN
 
   UPDATE public.studio_jobs j
   SET
-    lease_until = now() + make_interval(secs => v_lease_secs),
-    heartbeat_at = now(),
+    lease_until = v_now + make_interval(secs => v_lease_secs),
+    heartbeat_at = v_now,
     stage = coalesce(v_stage, j.stage),
     -- studio-v1.md: never report progress = 100 before atomic commit.
     progress = CASE
@@ -705,6 +711,7 @@ AS $$
 DECLARE
   v_checkpoint text := nullif(btrim(coalesce(p_checkpoint_key, '')), '');
   v_job public.studio_jobs%ROWTYPE;
+  v_now timestamptz;
 BEGIN
   IF p_job_id IS NULL OR p_claim_token IS NULL THEN
     RAISE EXCEPTION 'INVALID_INPUT' USING ERRCODE = '22023';
@@ -720,6 +727,8 @@ BEGIN
     RAISE EXCEPTION 'RESOURCE_NOT_FOUND' USING ERRCODE = 'P0002';
   END IF;
 
+  v_now := clock_timestamp();
+
   IF v_job.status <> 'running' THEN
     RETURN QUERY SELECT v_job.id, v_job.status;
     RETURN;
@@ -729,7 +738,7 @@ BEGIN
     RAISE EXCEPTION 'STALE_CLAIM' USING ERRCODE = 'P0001';
   END IF;
 
-  IF v_job.lease_until IS NULL OR v_job.lease_until <= now() THEN
+  IF v_job.lease_until IS NULL OR v_job.lease_until <= v_now THEN
     RAISE EXCEPTION 'LEASE_EXPIRED' USING ERRCODE = 'P0001';
   END IF;
 
@@ -738,7 +747,7 @@ BEGIN
     status = 'paused',
     claim_token = NULL,
     lease_until = NULL,
-    heartbeat_at = now(),
+    heartbeat_at = v_now,
     checkpoint_key = coalesce(v_checkpoint, j.checkpoint_key),
     progress = CASE
       WHEN p_progress IS NULL THEN j.progress
@@ -779,6 +788,7 @@ DECLARE
   v_cand RECORD;
   v_job public.studio_jobs%ROWTYPE;
   v_asset public.studio_assets%ROWTYPE;
+  v_now timestamptz;
 BEGIN
   -- Select candidate IDs without holding locks, then lock in global order
   -- (studio_assets -> studio_jobs) with SKIP LOCKED to prevent AB-BA deadlocks.
@@ -787,7 +797,7 @@ BEGIN
     FROM public.studio_jobs j
     WHERE j.status = 'running'
       AND j.lease_until IS NOT NULL
-      AND j.lease_until < now()
+      AND j.lease_until <= clock_timestamp()
     ORDER BY j.lease_until ASC
     LIMIT 100
   LOOP
@@ -806,11 +816,14 @@ BEGIN
     FROM public.studio_jobs j
     WHERE j.id = v_cand.job_id
       AND j.status = 'running'
-      AND j.lease_until IS NOT NULL
-      AND j.lease_until < now()
     FOR UPDATE SKIP LOCKED;
 
     IF NOT FOUND THEN
+      CONTINUE;
+    END IF;
+
+    v_now := clock_timestamp();
+    IF v_job.lease_until IS NULL OR v_job.lease_until > v_now THEN
       CONTINUE;
     END IF;
 
@@ -821,7 +834,7 @@ BEGIN
         claim_token = NULL,
         lease_until = NULL,
         heartbeat_at = NULL,
-        finished_at = coalesce(j.finished_at, now())
+        finished_at = coalesce(j.finished_at, v_now)
       WHERE j.id = v_job.id;
 
       job_id := v_job.id;
@@ -856,7 +869,7 @@ BEGIN
         error_code = 'WORKER_RESTART',
         lease_until = NULL,
         heartbeat_at = NULL,
-        finished_at = now()
+        finished_at = v_now
       WHERE j.id = v_job.id;
 
       UPDATE public.studio_assets a
@@ -923,6 +936,7 @@ DECLARE
   v_prev_cue_end_ms integer;
   v_mode text;
   v_cues jsonb;
+  v_now timestamptz;
 BEGIN
   IF p_job_id IS NULL
     OR p_claim_token IS NULL
@@ -967,6 +981,8 @@ BEGIN
     RAISE EXCEPTION 'ASSET_DELETING' USING ERRCODE = 'P0001';
   END IF;
 
+  v_now := clock_timestamp();
+
   IF v_job.status <> 'running' THEN
     RAISE EXCEPTION 'JOB_NOT_RUNNING' USING ERRCODE = 'P0001';
   END IF;
@@ -975,7 +991,7 @@ BEGIN
     RAISE EXCEPTION 'STALE_CLAIM' USING ERRCODE = 'P0001';
   END IF;
 
-  IF v_job.lease_until IS NULL OR v_job.lease_until <= now() THEN
+  IF v_job.lease_until IS NULL OR v_job.lease_until <= v_now THEN
     RAISE EXCEPTION 'LEASE_EXPIRED' USING ERRCODE = 'P0001';
   END IF;
 
@@ -1119,8 +1135,8 @@ BEGIN
     stage = 'saving_manifest',
     progress = 100,
     lease_until = NULL,
-    heartbeat_at = now(),
-    finished_at = now()
+    heartbeat_at = v_now,
+    finished_at = v_now
   WHERE j.id = p_job_id;
 
   RETURN QUERY SELECT v_result_id, v_next_version, v_asset.id;
@@ -1161,6 +1177,7 @@ DECLARE
   v_is_permanent boolean;
   v_job public.studio_jobs%ROWTYPE;
   v_asset public.studio_assets%ROWTYPE;
+  v_now timestamptz;
 BEGIN
   IF p_job_id IS NULL OR p_claim_token IS NULL OR v_code = '' OR char_length(v_code) > 64 THEN
     RAISE EXCEPTION 'INVALID_INPUT' USING ERRCODE = '22023';
@@ -1187,6 +1204,8 @@ BEGIN
   WHERE j.id = p_job_id
   FOR UPDATE;
 
+  v_now := clock_timestamp();
+
   IF v_job.status <> 'running' THEN
     RETURN QUERY SELECT v_job.id, v_job.asset_id, v_job.status, v_job.attempt;
     RETURN;
@@ -1196,7 +1215,7 @@ BEGIN
     RAISE EXCEPTION 'STALE_CLAIM' USING ERRCODE = 'P0001';
   END IF;
 
-  IF v_job.lease_until IS NULL OR v_job.lease_until <= now() THEN
+  IF v_job.lease_until IS NULL OR v_job.lease_until <= v_now THEN
     RAISE EXCEPTION 'LEASE_EXPIRED' USING ERRCODE = 'P0001';
   END IF;
 
@@ -1207,7 +1226,7 @@ BEGIN
       claim_token = NULL,
       lease_until = NULL,
       heartbeat_at = NULL,
-      finished_at = coalesce(j.finished_at, now())
+      finished_at = coalesce(j.finished_at, v_now)
     WHERE j.id = p_job_id
     RETURNING * INTO v_job;
     RETURN QUERY SELECT v_job.id, v_job.asset_id, v_job.status, v_job.attempt;
@@ -1243,7 +1262,7 @@ BEGIN
       error_code = v_code,
       lease_until = NULL,
       heartbeat_at = NULL,
-      finished_at = now()
+      finished_at = v_now
     WHERE j.id = p_job_id
     RETURNING * INTO v_job;
 
@@ -1295,6 +1314,7 @@ DECLARE
   v_media_type text;
   v_asset_id uuid := gen_random_uuid();
   v_source_key text;
+  v_now timestamptz;
 BEGIN
   IF v_uid IS NULL THEN
     RAISE EXCEPTION 'AUTH_REQUIRED' USING ERRCODE = '42501';
@@ -1321,17 +1341,19 @@ BEGIN
     RAISE EXCEPTION 'STORAGE_CAPACITY' USING ERRCODE = 'P0001';
   END IF;
 
+  v_now := clock_timestamp();
+
   -- Atomically expire stale uploading reservations (>20 min) with exact-once release marker.
   WITH expired AS (
     UPDATE public.studio_assets a
     SET
       status = 'failed',
       source_verified_at = NULL,
-      capacity_released_at = coalesce(a.capacity_released_at, now())
+      capacity_released_at = coalesce(a.capacity_released_at, v_now)
     WHERE a.status = 'uploading'
       AND a.source_verified_at IS NULL
       AND a.capacity_released_at IS NULL
-      AND a.created_at <= now() - v_upload_ttl
+      AND a.created_at <= v_now - v_upload_ttl
     RETURNING a.bytes
   )
   SELECT coalesce(sum((e.bytes * 3) + 100000000), 0)::bigint
@@ -1419,22 +1441,25 @@ DECLARE
   v_ttl_mins integer := greatest(1, coalesce(p_ttl_minutes, 20));
   v_count integer := 0;
   v_bytes bigint := 0;
+  v_now timestamptz;
 BEGIN
   PERFORM 1
   FROM public.system_capacity sc
   WHERE sc.resource_key = 'global'
   FOR UPDATE;
 
+  v_now := clock_timestamp();
+
   WITH expired AS (
     UPDATE public.studio_assets a
     SET
       status = 'failed',
       source_verified_at = NULL,
-      capacity_released_at = coalesce(a.capacity_released_at, now())
+      capacity_released_at = coalesce(a.capacity_released_at, v_now)
     WHERE a.status = 'uploading'
       AND a.source_verified_at IS NULL
       AND a.capacity_released_at IS NULL
-      AND a.created_at <= now() - make_interval(mins => v_ttl_mins)
+      AND a.created_at <= v_now - make_interval(mins => v_ttl_mins)
     RETURNING a.bytes
   )
   SELECT

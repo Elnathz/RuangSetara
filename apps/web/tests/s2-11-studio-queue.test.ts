@@ -77,6 +77,14 @@ test("S2-11 SQL migration defines all 10 queue/recovery RPCs with SKIP LOCKED, L
   assert.match(sql, /RAISE EXCEPTION 'LEASE_EXPIRED'/)
   assert.match(sql, /'NO_SPEECH'/)
   assert.match(sql, /'WORKER_RESTART'/)
+
+  // Post-lock lease checks must use clock_timestamp() and reject NULL or <= v_now consistently
+  assert.match(sql, /v_now := clock_timestamp\(\)/)
+  assert.equal(
+    (sql.match(/IF v_job\.lease_until IS NULL OR v_job\.lease_until <= v_now THEN/g) ?? []).length,
+    4
+  )
+  assert.doesNotMatch(sql, /lease_until\s*<=?\s*now\(\)/)
 })
 
 test("parseRetryIdempotencyKey generates fallback key and rejects unsafe characters", () => {
