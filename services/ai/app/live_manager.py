@@ -252,9 +252,10 @@ class LiveBotManager:
             try:
                 await self._await_stopped(prev_task)
             except BaseException:
-                if self._pending_start is not None and self._pending_start[0] == my_gen:
-                    self._pending_start = None
-                pending_done.set()
+                async with self._lock:
+                    if self._pending_start is not None and self._pending_start[0] == my_gen:
+                        self._pending_start = None
+                    pending_done.set()
                 raise
 
         async with self._lock:
@@ -264,112 +265,114 @@ class LiveBotManager:
                 raise RuntimeError("Live bot startup was superseded or cancelled")
 
             self._pending_start = None
-            rules, manifest, glossary_version = self._catalog_loader()
-            rig_version = os.getenv("RIG_VERSION", "").strip() or "rs-humanoid-v1"
-            library_version = os.getenv("LIBRARY_VERSION", "").strip() or "rs-lib-v1"
-            variant = os.getenv("SIGN_VARIANT", "").strip() or "bisindo"
-            initial_seq, initial_speaker_epoch = self._epoch_high_water.get(
-                (room_id, room_epoch), (0, 0)
-            )
+            try:
+                rules, manifest, glossary_version = self._catalog_loader()
+                rig_version = os.getenv("RIG_VERSION", "").strip() or "rs-humanoid-v1"
+                library_version = os.getenv("LIBRARY_VERSION", "").strip() or "rs-lib-v1"
+                variant = os.getenv("SIGN_VARIANT", "").strip() or "bisindo"
+                initial_seq, initial_speaker_epoch = self._epoch_high_water.get(
+                    (room_id, room_epoch), (0, 0)
+                )
 
-            stop_event = asyncio.Event()
-            ready = asyncio.Event()
-            record = ActiveLiveBot(
-                room_id=room_id,
-                room_epoch=room_epoch,
-                context_id=context_id,
-                bot_identity=f"rs-bot-{room_id}",
-                stop_event=stop_event,
-                ready_event=ready,
-                attempt_id=attempt_id,
-                generation=my_gen,
-                speaker_epoch=initial_speaker_epoch,
-                last_seq=initial_seq if initial_seq > 0 else None,
-            )
+                stop_event = asyncio.Event()
+                ready = asyncio.Event()
+                record = ActiveLiveBot(
+                    room_id=room_id,
+                    room_epoch=room_epoch,
+                    context_id=context_id,
+                    bot_identity=f"rs-bot-{room_id}",
+                    stop_event=stop_event,
+                    ready_event=ready,
+                    attempt_id=attempt_id,
+                    generation=my_gen,
+                    speaker_epoch=initial_speaker_epoch,
+                    last_seq=initial_seq if initial_seq > 0 else None,
+                )
 
-            factory_kwargs: dict[str, Any] = {
-                "url": livekit_url,
-                "token": bot_token,
-                "room_id": room_id,
-                "room_epoch": room_epoch,
-                "participants": tuple(participants),
-                "context_id": context_id,
-                "worker": self._worker,
-                "rules": rules,
-                "manifest": manifest,
-                "variant": variant,
-                "rig_version": rig_version,
-                "library_version": library_version,
-                "glossary_version": glossary_version,
-            }
-            if _factory_accepts_kwarg(self._session_factory, "initial_seq"):
-                factory_kwargs["initial_seq"] = initial_seq
-            if _factory_accepts_kwarg(self._session_factory, "initial_speaker_epoch"):
-                factory_kwargs["initial_speaker_epoch"] = initial_speaker_epoch
-            if provider_room is not None and _factory_accepts_kwarg(
-                self._session_factory, "provider_room"
-            ):
-                factory_kwargs["provider_room"] = provider_room
+                factory_kwargs: dict[str, Any] = {
+                    "url": livekit_url,
+                    "token": bot_token,
+                    "room_id": room_id,
+                    "room_epoch": room_epoch,
+                    "participants": tuple(participants),
+                    "context_id": context_id,
+                    "worker": self._worker,
+                    "rules": rules,
+                    "manifest": manifest,
+                    "variant": variant,
+                    "rig_version": rig_version,
+                    "library_version": library_version,
+                    "glossary_version": glossary_version,
+                }
+                if _factory_accepts_kwarg(self._session_factory, "initial_seq"):
+                    factory_kwargs["initial_seq"] = initial_seq
+                if _factory_accepts_kwarg(self._session_factory, "initial_speaker_epoch"):
+                    factory_kwargs["initial_speaker_epoch"] = initial_speaker_epoch
+                if provider_room is not None and _factory_accepts_kwarg(
+                    self._session_factory, "provider_room"
+                ):
+                    factory_kwargs["provider_room"] = provider_room
 
-            async def _runner() -> None:
-                try:
-                    async with self._session_factory(**factory_kwargs) as session:
-                        async with self._lock:
-                            if (
-                                stop_event.is_set()
-                                or self._active is not record
-                                or self._generation != my_gen
-                            ):
-                                session.invalidate()
+                async def _runner() -> None:
+                    try:
+                        async with self._session_factory(**factory_kwargs) as session:
+                            async with self._lock:
+                                if (
+                                    stop_event.is_set()
+                                    or self._active is not record
+                                    or self._generation != my_gen
+                                ):
+                                    session.invalidate()
+                                    ready.set()
+                                    return
+                                record.session = session
+                                self._sync_from_bridge(record)
+                                self._last_disrupted.pop(room_id, None)
                                 ready.set()
-                                return
-                            record.session = session
-                            self._sync_from_bridge(record)
-                            self._last_disrupted.pop(room_id, None)
+
+                            stop_wait = asyncio.create_task(stop_event.wait())
+                            inv_wait = asyncio.create_task(session.invalidated.wait())
+                            try:
+                                done, pending = await asyncio.wait(
+                                    {stop_wait, inv_wait},
+                                    return_when=asyncio.FIRST_COMPLETED,
+                                )
+                                for pending_task in pending:
+                                    pending_task.cancel()
+                                if inv_wait in done and not stop_event.is_set():
+                                    async with self._lock:
+                                        if not stop_event.is_set() and self._active is record:
+                                            self._record_disrupted_locked(record)
+                            finally:
+                                for waiter in (stop_wait, inv_wait):
+                                    if not waiter.done():
+                                        waiter.cancel()
+                    except asyncio.CancelledError:
+                        if not ready.is_set():
                             ready.set()
+                        raise
+                    except Exception as exc:
+                        logger.warning(
+                            "Live bot session failed for room=%s epoch=%s: %s",
+                            room_id,
+                            room_epoch,
+                            type(exc).__name__,
+                        )
+                        async with self._lock:
+                            if not stop_event.is_set() and self._active is record:
+                                self._record_disrupted_locked(record)
+                        if not ready.is_set():
+                            record.startup_error.append(exc)
+                            ready.set()
+                    finally:
+                        record.session = None
 
-                        stop_wait = asyncio.create_task(stop_event.wait())
-                        inv_wait = asyncio.create_task(session.invalidated.wait())
-                        try:
-                            done, pending = await asyncio.wait(
-                                {stop_wait, inv_wait},
-                                return_when=asyncio.FIRST_COMPLETED,
-                            )
-                            for pending_task in pending:
-                                pending_task.cancel()
-                            if inv_wait in done and not stop_event.is_set():
-                                async with self._lock:
-                                    if not stop_event.is_set() and self._active is record:
-                                        self._record_disrupted_locked(record)
-                        finally:
-                            for waiter in (stop_wait, inv_wait):
-                                if not waiter.done():
-                                    waiter.cancel()
-                except asyncio.CancelledError:
-                    if not ready.is_set():
-                        ready.set()
-                    raise
-                except Exception as exc:
-                    logger.warning(
-                        "Live bot session failed for room=%s epoch=%s: %s",
-                        room_id,
-                        room_epoch,
-                        type(exc).__name__,
-                    )
-                    async with self._lock:
-                        if not stop_event.is_set() and self._active is record:
-                            self._record_disrupted_locked(record)
-                    if not ready.is_set():
-                        record.startup_error.append(exc)
-                        ready.set()
-                finally:
-                    record.session = None
-
-            record.task = asyncio.create_task(
-                _runner(), name=f"rs-live-bot-{room_id}-e{room_epoch}"
-            )
-            self._active = record
-            pending_done.set()
+                record.task = asyncio.create_task(
+                    _runner(), name=f"rs-live-bot-{room_id}-e{room_epoch}"
+                )
+                self._active = record
+            finally:
+                pending_done.set()
 
         # Release self._lock while waiting for LiveKit connection so stop_session can
         # cancel an in-flight startup immediately. Timeout (default 8s) sits below web's 10s.
@@ -522,13 +525,41 @@ class LiveBotManager:
         async with self._lock:
             active = self._active
             if active is not None and active.room_id == room_id:
+                is_starting = (
+                    not active.ready_event.is_set()
+                    and not active.stop_event.is_set()
+                    and active.task is not None
+                    and not active.task.done()
+                )
+                if is_starting:
+                    data = self._serialize(active)
+                    data["starting"] = True
+                    return data
                 if active.task is not None and active.task.done():
                     self._record_disrupted_locked(active)
                 else:
                     self._sync_from_bridge(active)
-                return self._serialize(active)
+                data = self._serialize(active)
+                data["starting"] = False
+                return data
+            if self._pending_start is not None and self._pending_start[1] == room_id:
+                _, _, pending_epoch, _, _ = self._pending_start
+                return {
+                    "room_id": str(room_id),
+                    "room_epoch": pending_epoch,
+                    "bot_identity": f"rs-bot-{room_id}",
+                    "active_speaker_id": None,
+                    "speaker_epoch": 0,
+                    "last_seq": None,
+                    "recent_segments": [],
+                    "status": "disrupted",
+                    "reason": "bot_error",
+                    "starting": True,
+                }
             if room_id in self._last_disrupted:
-                return dict(self._last_disrupted[room_id])
+                data = dict(self._last_disrupted[room_id])
+                data["starting"] = False
+                return data
             return {
                 "room_id": str(room_id),
                 "room_epoch": None,
@@ -539,6 +570,7 @@ class LiveBotManager:
                 "recent_segments": [],
                 "status": "disrupted",
                 "reason": "bot_error",
+                "starting": False,
             }
 
     async def shutdown(self) -> None:

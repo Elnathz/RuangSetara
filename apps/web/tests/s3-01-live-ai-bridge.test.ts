@@ -4,10 +4,12 @@ import test from "node:test"
 import {
   getAiLiveSessionStatus,
   normalizeLiveBridgeStatus,
+  reconcileActiveMeetingBotStart,
   setAiLiveSpeaker,
   startAiLiveSession,
   stopAiLiveSession,
   validateSpeakerFloorInput,
+  type AiLiveSessionStatus,
 } from "../lib/server/ai-live-client.ts"
 import { createLiveKitBotToken } from "../lib/server/livekit.ts"
 
@@ -284,4 +286,255 @@ test("startAiLiveSession sends attempt-scoped DELETE stop reconciliation on time
       "/internal/v1/live/sessions/00000000-0000-4000-8000-000000000901?room_epoch=3&attempt_id=attempt-timeout-1"
     )
   )
+})
+
+function makeAiStatus(overrides: Partial<AiLiveSessionStatus>): AiLiveSessionStatus {
+  return {
+    room_id: "00000000-0000-4000-8000-000000000901",
+    room_epoch: 1,
+    bot_identity: "rs-bot-00000000-0000-4000-8000-000000000901",
+    active_speaker_id: null,
+    speaker_epoch: 0,
+    last_seq: null,
+    recent_segments: [],
+    status: "idle",
+    reason: null,
+    ...overrides,
+  }
+}
+
+test("reconcileActiveMeetingBotStart never bumps epoch or replaces healthy bot on GET timeout/503", async () => {
+  for (const failure of [
+    { ok: false as const, status: 503, reason: "bot_error" as const, timedOut: true },
+    { ok: false as const, status: 503, reason: "bot_error" as const },
+  ]) {
+    let bumpCalls = 0
+    let startCalls = 0
+    const res = await reconcileActiveMeetingBotStart({
+      initialRoomEpoch: 2,
+      getStatus: async () => failure,
+      bumpEpoch: async () => {
+        bumpCalls += 1
+        return { kind: "updated", roomEpoch: 3, status: "active" }
+      },
+      readCurrentMeeting: async () => ({ kind: "found", roomEpoch: 2, status: "active" }),
+      startBot: async () => {
+        startCalls += 1
+        return { ok: true, data: makeAiStatus({ room_epoch: 3 }) }
+      },
+    })
+
+    assert.equal(res.action, "skip_uncertain")
+    assert.equal(res.roomEpoch, 2)
+    assert.equal(res.translationStatus, "disrupted")
+    assert.equal(bumpCalls, 0)
+    assert.equal(startCalls, 0)
+  }
+})
+
+test("reconcileActiveMeetingBotStart skips bot start when meeting ended concurrently or DB read/write fails", async () => {
+  // 1. Meeting ended concurrently with retry (CAS returns 0 rows, re-read shows ended)
+  let startCalls = 0
+  const endedRes = await reconcileActiveMeetingBotStart({
+    initialRoomEpoch: 2,
+    getStatus: async () => ({
+      ok: true,
+      data: makeAiStatus({ room_epoch: null, bot_identity: null, status: "disrupted", reason: "bot_error" }),
+    }),
+    bumpEpoch: async () => ({ kind: "not_updated" }),
+    readCurrentMeeting: async () => ({ kind: "found", roomEpoch: 2, status: "ended" }),
+    startBot: async () => {
+      startCalls += 1
+      return { ok: true, data: makeAiStatus({ room_epoch: 3 }) }
+    },
+  })
+  assert.equal(endedRes.action, "skip_not_active")
+  assert.equal(endedRes.roomEpoch, 2)
+  assert.equal(startCalls, 0)
+
+  // 2. DB write failure on CAS UPDATE
+  const writeErrRes = await reconcileActiveMeetingBotStart({
+    initialRoomEpoch: 2,
+    getStatus: async () => ({
+      ok: true,
+      data: makeAiStatus({ room_epoch: 2, status: "disrupted", reason: "bot_error" }),
+    }),
+    bumpEpoch: async () => ({ kind: "error" }),
+    readCurrentMeeting: async () => ({ kind: "found", roomEpoch: 2, status: "active" }),
+    startBot: async () => {
+      startCalls += 1
+      return { ok: true, data: makeAiStatus({ room_epoch: 3 }) }
+    },
+  })
+  assert.equal(writeErrRes.action, "skip_db_error")
+  assert.equal(writeErrRes.roomEpoch, 2)
+  assert.equal(startCalls, 0)
+
+  // 3. DB read failure after 0-row CAS UPDATE
+  const readErrRes = await reconcileActiveMeetingBotStart({
+    initialRoomEpoch: 2,
+    getStatus: async () => ({
+      ok: true,
+      data: makeAiStatus({ room_epoch: null, bot_identity: null, status: "disrupted", reason: "bot_error" }),
+    }),
+    bumpEpoch: async () => ({ kind: "not_updated" }),
+    readCurrentMeeting: async () => ({ kind: "error" }),
+    startBot: async () => {
+      startCalls += 1
+      return { ok: true, data: makeAiStatus({ room_epoch: 3 }) }
+    },
+  })
+  assert.equal(readErrRes.action, "skip_db_error")
+  assert.equal(readErrRes.roomEpoch, 2)
+  assert.equal(startCalls, 0)
+
+  // 4. Another concurrent retry already bumped room_epoch while meeting stayed active
+  const raceRes = await reconcileActiveMeetingBotStart({
+    initialRoomEpoch: 2,
+    getStatus: async () => ({
+      ok: true,
+      data: makeAiStatus({ room_epoch: null, bot_identity: null, status: "disrupted", reason: "bot_error" }),
+    }),
+    bumpEpoch: async () => ({ kind: "not_updated" }),
+    readCurrentMeeting: async () => ({ kind: "found", roomEpoch: 3, status: "active" }),
+    startBot: async () => {
+      startCalls += 1
+      return { ok: true, data: makeAiStatus({ room_epoch: 3 }) }
+    },
+  })
+  assert.equal(raceRes.action, "skip_concurrent_bump")
+  assert.equal(raceRes.roomEpoch, 3)
+  assert.equal(startCalls, 0)
+})
+
+test("reconcileActiveMeetingBotStart bumps epoch and restarts only when bot is confirmed missing/disrupted and CAS succeeds", async () => {
+  const startedEpochs: number[] = []
+  const res = await reconcileActiveMeetingBotStart({
+    initialRoomEpoch: 2,
+    getStatus: async () => ({
+      ok: true,
+      data: makeAiStatus({ room_epoch: null, bot_identity: null, status: "disrupted", reason: "bot_error" }),
+    }),
+    bumpEpoch: async (expected) => {
+      assert.equal(expected, 2)
+      return { kind: "updated", roomEpoch: 3, status: "active" }
+    },
+    readCurrentMeeting: async () => ({ kind: "found", roomEpoch: 3, status: "active" }),
+    startBot: async (epoch) => {
+      startedEpochs.push(epoch)
+      return { ok: true, data: makeAiStatus({ room_epoch: epoch, status: "idle" }) }
+    },
+  })
+
+  assert.equal(res.action, "restarted")
+  assert.equal(res.roomEpoch, 3)
+  assert.equal(res.translationStatus, "ready")
+  assert.deepEqual(startedEpochs, [3])
+})
+
+test("reconcileActiveMeetingBotStart protects in-flight startup, keeps healthy sessions, and preserves bumped epoch if startBot throws", async () => {
+  // 1. In-flight starting bot must not be bumped or restarted
+  let bumpCalls = 0
+  let startCalls = 0
+  const startingRes = await reconcileActiveMeetingBotStart({
+    initialRoomEpoch: 2,
+    getStatus: async () => ({
+      ok: true,
+      data: makeAiStatus({
+        room_epoch: 2,
+        status: "disrupted",
+        reason: "bot_error",
+        starting: true,
+      }),
+    }),
+    bumpEpoch: async () => {
+      bumpCalls += 1
+      return { kind: "updated", roomEpoch: 3, status: "active" }
+    },
+    readCurrentMeeting: async () => ({ kind: "found", roomEpoch: 2, status: "active" }),
+    startBot: async () => {
+      startCalls += 1
+      return { ok: true, data: makeAiStatus({ room_epoch: 3 }) }
+    },
+  })
+  assert.equal(startingRes.action, "skip_starting")
+  assert.equal(startingRes.roomEpoch, 2)
+  assert.equal(bumpCalls, 0)
+  assert.equal(startCalls, 0)
+
+  // 2. Healthy same-epoch or higher-epoch bot stays untouched
+  for (const epoch of [2, 3]) {
+    const healthyRes = await reconcileActiveMeetingBotStart({
+      initialRoomEpoch: 2,
+      getStatus: async () => ({
+        ok: true,
+        data: makeAiStatus({ room_epoch: epoch, status: "idle" }),
+      }),
+      bumpEpoch: async () => {
+        bumpCalls += 1
+        return { kind: "updated", roomEpoch: epoch + 1, status: "active" }
+      },
+      readCurrentMeeting: async () => ({ kind: "found", roomEpoch: epoch, status: "active" }),
+      startBot: async () => {
+        startCalls += 1
+        return { ok: true, data: makeAiStatus({ room_epoch: epoch + 1 }) }
+      },
+    })
+    assert.equal(healthyRes.action, "keep_healthy")
+    assert.equal(healthyRes.roomEpoch, epoch)
+    assert.equal(healthyRes.translationStatus, "ready")
+  }
+  assert.equal(bumpCalls, 0)
+  assert.equal(startCalls, 0)
+
+  // 3. bumpEpoch returning non-active status skips startBot
+  const bumpEndedRes = await reconcileActiveMeetingBotStart({
+    initialRoomEpoch: 2,
+    getStatus: async () => ({
+      ok: true,
+      data: makeAiStatus({ room_epoch: null, bot_identity: null, status: "disrupted", reason: "bot_error" }),
+    }),
+    bumpEpoch: async () => ({ kind: "updated", roomEpoch: 3, status: "ended" }),
+    readCurrentMeeting: async () => ({ kind: "found", roomEpoch: 3, status: "ended" }),
+    startBot: async () => {
+      startCalls += 1
+      return { ok: true, data: makeAiStatus({ room_epoch: 3 }) }
+    },
+  })
+  assert.equal(bumpEndedRes.action, "skip_not_active")
+  assert.equal(startCalls, 0)
+
+  // 4. readCurrentMeeting -> not_found skips startBot
+  const notFoundRes = await reconcileActiveMeetingBotStart({
+    initialRoomEpoch: 2,
+    getStatus: async () => ({
+      ok: true,
+      data: makeAiStatus({ room_epoch: null, bot_identity: null, status: "disrupted", reason: "bot_error" }),
+    }),
+    bumpEpoch: async () => ({ kind: "not_updated" }),
+    readCurrentMeeting: async () => ({ kind: "not_found" }),
+    startBot: async () => {
+      startCalls += 1
+      return { ok: true, data: makeAiStatus({ room_epoch: 3 }) }
+    },
+  })
+  assert.equal(notFoundRes.action, "skip_db_error")
+  assert.equal(startCalls, 0)
+
+  // 5. startBot throwing after CAS commit preserves the bumped epoch (3, not stale 2)
+  const thrownRes = await reconcileActiveMeetingBotStart({
+    initialRoomEpoch: 2,
+    getStatus: async () => ({
+      ok: true,
+      data: makeAiStatus({ room_epoch: null, bot_identity: null, status: "disrupted", reason: "bot_error" }),
+    }),
+    bumpEpoch: async () => ({ kind: "updated", roomEpoch: 3, status: "active" }),
+    readCurrentMeeting: async () => ({ kind: "found", roomEpoch: 3, status: "active" }),
+    startBot: async () => {
+      throw new Error("LiveKit token creation failed")
+    },
+  })
+  assert.equal(thrownRes.action, "restarted")
+  assert.equal(thrownRes.roomEpoch, 3)
+  assert.equal(thrownRes.translationStatus, "disrupted")
 })

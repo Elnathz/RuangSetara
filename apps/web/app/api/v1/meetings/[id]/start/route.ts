@@ -1,6 +1,7 @@
 import {
   getAiLiveSessionStatus,
   normalizeLiveBridgeStatus,
+  reconcileActiveMeetingBotStart,
   startAiLiveSession,
 } from "@/lib/server/ai-live-client"
 import {
@@ -160,61 +161,19 @@ export async function POST(
     }
 
     // Start internal AI translation bot (best-effort: media room stays active if AI is degraded, per TDD §7).
-    // Distinguish idempotent retry (already healthy bot on the same room_epoch) from a genuine restart.
-    // On a genuine restart of an already-active meeting (e.g. AI process replaced), advance room_epoch
-    // in DB while keeping provider_room unchanged so connected human participants stay in LiveKit
-    // and clients cleanly reset seq/speaker_epoch per live-v1.md.
+    // For retries on an already-active meeting, distinguish healthy / uncertain (timeout/503) /
+    // confirmed-missing states and verify DB status === "active" + valid epoch before starting a new bot.
     let effectiveRoomEpoch = row.room_epoch
     let translationStatus: "ready" | "disrupted" = "disrupted"
     try {
-      let alreadyHealthy = false
-      if (row.was_already_active) {
-        const existing = await getAiLiveSessionStatus({
-          roomId: row.id,
-          requestId,
-        })
-        if (
-          existing.ok &&
-          existing.data.room_epoch === row.room_epoch &&
-          normalizeLiveBridgeStatus(existing.data.status, existing.data.reason).status !==
-            "disrupted"
-        ) {
-          alreadyHealthy = true
-          translationStatus = "ready"
-        } else {
-          const admin = createSupabaseAdminClient()
-          const nextEpoch = row.room_epoch + 1
-          const { data: bumped } = await admin
-            .from("meetings")
-            .update({ room_epoch: nextEpoch })
-            .eq("id", row.id)
-            .eq("status", "active")
-            .eq("room_epoch", row.room_epoch)
-            .select("room_epoch")
-            .maybeSingle<{ room_epoch: number }>()
-          if (bumped && typeof bumped.room_epoch === "number") {
-            effectiveRoomEpoch = bumped.room_epoch
-          } else {
-            const { data: current } = await admin
-              .from("meetings")
-              .select("room_epoch")
-              .eq("id", row.id)
-              .maybeSingle<{ room_epoch: number }>()
-            if (current && typeof current.room_epoch === "number") {
-              effectiveRoomEpoch = current.room_epoch
-            }
-          }
-        }
-      }
-
-      if (!alreadyHealthy) {
+      const startBotForEpoch = async (targetEpoch: number) => {
         const botCreds = await createLiveKitBotToken({
           roomId: row.id,
           providerRoom: row.provider_room,
         })
-        const aiRes = await startAiLiveSession({
+        return startAiLiveSession({
           roomId: row.id,
-          roomEpoch: effectiveRoomEpoch,
+          roomEpoch: targetEpoch,
           providerRoom: row.provider_room,
           livekitUrl: botCreds.livekitUrl,
           botToken: botCreds.token,
@@ -222,6 +181,78 @@ export async function POST(
           contextId: row.context_id,
           requestId,
         })
+      }
+
+      if (row.was_already_active) {
+        const admin = createSupabaseAdminClient()
+        const reconciled = await reconcileActiveMeetingBotStart({
+          initialRoomEpoch: row.room_epoch,
+          getStatus: () =>
+            getAiLiveSessionStatus({
+              roomId: row.id,
+              requestId,
+            }),
+          bumpEpoch: async (expectedEpoch) => {
+            const { data: bumped, error: bumpError } = await admin
+              .from("meetings")
+              .update({ room_epoch: expectedEpoch + 1 })
+              .eq("id", row.id)
+              .eq("status", "active")
+              .eq("room_epoch", expectedEpoch)
+              .select("room_epoch, status")
+              .maybeSingle<{ room_epoch: number; status: string }>()
+            if (bumpError) {
+              return { kind: "error" }
+            }
+            if (!bumped) {
+              return { kind: "not_updated" }
+            }
+            if (
+              bumped.status === "active" &&
+              Number.isInteger(bumped.room_epoch) &&
+              bumped.room_epoch >= 1
+            ) {
+              // Persist the bumped epoch immediately so downstream errors never return a stale epoch.
+              effectiveRoomEpoch = bumped.room_epoch
+            }
+            return {
+              kind: "updated",
+              roomEpoch: bumped.room_epoch,
+              status: bumped.status,
+            }
+          },
+          readCurrentMeeting: async () => {
+            const { data: current, error: readError } = await admin
+              .from("meetings")
+              .select("room_epoch, status")
+              .eq("id", row.id)
+              .maybeSingle<{ room_epoch: number; status: string }>()
+            if (readError) {
+              return { kind: "error" }
+            }
+            if (!current) {
+              return { kind: "not_found" }
+            }
+            return {
+              kind: "found",
+              roomEpoch: current.room_epoch,
+              status: current.status,
+            }
+          },
+          startBot: startBotForEpoch,
+        })
+
+        if (reconciled.action === "skip_not_active") {
+          return apiError(
+            "ROOM_NOT_ACTIVE",
+            "Pertemuan sudah berakhir atau dibatalkan dan tidak dapat dimulai kembali.",
+            { status: 409, requestId }
+          )
+        }
+        effectiveRoomEpoch = reconciled.roomEpoch
+        translationStatus = reconciled.translationStatus
+      } else {
+        const aiRes = await startBotForEpoch(effectiveRoomEpoch)
         if (
           aiRes.ok &&
           normalizeLiveBridgeStatus(aiRes.data.status, aiRes.data.reason).status !==
@@ -230,7 +261,10 @@ export async function POST(
           translationStatus = "ready"
         }
       }
-    } catch {
+    } catch (aiErr) {
+      if (aiErr instanceof SupabaseConfigError) {
+        console.error("[meetings/start] SUPABASE_SECRET_KEY missing during active retry reconciliation")
+      }
       translationStatus = "disrupted"
     }
 

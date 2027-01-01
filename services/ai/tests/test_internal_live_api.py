@@ -746,3 +746,123 @@ def test_cross_manager_restart_and_delayed_attempt_delete_preserves_bot_b():
         await manager_b.shutdown()
 
     asyncio.run(scenario())
+
+
+def test_get_status_reports_starting_flag_during_inflight_connect():
+    async def scenario():
+        room_id = uuid4()
+        connect_started = asyncio.Event()
+        release_connect = asyncio.Event()
+
+        @asynccontextmanager
+        async def slow_session(**kwargs):
+            connect_started.set()
+            await release_connect.wait()
+            yield _FakeSession(kwargs["room_id"], kwargs["room_epoch"])
+
+        manager = LiveBotManager(
+            session_factory=slow_session,
+            catalog_loader=lambda: ((), {}, "v1"),
+        )
+        start_task = asyncio.create_task(
+            manager.start_session(
+                room_id=room_id,
+                room_epoch=2,
+                livekit_url="wss://livekit.example.invalid",
+                bot_token="header.payload.signature",
+                participants=[],
+                context_id="general",
+            )
+        )
+        await asyncio.wait_for(connect_started.wait(), timeout=0.5)
+
+        mid_status = await manager.get_status(room_id=room_id)
+        assert mid_status["starting"] is True
+        assert mid_status["room_epoch"] == 2
+        assert mid_status["status"] == "disrupted"
+
+        release_connect.set()
+        await asyncio.wait_for(start_task, timeout=0.5)
+
+        ready_status = await manager.get_status(room_id=room_id)
+        assert ready_status["starting"] is False
+        assert ready_status["status"] == "idle"
+        await manager.shutdown()
+
+    asyncio.run(scenario())
+
+
+def test_catalog_loader_exception_wakes_coalesced_waiter_immediately():
+    async def scenario():
+        room_a, room_b = uuid4(), uuid4()
+        a_cleanup_started = asyncio.Event()
+        release_a_cleanup = asyncio.Event()
+
+        @asynccontextmanager
+        async def controlled_session(**kwargs):
+            sess = _FakeSession(kwargs["room_id"], kwargs["room_epoch"])
+            try:
+                yield sess
+            finally:
+                sess.invalidate()
+                if kwargs["room_id"] == room_a:
+                    a_cleanup_started.set()
+                    await release_a_cleanup.wait()
+
+        call_count = 0
+
+        def flaky_catalog():
+            nonlocal call_count
+            call_count += 1
+            if call_count >= 2:
+                raise RuntimeError("catalog broken")
+            return (), {}, "v1"
+
+        manager = LiveBotManager(
+            session_factory=controlled_session,
+            catalog_loader=flaky_catalog,
+            startup_timeout=5.0,
+        )
+        await manager.start_session(
+            room_id=room_a,
+            room_epoch=1,
+            livekit_url="wss://livekit.example.invalid",
+            bot_token="header.payload.signature",
+            participants=[],
+            context_id="general",
+        )
+
+        t1 = asyncio.create_task(
+            manager.start_session(
+                room_id=room_b,
+                room_epoch=1,
+                livekit_url="wss://livekit.example.invalid",
+                bot_token="header.payload.signature",
+                participants=[],
+                context_id="general",
+            )
+        )
+        await asyncio.wait_for(a_cleanup_started.wait(), timeout=0.5)
+        t2 = asyncio.create_task(
+            manager.start_session(
+                room_id=room_b,
+                room_epoch=1,
+                livekit_url="wss://livekit.example.invalid",
+                bot_token="header.payload.signature",
+                participants=[],
+                context_id="general",
+            )
+        )
+        await asyncio.sleep(0.02)
+        release_a_cleanup.set()
+
+        # Both callers must fail fast (well under startup_timeout=5.0s).
+        for task in (t1, t2):
+            try:
+                await asyncio.wait_for(task, timeout=0.5)
+                assert False, "Expected RuntimeError from catalog failure"
+            except RuntimeError:
+                pass
+        await manager.shutdown()
+
+    asyncio.run(scenario())

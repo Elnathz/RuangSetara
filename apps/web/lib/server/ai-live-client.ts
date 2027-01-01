@@ -53,6 +53,7 @@ export interface AiLiveSessionStatus {
   recent_segments: LiveRecentSegment[]
   status: LiveTranslationStatus
   reason: LiveTranslationReason
+  starting?: boolean
 }
 
 export interface AiLiveSpeakerResult {
@@ -355,4 +356,176 @@ export async function getAiLiveSessionStatus(
       config,
     }
   )
+}
+
+export type ActiveBotBumpEpochResult =
+  | { kind: "updated"; roomEpoch: number; status: string }
+  | { kind: "not_updated" }
+  | { kind: "error" }
+
+export type ActiveBotReadMeetingResult =
+  | { kind: "found"; roomEpoch: number; status: string }
+  | { kind: "not_found" }
+  | { kind: "error" }
+
+export interface ActiveBotReconcileResult {
+  action:
+    | "keep_healthy"
+    | "skip_starting"
+    | "skip_uncertain"
+    | "skip_not_active"
+    | "skip_db_error"
+    | "skip_concurrent_bump"
+    | "restarted"
+  roomEpoch: number
+  translationStatus: "ready" | "disrupted"
+}
+
+export async function reconcileActiveMeetingBotStart(deps: {
+  initialRoomEpoch: number
+  getStatus: () => Promise<AiBridgeResult<AiLiveSessionStatus>>
+  bumpEpoch: (expectedEpoch: number) => Promise<ActiveBotBumpEpochResult>
+  readCurrentMeeting: () => Promise<ActiveBotReadMeetingResult>
+  startBot: (roomEpoch: number) => Promise<AiBridgeResult<AiLiveSessionStatus>>
+}): Promise<ActiveBotReconcileResult> {
+  const existing = await deps.getStatus()
+  if (!existing.ok) {
+    // Timeout, 503, or network error does not confirm the bot is gone.
+    // Preserve room_epoch and avoid starting a competing replacement bot.
+    return {
+      action: "skip_uncertain",
+      roomEpoch: deps.initialRoomEpoch,
+      translationStatus: "disrupted",
+    }
+  }
+
+  const normalizedExisting = normalizeLiveBridgeStatus(
+    existing.data.status,
+    existing.data.reason
+  )
+  const existingEpoch = existing.data.room_epoch
+  const validExistingEpoch =
+    typeof existingEpoch === "number" &&
+    Number.isInteger(existingEpoch) &&
+    existingEpoch >= 1
+      ? existingEpoch
+      : null
+
+  // Do not interrupt or bump room_epoch while an initial bot connect is still in flight.
+  if (
+    existing.data.starting === true &&
+    validExistingEpoch !== null &&
+    validExistingEpoch >= deps.initialRoomEpoch
+  ) {
+    return {
+      action: "skip_starting",
+      roomEpoch: validExistingEpoch,
+      translationStatus: "disrupted",
+    }
+  }
+
+  if (
+    validExistingEpoch === deps.initialRoomEpoch &&
+    normalizedExisting.status !== "disrupted"
+  ) {
+    return {
+      action: "keep_healthy",
+      roomEpoch: deps.initialRoomEpoch,
+      translationStatus: "ready",
+    }
+  }
+
+  if (
+    validExistingEpoch !== null &&
+    validExistingEpoch > deps.initialRoomEpoch &&
+    normalizedExisting.status !== "disrupted"
+  ) {
+    return {
+      action: "keep_healthy",
+      roomEpoch: validExistingEpoch,
+      translationStatus: "ready",
+    }
+  }
+
+  // Only reached when AI responded HTTP 200 confirming the session is absent
+  // (room_epoch === null), disrupted, or stuck on an older epoch.
+  const bump = await deps.bumpEpoch(deps.initialRoomEpoch)
+  if (bump.kind === "error") {
+    return {
+      action: "skip_db_error",
+      roomEpoch: deps.initialRoomEpoch,
+      translationStatus: "disrupted",
+    }
+  }
+
+  let effectiveEpoch: number
+  if (bump.kind === "updated") {
+    if (
+      bump.status !== "active" ||
+      !Number.isInteger(bump.roomEpoch) ||
+      bump.roomEpoch < 1
+    ) {
+      return {
+        action: bump.status !== "active" ? "skip_not_active" : "skip_db_error",
+        roomEpoch: deps.initialRoomEpoch,
+        translationStatus: "disrupted",
+      }
+    }
+    effectiveEpoch = bump.roomEpoch
+  } else {
+    // CAS matched 0 rows: confirm why before doing anything.
+    const current = await deps.readCurrentMeeting()
+    if (current.kind === "error" || current.kind === "not_found") {
+      return {
+        action: "skip_db_error",
+        roomEpoch: deps.initialRoomEpoch,
+        translationStatus: "disrupted",
+      }
+    }
+    if (current.status !== "active") {
+      return {
+        action: "skip_not_active",
+        roomEpoch: Number.isInteger(current.roomEpoch) && current.roomEpoch >= 1
+          ? current.roomEpoch
+          : deps.initialRoomEpoch,
+        translationStatus: "disrupted",
+      }
+    }
+    if (!Number.isInteger(current.roomEpoch) || current.roomEpoch <= deps.initialRoomEpoch) {
+      return {
+        action: "skip_db_error",
+        roomEpoch: deps.initialRoomEpoch,
+        translationStatus: "disrupted",
+      }
+    }
+    // Another concurrent retry won the CAS bump and owns starting the new epoch bot.
+    return {
+      action: "skip_concurrent_bump",
+      roomEpoch: current.roomEpoch,
+      translationStatus: "disrupted",
+    }
+  }
+
+  let aiRes: AiBridgeResult<AiLiveSessionStatus>
+  try {
+    aiRes = await deps.startBot(effectiveEpoch)
+  } catch {
+    return {
+      action: "restarted",
+      roomEpoch: effectiveEpoch,
+      translationStatus: "disrupted",
+    }
+  }
+  const translationStatus =
+    aiRes.ok &&
+    normalizeLiveBridgeStatus(aiRes.data.status, aiRes.data.reason).status !==
+      "disrupted"
+      ? "ready"
+      : "disrupted"
+
+  return {
+    action: "restarted",
+    roomEpoch: effectiveEpoch,
+    translationStatus,
+  }
 }

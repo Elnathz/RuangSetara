@@ -55,7 +55,7 @@ class StartLiveSessionRequest(BaseModel):
     livekit_url: str = Field(min_length=5, max_length=512)
     bot_token: str = Field(min_length=10, max_length=4096)
     participants: list[UUID] = Field(default_factory=list, max_length=10)
-    context_id: Literal["general", "ipa_wujud", "math_bangun_datar", "db_basic"] = "general"
+    context_id: Literal["general", "ipa_wujud", "math_bangun_datar", "pti_basic", "db_basic"] = "general"
     attempt_id: str | None = Field(default=None, max_length=128)
     provider_room: str | None = Field(default=None, max_length=256)
 
