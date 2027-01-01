@@ -49,6 +49,7 @@ import {
   refreshAccountSession,
   subscribeAccountSession,
 } from "@/features/auth/account-session"
+import type { RemoteTrack } from "livekit-client"
 import type { SequenceCueChangeEvent } from "@/features/avatar/vrm-engine"
 import {
   CHAT_RATE_LIMIT_COUNT,
@@ -165,6 +166,56 @@ function formatElapsedClock(totalSeconds: number): string {
   const mins = Math.floor((safe % 3600) / 60)
   const secs = safe % 60
   return [hours, mins, secs].map((v) => String(v).padStart(2, "0")).join(":")
+}
+
+function createPreviewSimulatedCameraTrack(
+  label: string,
+  accentHex: string
+): { track: RemoteTrack; stop: () => void } | null {
+  if (typeof document === "undefined") return null
+  const canvas = document.createElement("canvas")
+  canvas.width = 320
+  canvas.height = 180
+  const ctx = canvas.getContext("2d")
+  if (!ctx || typeof canvas.captureStream !== "function") return null
+
+  ctx.fillStyle = "#1f192b"
+  ctx.fillRect(0, 0, canvas.width, canvas.height)
+  ctx.fillStyle = accentHex
+  ctx.beginPath()
+  ctx.arc(160, 74, 34, 0, Math.PI * 2)
+  ctx.fill()
+  ctx.fillStyle = "#ffffff"
+  ctx.font = "bold 20px sans-serif"
+  ctx.textAlign = "center"
+  ctx.textBaseline = "middle"
+  ctx.fillText(label.slice(0, 2).toUpperCase(), 160, 74)
+  ctx.font = "600 13px sans-serif"
+  ctx.fillStyle = "#e6deed"
+  ctx.fillText(`Kamera pratinjau: ${label}`, 160, 134)
+
+  const stream = canvas.captureStream(1)
+  const track = {
+    attach(el: HTMLMediaElement) {
+      el.srcObject = stream
+      return el
+    },
+    detach(el?: HTMLMediaElement) {
+      if (el && el.srcObject === stream) {
+        el.srcObject = null
+      }
+      return []
+    },
+  } as unknown as RemoteTrack
+
+  return {
+    track,
+    stop: () => {
+      for (const mediaTrack of stream.getTracks()) {
+        mediaTrack.stop()
+      }
+    },
+  }
 }
 
 const EMPTY_LIVE_CLIP_SNAPSHOT: StudioClipCacheSnapshot = {
@@ -409,6 +460,10 @@ export function LiveRoomView({
   )
   const [mobileMoreOpen, setMobileMoreOpen] = useState(false)
   const [qaSimulatorOpen, setQaSimulatorOpen] = useState(false)
+  const [simulateTenPreview, setSimulateTenPreview] = useState(false)
+  const [previewSimulatedRemotes, setPreviewSimulatedRemotes] = useState<
+    readonly RemoteMediaParticipant[]
+  >([])
   const [copiedCode, setCopiedCode] = useState(false)
 
   const [endDialogOpen, setEndDialogOpen] = useState(false)
@@ -753,6 +808,50 @@ export function LiveRoomView({
     const id = window.setInterval(tick, 500)
     return () => window.clearInterval(id)
   }, [repeatCooldownUntilMs])
+
+  useEffect(() => {
+    if (isServerMeeting || !simulateTenPreview) {
+      return
+    }
+    const cleanups: Array<() => void> = []
+    const colors = ["#9312aa", "#2563eb", "#0f766e", "#b45309"]
+    const generated: RemoteMediaParticipant[] = Array.from(
+      { length: 9 },
+      (_, idx) => {
+        const num = idx + 2
+        const name = `Peserta ${String(num).padStart(2, "0")}`
+        const cameraOn = num === 2 || num === 5 || num === 9 || num === 10
+        let cameraTrack: RemoteTrack | null = null
+        if (cameraOn) {
+          const created = createPreviewSimulatedCameraTrack(
+            `P${num}`,
+            colors[idx % colors.length]
+          )
+          if (created) {
+            cameraTrack = created.track
+            cleanups.push(created.stop)
+          }
+        }
+        return {
+          identity: `preview-user-${num}`,
+          name,
+          cameraTrack,
+          audioTrack: null,
+          screenTrack: null,
+          cameraMuted: !cameraOn,
+          micMuted: num % 2 === 1,
+        }
+      }
+    )
+    const frameId = window.requestAnimationFrame(() => {
+      setPreviewSimulatedRemotes(generated)
+    })
+    return () => {
+      window.cancelAnimationFrame(frameId)
+      for (const stop of cleanups) stop()
+      setPreviewSimulatedRemotes([])
+    }
+  }, [isServerMeeting, simulateTenPreview])
 
   useEffect(() => {
     if (connectionState !== "connected" || sessionEnded || ejectedMessage) {
@@ -1998,6 +2097,23 @@ export function LiveRoomView({
                     Ganti ke {role === "host" ? "Peserta" : "Host"}
                   </button>
                 ) : null}
+                {!isServerMeeting ? (
+                  <button
+                    type="button"
+                    aria-pressed={simulateTenPreview}
+                    onClick={() => setSimulateTenPreview((prev) => !prev)}
+                    className={[
+                      "min-h-8 rounded-full px-3 text-[11px] font-semibold transition-colors",
+                      simulateTenPreview
+                        ? "bg-[#fdfb95] text-[#1e1e24]"
+                        : "border border-[#4a415d] bg-[#1b1822] text-white hover:bg-[#31293f]",
+                    ].join(" ")}
+                  >
+                    {simulateTenPreview
+                      ? "Matikan Simulasi 10 Peserta"
+                      : "Simulasi 10 Peserta"}
+                  </button>
+                ) : null}
                 <button
                   type="button"
                   onClick={() =>
@@ -2212,10 +2328,29 @@ export function LiveRoomView({
               displayName={displayName}
               selfMicEnabled={effectiveMicEnabled}
               selfHandRaised={selfHandRaised}
-              activeSpeakerId={serverActiveSpeakerId}
+              activeSpeakerId={
+                isServerMeeting
+                  ? serverActiveSpeakerId
+                  : simulateTenPreview
+                    ? "preview-user-2"
+                    : null
+              }
               botIdentity={dcState?.botIdentity ?? null}
               roster={serverRoster}
-              raisedHands={serverRaisedHands}
+              raisedHands={
+                isServerMeeting
+                  ? serverRaisedHands
+                  : simulateTenPreview
+                    ? [
+                        {
+                          user_id: "preview-user-10",
+                          display_name: "Peserta 10",
+                          raised: true,
+                          updated_at: "2027-01-01T03:00:00Z",
+                        },
+                      ]
+                    : []
+              }
               localMedia={localLiveKitMedia}
               fallbackLocalCameraStream={
                 !isServerMeeting && media.cameraEnabled
@@ -2225,7 +2360,13 @@ export function LiveRoomView({
               fallbackLocalScreenStream={
                 !isServerMeeting ? media.screenStream : null
               }
-              remoteParticipants={remoteMediaParticipants}
+              remoteParticipants={
+                isServerMeeting
+                  ? remoteMediaParticipants
+                  : simulateTenPreview
+                    ? previewSimulatedRemotes
+                    : []
+              }
               previewCaptionHint={
                 !isServerMeeting
                   ? translationStatus === "idle"

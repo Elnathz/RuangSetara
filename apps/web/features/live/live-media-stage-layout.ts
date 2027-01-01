@@ -38,6 +38,50 @@ export interface LiveMediaStageLayout {
   showFilmstrip: boolean
 }
 
+export interface PaginatedStageTiles {
+  pageIndex: number
+  totalPages: number
+  pageSize: number
+  totalTiles: number
+  rangeStart: number
+  rangeEnd: number
+  visibleTiles: LiveStageParticipantTile[]
+  hasPrev: boolean
+  hasNext: boolean
+}
+
+export function getStageGridPageSize(isCompactViewport: boolean): number {
+  return isCompactViewport ? 4 : 6
+}
+
+export function paginateStageTiles(
+  tiles: readonly LiveStageParticipantTile[],
+  requestedPageIndex: number,
+  pageSize: number
+): PaginatedStageTiles {
+  const safePageSize = Math.max(1, Math.floor(pageSize))
+  const totalTiles = tiles.length
+  const totalPages = Math.max(1, Math.ceil(totalTiles / safePageSize))
+  const safeRequested = Number.isFinite(requestedPageIndex)
+    ? Math.floor(requestedPageIndex)
+    : 0
+  const pageIndex = Math.max(0, Math.min(totalPages - 1, safeRequested))
+  const startIdx = pageIndex * safePageSize
+  const visibleTiles = tiles.slice(startIdx, startIdx + safePageSize)
+
+  return {
+    pageIndex,
+    totalPages,
+    pageSize: safePageSize,
+    totalTiles,
+    rangeStart: totalTiles === 0 ? 0 : startIdx + 1,
+    rangeEnd: startIdx + visibleTiles.length,
+    visibleTiles,
+    hasPrev: pageIndex > 0,
+    hasNext: pageIndex < totalPages - 1,
+  }
+}
+
 export function filterHumanRemoteParticipants(
   remoteParticipants: readonly RemoteMediaParticipant[],
   botIdentity: string | null
@@ -81,7 +125,7 @@ export function resolveLiveMediaStageLayout(params: {
 
   const raisedHandSet = new Set<string>()
   for (const entry of params.raisedHands) {
-    if (entry.user_id) {
+    if (entry.raised && entry.user_id) {
       raisedHandSet.add(entry.user_id.toLowerCase())
     }
   }

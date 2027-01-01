@@ -1,10 +1,12 @@
 "use client"
 
-import { useEffect, useRef } from "react"
+import { useEffect, useRef, useState, useSyncExternalStore } from "react"
 import type { LocalTrack, RemoteTrack } from "livekit-client"
 import { HandRaiseIcon, MicOffIcon, ScreenShareIcon } from "@/components/ui"
 import type { LearningContextId, LiveRole } from "./contracts"
 import {
+  getStageGridPageSize,
+  paginateStageTiles,
   resolveLiveMediaStageLayout,
   type LiveStageParticipantTile,
 } from "./live-media-stage-layout"
@@ -19,6 +21,26 @@ import type {
 } from "./meetings-api"
 
 type AttachableTrack = LocalTrack | RemoteTrack
+
+const COMPACT_VIEWPORT_QUERY = "(max-width: 639px)"
+
+function subscribeCompactViewport(onStoreChange: () => void): () => void {
+  if (typeof window === "undefined" || !window.matchMedia) {
+    return () => {}
+  }
+  const mediaQuery = window.matchMedia(COMPACT_VIEWPORT_QUERY)
+  mediaQuery.addEventListener("change", onStoreChange)
+  return () => mediaQuery.removeEventListener("change", onStoreChange)
+}
+
+function getCompactViewportSnapshot(): boolean {
+  if (typeof window === "undefined" || !window.matchMedia) return false
+  return window.matchMedia(COMPACT_VIEWPORT_QUERY).matches
+}
+
+function getServerCompactViewportSnapshot(): boolean {
+  return false
+}
 
 function LiveTrackVideo({
   track,
@@ -144,7 +166,7 @@ function ParticipantTileCard({
         "relative flex items-center justify-center overflow-hidden bg-[#241e30]",
         compact
           ? "h-[84px] w-[140px] shrink-0 rounded-[12px] sm:h-[94px] sm:w-[158px]"
-          : "min-h-[150px] rounded-[16px]",
+          : "min-h-[112px] rounded-[16px] sm:min-h-[136px]",
         tile.isActiveSpeaker
           ? "ring-2 ring-[#fdfb95]"
           : "border border-[#332b42]",
@@ -164,14 +186,14 @@ function ParticipantTileCard({
           className="absolute inset-0"
         />
       ) : (
-        <div className="flex flex-col items-center justify-center gap-1.5 px-3 text-center">
+        <div className="flex flex-col items-center justify-center gap-1 px-3 pb-7 text-center sm:pb-6">
           <span
             aria-hidden="true"
             className={[
               "flex items-center justify-center rounded-full font-bold",
               compact
                 ? "h-9 w-9 text-[12px]"
-                : "h-14 w-14 text-[18px] sm:h-16 sm:w-16 sm:text-[20px]",
+                : "h-10 w-10 text-[14px] sm:h-14 sm:w-14 sm:text-[18px]",
               tile.isSelf || tile.role === "host"
                 ? "bg-[#9312aa] text-white"
                 : "bg-[#3c2d54] text-[#f8dcff]",
@@ -180,7 +202,7 @@ function ParticipantTileCard({
             {getInitials(tile.displayName)}
           </span>
           {!compact ? (
-            <span className="text-[11px] font-medium text-[#b8b0c4]">
+            <span className="hidden text-[11px] font-medium text-[#b8b0c4] sm:inline">
               Kamera mati
             </span>
           ) : null}
@@ -257,12 +279,11 @@ export interface LiveMediaStageProps {
   previewCaptionHint: string | null
 }
 
-function getParticipantGridColsClass(tileCount: number): string {
-  if (tileCount <= 1) return "grid-cols-1"
-  if (tileCount === 2) return "grid-cols-1 sm:grid-cols-2"
-  if (tileCount <= 4) return "grid-cols-2"
-  if (tileCount <= 6) return "grid-cols-2 sm:grid-cols-3"
-  return "grid-cols-2 sm:grid-cols-3 lg:grid-cols-4"
+function getParticipantGridColsClass(visibleCount: number): string {
+  if (visibleCount <= 1) return "grid-cols-1"
+  if (visibleCount === 2) return "grid-cols-1 sm:grid-cols-2"
+  if (visibleCount <= 4) return "grid-cols-2"
+  return "grid-cols-2 sm:grid-cols-3"
 }
 
 export function LiveMediaStage({
@@ -288,6 +309,13 @@ export function LiveMediaStage({
   remoteParticipants,
   previewCaptionHint,
 }: LiveMediaStageProps) {
+  const isCompactViewport = useSyncExternalStore(
+    subscribeCompactViewport,
+    getCompactViewportSnapshot,
+    getServerCompactViewportSnapshot
+  )
+  const [gridPageIndex, setGridPageIndex] = useState(0)
+
   const layout = resolveLiveMediaStageLayout({
     selfUserId,
     displayName,
@@ -304,11 +332,24 @@ export function LiveMediaStage({
     remoteParticipants,
   })
 
+  const pageSize = getStageGridPageSize(isCompactViewport)
+  const paginated = paginateStageTiles(layout.tiles, gridPageIndex, pageSize)
+
+  const stageHeightClass =
+    layout.mode === "participant_grid"
+      ? "min-h-[280px] max-h-[48dvh] lg:min-h-0 lg:max-h-none lg:flex-1"
+      : layout.mode === "empty_slide"
+        ? "min-h-[260px] lg:min-h-0 lg:flex-1"
+        : "aspect-video lg:aspect-auto lg:min-h-0 lg:flex-1"
+
   return (
     <section
       aria-label="Area materi dan pembicara"
       data-stage-mode={layout.mode}
-      className="relative flex aspect-video w-full flex-col overflow-hidden rounded-[20px] bg-[#14111a] shadow-[0_8px_18px_-3px_rgba(36,18,54,0.05),0_2px_4px_0_rgba(36,18,54,0.03)] lg:aspect-auto lg:min-h-0 lg:flex-1"
+      className={[
+        "relative flex w-full flex-col overflow-hidden rounded-[20px] bg-[#14111a] shadow-[0_8px_18px_-3px_rgba(36,18,54,0.05),0_2px_4px_0_rgba(36,18,54,0.03)]",
+        stageHeightClass,
+      ].join(" ")}
     >
       {/* Hidden audio tracks for all connected remote human participants */}
       {layout.humanRemotes.map((remote) =>
@@ -363,20 +404,69 @@ export function LiveMediaStage({
           ) : null}
         </div>
       ) : layout.mode === "participant_grid" ? (
-        <div
-          aria-label="Grid peserta ruang pertemuan"
-          className={[
-            "grid h-full min-h-0 w-full auto-rows-fr gap-2.5 p-3",
-            getParticipantGridColsClass(layout.tiles.length),
-          ].join(" ")}
-        >
-          {layout.tiles.map((tile) => (
-            <ParticipantTileCard
-              key={tile.key}
-              tile={tile}
-              fallbackLocalCameraStream={fallbackLocalCameraStream}
-            />
-          ))}
+        <div className="flex h-full min-h-0 w-full flex-col">
+          <div
+            aria-label="Grid peserta ruang pertemuan"
+            className="min-h-0 flex-1 overflow-y-auto p-2.5 sm:p-3"
+          >
+            <div
+              className={[
+                "grid h-full min-h-full w-full auto-rows-fr gap-2 sm:gap-2.5",
+                getParticipantGridColsClass(paginated.visibleTiles.length),
+              ].join(" ")}
+            >
+              {paginated.visibleTiles.map((tile) => (
+                <ParticipantTileCard
+                  key={tile.key}
+                  tile={tile}
+                  fallbackLocalCameraStream={fallbackLocalCameraStream}
+                />
+              ))}
+            </div>
+          </div>
+
+          {paginated.totalPages > 1 ? (
+            <nav
+              aria-label="Navigasi halaman peserta"
+              data-testid="live-grid-pagination"
+              className="flex shrink-0 items-center justify-between gap-2 border-t border-[#2b2438] bg-[#181421] px-3 py-2"
+            >
+              <button
+                type="button"
+                disabled={!paginated.hasPrev}
+                aria-label="Halaman peserta sebelumnya"
+                onClick={() =>
+                  setGridPageIndex(Math.max(0, paginated.pageIndex - 1))
+                }
+                className="inline-flex min-h-11 items-center rounded-full bg-[#262130] px-3.5 text-[11px] font-semibold text-white transition-colors hover:bg-[#352e42] focus-visible:outline focus-visible:outline-[3px] focus-visible:outline-offset-2 focus-visible:outline-[#fdfb95] disabled:cursor-not-allowed disabled:opacity-45"
+              >
+                Sebelumnya
+              </button>
+
+              <p
+                aria-live="polite"
+                className="text-center text-[11px] font-semibold text-[#e6deed]"
+              >
+                Hal {paginated.pageIndex + 1}/{paginated.totalPages} · Peserta{" "}
+                {paginated.rangeStart}-{paginated.rangeEnd} dari{" "}
+                {paginated.totalTiles}
+              </p>
+
+              <button
+                type="button"
+                disabled={!paginated.hasNext}
+                aria-label="Halaman peserta berikutnya"
+                onClick={() =>
+                  setGridPageIndex(
+                    Math.min(paginated.totalPages - 1, paginated.pageIndex + 1)
+                  )
+                }
+                className="inline-flex min-h-11 items-center rounded-full bg-[#9312aa] px-3.5 text-[11px] font-semibold text-white transition-colors hover:bg-[#7b0f8f] focus-visible:outline focus-visible:outline-[3px] focus-visible:outline-offset-2 focus-visible:outline-[#fdfb95] disabled:cursor-not-allowed disabled:opacity-45"
+              >
+                Berikutnya
+              </button>
+            </nav>
+          ) : null}
         </div>
       ) : layout.mode === "solo_camera" ? (
         <div className="relative h-full w-full">
