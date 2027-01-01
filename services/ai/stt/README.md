@@ -70,7 +70,11 @@ menghubungkan callback. Status mikrofon siap tetap menunggu frame pertama.
 Setiap segmen diproses tanpa riwayat teks. Protokol stdin/stdout lokal memakai
 penanda kesiapan `RS01`, lalu panjang uint32 little-endian diikuti PCM16
 mono 16 kHz (maksimal 5 detik) atau balasan UTF-8 (maksimal 16 KiB).
-Saat startup gagal, sesi gagal dibuka. Saat inferensi macet, dibatalkan
-atau balasan rusak, worker dihentikan. Ucapan berikutnya memulai proses baru.
+Saat startup gagal, sesi gagal dibuka. Saat inferensi dibatalkan, worker
+menunggu maksimal 600 ms untuk membaca dan membuang satu balasan lama.
+Selama itu ucapan berikutnya menunggu. Jika balasan lengkap dan valid,
+proses tetap siap tanpa memuat ulang model. Jika batas waktu terlewati,
+balasan rusak, atau pembatalan terjadi lagi saat menunggu, proses dihentikan.
+Ucapan berikutnya memulai proses baru. Batas inferensi tetap 8 detik.
 Keluar dari bridge sebelum keluar dari sesi agar tugas aktif ikut dibatalkan.
 Mode ini tidak mengunduh model, membuka port, atau memulai bot secara otomatis.
