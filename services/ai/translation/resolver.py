@@ -4,11 +4,15 @@ from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, field
 import json
 from pathlib import Path
+import re
 from typing import Literal
 from unicodedata import normalize
 
 DEFAULT_CONTEXT_ID = "general"
 TRANSITION_MS = 120
+SAFE_CLIP_SLUG_RE = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
+SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+ALLOWED_CLIP_REVIEW_STATUSES = frozenset({"approved", "pending", "candidate", "rejected"})
 
 
 class UnknownContextError(ValueError):
@@ -59,6 +63,33 @@ class Clip:
     library_version: str
     variant: str
     review_status: str
+    review_ref: str = ""
+    source_id: str = ""
+    license: str = ""
+    sha256: str = ""
+
+
+@dataclass(frozen=True)
+class ClipManifest:
+    schema_version: int
+    library_version: str
+    rig_version: str
+    entries: Mapping[str, Clip]
+
+    @property
+    def approved_clips(self) -> dict[str, Clip]:
+        """Return only approved clips that match manifest versions and provenance."""
+        return {
+            gloss_id: clip
+            for gloss_id, clip in self.entries.items()
+            if clip.review_status == "approved"
+            and clip.rig_version == self.rig_version
+            and clip.library_version == self.library_version
+            and bool(clip.review_ref.strip())
+            and bool(clip.license.strip())
+            and bool(clip.source_id.strip())
+            and bool(SHA256_HEX_RE.match(clip.sha256))
+        }
 
 
 @dataclass(frozen=True)
@@ -162,6 +193,85 @@ def load_glossary(
             )
         )
     return tuple(rules)
+
+
+def load_clip_manifest(path: Path) -> ClipManifest:
+    """Load and strictly validate assets/catalog/clips.json (fail-closed)."""
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(raw, dict):
+        raise ValueError("Invalid clips.json schema: root must be a JSON object")
+
+    schema_version = raw.get("schema_version")
+    library_version = str(raw.get("library_version", "")).strip()
+    rig_version = str(raw.get("rig_version", "")).strip()
+    raw_clips = raw.get("clips")
+
+    if type(schema_version) is not int or schema_version != 1:
+        raise ValueError("Invalid clips.json schema_version (expected 1)")
+    if not SAFE_CLIP_SLUG_RE.match(library_version):
+        raise ValueError(f"Invalid clips.json library_version: {library_version!r}")
+    if not rig_version:
+        raise ValueError("Invalid clips.json rig_version")
+    if not isinstance(raw_clips, list):
+        raise ValueError("Invalid clips.json: clips must be an array")
+
+    entries: dict[str, Clip] = {}
+    for idx, item in enumerate(raw_clips):
+        if not isinstance(item, dict):
+            raise ValueError(f"Invalid clip entry at index {idx}")
+
+        gloss_id = str(item.get("gloss_id", "")).strip()
+        clip_id = str(item.get("clip_id", "")).strip()
+        duration_ms = item.get("duration_ms")
+        item_rig = str(item.get("rig_version", "")).strip()
+        item_lib = str(item.get("library_version", "")).strip()
+        variant = str(item.get("variant", "")).strip()
+        review_status = str(item.get("review_status", "")).strip()
+        review_ref = str(item.get("review_ref") or "").strip()
+        source_id = str(item.get("source_id") or "").strip()
+        license_id = str(item.get("license") or "").strip()
+        sha256 = str(item.get("sha256") or "").strip().lower()
+
+        if not gloss_id or gloss_id in entries:
+            raise ValueError(f"Duplicate or empty gloss_id at index {idx}")
+        if not SAFE_CLIP_SLUG_RE.match(clip_id):
+            raise ValueError(f"Invalid clip_id {clip_id!r} at index {idx}")
+        if type(duration_ms) is not int or duration_ms <= 0 or duration_ms > 600_000:
+            raise ValueError(f"Invalid duration_ms at index {idx}")
+        if not item_rig or not item_lib or not variant:
+            raise ValueError(f"Missing version or variant at index {idx}")
+        if review_status not in ALLOWED_CLIP_REVIEW_STATUSES:
+            raise ValueError(f"Invalid review_status {review_status!r} at index {idx}")
+
+        if review_status == "approved":
+            if item_rig != rig_version or item_lib != library_version:
+                raise ValueError(f"Approved clip version mismatch at index {idx}")
+            if not review_ref or not source_id or not license_id:
+                raise ValueError(
+                    f"Approved clip {clip_id!r} requires review_ref, source_id, and license"
+                )
+            if not SHA256_HEX_RE.match(sha256):
+                raise ValueError(f"Approved clip {clip_id!r} requires valid 64-hex sha256")
+
+        entries[gloss_id] = Clip(
+            clip_id=clip_id,
+            duration_ms=duration_ms,
+            rig_version=item_rig,
+            library_version=item_lib,
+            variant=variant,
+            review_status=review_status,
+            review_ref=review_ref,
+            source_id=source_id,
+            license=license_id,
+            sha256=sha256,
+        )
+
+    return ClipManifest(
+        schema_version=schema_version,
+        library_version=library_version,
+        rig_version=rig_version,
+        entries=entries,
+    )
 
 
 def resolve(

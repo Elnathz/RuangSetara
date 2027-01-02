@@ -53,7 +53,7 @@ COPY services/ai/live live
 COPY services/ai/stt stt
 COPY services/ai/translation translation
 COPY services/ai/studio studio
-COPY assets/catalog/contexts.json assets/catalog/glossary.jsonl assets/catalog/
+COPY assets/catalog/contexts.json assets/catalog/glossary.jsonl assets/catalog/clips.json assets/catalog/
 RUN useradd --create-home --uid 10001 app \
     && mkdir -p /data/media /data/models \
     && chown -R app:app /data
