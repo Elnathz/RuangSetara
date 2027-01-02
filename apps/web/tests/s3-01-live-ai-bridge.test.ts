@@ -20,6 +20,7 @@ import {
   MAX_GRACE_ERROR_RETRIES,
   computeReservationExpiryDelayMs,
   reconcileLiveRoomAfterGrace,
+  reconcileWebhookParticipantLeft,
 } from "../lib/server/live-grace-reconciler.ts"
 import { createLiveKitBotToken } from "../lib/server/livekit.ts"
 
@@ -1020,14 +1021,13 @@ test("LiveGraceReconciler generation guard prevents zombie timers after cancel()
   reconciler.clearAll()
 })
 
-test("cross-instance epoch-pinned fallback: leave epoch 1 with failed member read cannot close bumped epoch 2, while unchanged epoch 1 cleans up after DB recovers", async () => {
+test("cross-instance epoch-pinned fallback via reconcileWebhookParticipantLeft: forced member-read failure on epoch 1 cannot close bumped epoch 2, while unchanged epoch 1 cleans up after DB recovers", async () => {
   const meetingId = "00000000-0000-4000-8000-000000000916"
   const providerRoom = `rs_${meetingId}`
 
-  // Simulate separate web process instance A holding the epoch-1 fallback timer scheduled when
-  // participant_left encountered countError, while process B bumped meeting to epoch 2.
+  // Separate reconciler instance A simulates a different web worker holding the epoch-1 fallback timer.
   const processA = new LiveGraceReconciler()
-  let currentDbEpoch = 2
+  let currentDbEpoch = 1
   let dbActive = true
   let slotUnlocked = false
   const sideEffects: string[] = []
@@ -1050,53 +1050,111 @@ test("cross-instance epoch-pinned fallback: leave epoch 1 with failed member rea
     null
   )
 
-  processA.schedule({
-    meetingId,
-    roomEpoch: 1, // pinned from process_livekit_webhook_event_with_epoch on leave
-    providerRoom,
-    delayMs: 15,
-    requestId: "req-epoch1-fallback-bumped",
-    run: async () => {
-      const outcome = await reconcileLiveRoomAfterGrace(
-        {
-          meetingId,
-          roomEpoch: 1,
-          providerRoom,
-          requestId: "req-epoch1-fallback-bumped",
-        },
-        {
-          tryAtomicClose: async ({ roomEpoch }) => {
-            if (!dbActive) return { kind: "skip_not_active" }
-            if (roomEpoch !== currentDbEpoch) {
-              return { kind: "skip_epoch_mismatch" }
-            }
-            dbActive = false
-            slotUnlocked = true
-            return { kind: "ended", providerRoom }
-          },
-          clearEphemeralStores: () => sideEffects.push("clear"),
-          stopBot: async () => {
-            sideEffects.push("stopBot")
-          },
-          deleteLiveKitRoom: async () => {
-            sideEffects.push("deleteLK")
-          },
-          reschedule: () => {
-            sideEffects.push("reschedule")
-          },
-        }
-      )
-      assert.equal(outcome.action, "skip_epoch_mismatch")
-      bumpedDoneResolve?.()
+  // 1. Force member read failure right after participant_left on epoch 1 through the real webhook handler.
+  const hookRes1 = await reconcileWebhookParticipantLeft(
+    {
+      eventType: "participant_left",
+      finalOutcome: "left",
+      meetingId,
+      roomName: providerRoom,
+      eventRoomEpoch: 1,
+      requestId: "req-epoch1-fallback-bumped",
+      graceDelayMs: 25,
     },
-  })
+    {
+      readActiveMembers: async () => ({ ok: false, error: new Error("transient member read failure") }),
+      readMeeting: async () => {
+        throw new Error("should not be called after member read failure")
+      },
+      scheduleGrace: (s) => {
+        processA.schedule({
+          meetingId: s.meetingId,
+          roomEpoch: s.roomEpoch,
+          providerRoom: s.providerRoom,
+          delayMs: s.delayMs,
+          requestId: s.requestId,
+          run: async () => {
+            const outcome = await reconcileLiveRoomAfterGrace(
+              {
+                meetingId: s.meetingId,
+                roomEpoch: s.roomEpoch,
+                providerRoom: s.providerRoom,
+                requestId: s.requestId,
+              },
+              {
+                tryAtomicClose: async ({ roomEpoch }) => {
+                  if (!dbActive) return { kind: "skip_not_active" }
+                  if (roomEpoch !== currentDbEpoch) {
+                    return { kind: "skip_epoch_mismatch" }
+                  }
+                  dbActive = false
+                  slotUnlocked = true
+                  return { kind: "ended", providerRoom }
+                },
+                clearEphemeralStores: () => sideEffects.push("clear"),
+                stopBot: async () => {
+                  sideEffects.push("stopBot")
+                },
+                deleteLiveKitRoom: async () => {
+                  sideEffects.push("deleteLK")
+                },
+                reschedule: () => {
+                  sideEffects.push("reschedule")
+                },
+              }
+            )
+            assert.equal(outcome.action, "skip_epoch_mismatch")
+            bumpedDoneResolve?.()
+          },
+        })
+      },
+      stopBot: async () => {
+        sideEffects.push("unexpected-immediate-stopBot")
+      },
+    }
+  )
+  assert.deepEqual(hookRes1, { action: "scheduled_grace_fallback", roomEpoch: 1 })
 
+  // Start bumps meeting to epoch 2 before processA's old timer fires!
+  currentDbEpoch = 2
   await bumpedDone
   assert.equal(dbActive, true)
   assert.equal(slotUnlocked, false)
   assert.equal(sideEffects.length, 0)
 
-  // Repeat WITHOUT epoch bump (meeting stays at epoch 1) -> once DB recovers, cleanup closes room & unlocks slot!
+  // 2. Concurrent epoch advance before mRow read (eventRoomEpoch=1, mRow.room_epoch=2) must NOT overwrite epoch 2's timer.
+  const staleAdvanceRes = await reconcileWebhookParticipantLeft(
+    {
+      eventType: "participant_left",
+      finalOutcome: "ignored_not_joined",
+      meetingId,
+      roomName: providerRoom,
+      eventRoomEpoch: 1,
+      requestId: "req-stale-epoch-advance",
+      graceDelayMs: 25,
+    },
+    {
+      readActiveMembers: async () => ({ ok: true, rows: [] }),
+      readMeeting: async () => ({
+        ok: true,
+        row: { status: "active", room_epoch: 2, provider_room: providerRoom },
+      }),
+      scheduleGrace: () => {
+        sideEffects.push("unexpected-overwrite-epoch2")
+      },
+      stopBot: async () => {
+        sideEffects.push("unexpected-stopBot")
+      },
+    }
+  )
+  assert.deepEqual(staleAdvanceRes, {
+    action: "skip_epoch_advanced",
+    eventRoomEpoch: 1,
+    currentRoomEpoch: 2,
+  })
+  assert.equal(sideEffects.length, 0)
+
+  // 3. Repeat WITHOUT epoch bump (meeting stays at epoch 1) -> once DB recovers, cleanup closes room & unlocks slot!
   currentDbEpoch = 1
   const processB = new LiveGraceReconciler()
   let cleanDoneResolve: (() => void) | null = null
@@ -1104,46 +1162,67 @@ test("cross-instance epoch-pinned fallback: leave epoch 1 with failed member rea
     cleanDoneResolve = resolve
   })
 
-  processB.schedule({
-    meetingId,
-    roomEpoch: 1,
-    providerRoom,
-    delayMs: 15,
-    requestId: "req-epoch1-fallback-recover",
-    run: async () => {
-      const outcome = await reconcileLiveRoomAfterGrace(
-        {
-          meetingId,
-          roomEpoch: 1,
-          providerRoom,
-          requestId: "req-epoch1-fallback-recover",
-        },
-        {
-          tryAtomicClose: async ({ roomEpoch }) => {
-            if (!dbActive) return { kind: "skip_not_active" }
-            if (roomEpoch !== currentDbEpoch) {
-              return { kind: "skip_epoch_mismatch" }
-            }
-            dbActive = false
-            slotUnlocked = true
-            return { kind: "ended", providerRoom }
-          },
-          clearEphemeralStores: () => sideEffects.push("clear"),
-          stopBot: async () => {
-            sideEffects.push("stopBot")
-          },
-          deleteLiveKitRoom: async () => {
-            sideEffects.push("deleteLK")
-          },
-          reschedule: () => {
-            sideEffects.push("reschedule")
-          },
-        }
-      )
-      assert.equal(outcome.action, "ended_empty_room")
-      cleanDoneResolve?.()
+  const hookRes2 = await reconcileWebhookParticipantLeft(
+    {
+      eventType: "participant_left",
+      finalOutcome: "ignored_ejected",
+      meetingId,
+      roomName: providerRoom,
+      eventRoomEpoch: 1,
+      requestId: "req-epoch1-fallback-recover",
+      graceDelayMs: 15,
     },
-  })
+    {
+      readActiveMembers: async () => ({ ok: false, error: new Error("transient DB outage") }),
+      readMeeting: async () => ({ ok: false, error: new Error("unreachable") }),
+      scheduleGrace: (s) => {
+        processB.schedule({
+          meetingId: s.meetingId,
+          roomEpoch: s.roomEpoch,
+          providerRoom: s.providerRoom,
+          delayMs: s.delayMs,
+          requestId: s.requestId,
+          run: async () => {
+            const outcome = await reconcileLiveRoomAfterGrace(
+              {
+                meetingId: s.meetingId,
+                roomEpoch: s.roomEpoch,
+                providerRoom: s.providerRoom,
+                requestId: s.requestId,
+              },
+              {
+                tryAtomicClose: async ({ roomEpoch }) => {
+                  if (!dbActive) return { kind: "skip_not_active" }
+                  if (roomEpoch !== currentDbEpoch) {
+                    return { kind: "skip_epoch_mismatch" }
+                  }
+                  dbActive = false
+                  slotUnlocked = true
+                  return { kind: "ended", providerRoom }
+                },
+                clearEphemeralStores: () => sideEffects.push("clear"),
+                stopBot: async () => {
+                  sideEffects.push("stopBot")
+                },
+                deleteLiveKitRoom: async () => {
+                  sideEffects.push("deleteLK")
+                },
+                reschedule: () => {
+                  sideEffects.push("reschedule")
+                },
+              }
+            )
+            assert.equal(outcome.action, "ended_empty_room")
+            cleanDoneResolve?.()
+          },
+        })
+      },
+      stopBot: async () => {
+        sideEffects.push("unexpected-immediate-stopBot")
+      },
+    }
+  )
+  assert.deepEqual(hookRes2, { action: "scheduled_grace_fallback", roomEpoch: 1 })
 
   await cleanDone
   assert.equal(dbActive, false)

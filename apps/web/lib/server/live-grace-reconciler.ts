@@ -1,4 +1,7 @@
-import { stopAiLiveSession } from "./ai-live-client.ts"
+import {
+  shouldStopLiveBotAfterWebhookLeave,
+  stopAiLiveSession,
+} from "./ai-live-client.ts"
 import { handRaiseStore } from "./hand-raise-store.ts"
 import { deleteLiveKitRoom } from "./livekit.ts"
 import { smartRepeatStore } from "./repeat-store.ts"
@@ -354,4 +357,148 @@ export function scheduleLiveRoomGraceReconciliation(params: {
     expectedGeneration: params.expectedGeneration,
     run: runOnce,
   })
+}
+
+export type WebhookParticipantLeftOutcome =
+  | { action: "ignored" }
+  | { action: "humans_still_joined"; joinedCount: number }
+  | { action: "scheduled_grace_fallback"; roomEpoch: number }
+  | { action: "scheduled_grace"; roomEpoch: number }
+  | { action: "skip_epoch_advanced"; eventRoomEpoch: number; currentRoomEpoch: number }
+  | { action: "stopped_inactive_bot" }
+  | { action: "no_op" }
+
+export interface WebhookParticipantLeftDeps {
+  readActiveMembers: () => Promise<
+    | { ok: true; rows: Array<{ state: string; reserved_until: string | null }> }
+    | { ok: false; error: unknown }
+  >
+  readMeeting: () => Promise<
+    | {
+        ok: true
+        row: { status: string; room_epoch: number; provider_room: string | null } | null
+      }
+    | { ok: false; error: unknown }
+  >
+  scheduleGrace: (params: {
+    meetingId: string
+    roomEpoch: number
+    providerRoom: string | null
+    delayMs: number
+    requestId: string
+  }) => void
+  stopBot: (meetingId: string, requestId: string) => Promise<unknown>
+}
+
+/**
+ * Production webhook participant_left post-processing helper.
+ * Pins fallback grace reconciliation to the authoritative room_epoch returned by
+ * the webhook transaction when subsequent DB reads fail, never lets a stale-epoch
+ * leave overwrite a newer epoch's timer, and stops the bot immediately only when
+ * the meeting is no longer active.
+ */
+export async function reconcileWebhookParticipantLeft(
+  params: {
+    eventType: string
+    finalOutcome: string
+    meetingId: string | null | undefined
+    roomName: string | null
+    eventRoomEpoch: number | null | undefined
+    requestId: string
+    graceDelayMs?: number
+  },
+  deps: WebhookParticipantLeftDeps
+): Promise<WebhookParticipantLeftOutcome> {
+  if (
+    params.eventType !== "participant_left" ||
+    (params.finalOutcome !== "left" &&
+      params.finalOutcome !== "ignored_not_joined" &&
+      params.finalOutcome !== "ignored_ejected") ||
+    !params.meetingId
+  ) {
+    return { action: "ignored" }
+  }
+
+  const delayMs = params.graceDelayMs ?? LIVE_HOST_GRACE_MS
+  const meetingId = params.meetingId
+  const eventEpoch =
+    params.eventRoomEpoch != null &&
+    Number.isInteger(params.eventRoomEpoch) &&
+    params.eventRoomEpoch > 0
+      ? params.eventRoomEpoch
+      : null
+
+  const membersRes = await deps.readActiveMembers()
+  if (!membersRes.ok) {
+    if (eventEpoch !== null) {
+      deps.scheduleGrace({
+        meetingId,
+        roomEpoch: eventEpoch,
+        providerRoom: params.roomName,
+        delayMs,
+        requestId: params.requestId,
+      })
+      return { action: "scheduled_grace_fallback", roomEpoch: eventEpoch }
+    }
+    return { action: "no_op" }
+  }
+
+  const activeMemberCount = membersRes.rows.length
+  const joinedCount = membersRes.rows.filter((r) => r.state === "joined").length
+  if (joinedCount > 0) {
+    return { action: "humans_still_joined", joinedCount }
+  }
+
+  const meetingRes = await deps.readMeeting()
+  if (!meetingRes.ok) {
+    if (eventEpoch !== null) {
+      deps.scheduleGrace({
+        meetingId,
+        roomEpoch: eventEpoch,
+        providerRoom: params.roomName,
+        delayMs,
+        requestId: params.requestId,
+      })
+      return { action: "scheduled_grace_fallback", roomEpoch: eventEpoch }
+    }
+    return { action: "no_op" }
+  }
+
+  const mRow = meetingRes.row
+  if (mRow && mRow.status === "active") {
+    if (eventEpoch !== null && mRow.room_epoch !== eventEpoch) {
+      return {
+        action: "skip_epoch_advanced",
+        eventRoomEpoch: eventEpoch,
+        currentRoomEpoch: mRow.room_epoch,
+      }
+    }
+    const targetEpoch = eventEpoch ?? mRow.room_epoch
+    if (Number.isInteger(targetEpoch) && targetEpoch > 0) {
+      deps.scheduleGrace({
+        meetingId,
+        roomEpoch: targetEpoch,
+        providerRoom: mRow.provider_room ?? params.roomName,
+        delayMs,
+        requestId: params.requestId,
+      })
+      return { action: "scheduled_grace", roomEpoch: targetEpoch }
+    }
+    return { action: "no_op" }
+  }
+
+  if (
+    shouldStopLiveBotAfterWebhookLeave({
+      eventType: params.eventType,
+      finalOutcome: params.finalOutcome,
+      meetingId,
+      activeMemberCount,
+      countError: null,
+    })
+  ) {
+    await deps.stopBot(meetingId, params.requestId)
+    return { action: "stopped_inactive_bot" }
+  }
+
+  return { action: "no_op" }
 }

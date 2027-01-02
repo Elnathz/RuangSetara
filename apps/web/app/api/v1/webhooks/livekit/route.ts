@@ -1,6 +1,5 @@
 import {
   buildActiveMeetingMembersFilter,
-  shouldStopLiveBotAfterWebhookLeave,
   stopAiLiveSession,
 } from "@/lib/server/ai-live-client"
 import {
@@ -12,6 +11,7 @@ import { handRaiseStore } from "@/lib/server/hand-raise-store"
 import {
   LIVE_HOST_GRACE_MS,
   liveGraceReconciler,
+  reconcileWebhookParticipantLeft,
   scheduleLiveRoomGraceReconciliation,
 } from "@/lib/server/live-grace-reconciler"
 import { smartRepeatStore } from "@/lib/server/repeat-store"
@@ -276,83 +276,53 @@ export async function POST(request: Request): Promise<Response> {
     //   90s host reconnect grace window (TDD §7.1 line 312) and schedule reconciliation for
     //   at least LIVE_HOST_GRACE_MS (or reservation expiry if later), so returning hosts
     //   recover seamlessly while abandoned rooms & expired reservations always release the slot.
-    if (
-      eventType === "participant_left" &&
-      (finalOutcome === "left" ||
-        finalOutcome === "ignored_not_joined" ||
-        finalOutcome === "ignored_ejected") &&
-      row.meeting_id
-    ) {
-      const nowIso = new Date().toISOString()
-      const { data: activeRows, error: countError } = await adminSupabase
-        .from("meeting_members")
-        .select("state, reserved_until")
-        .eq("meeting_id", row.meeting_id)
-        .or(buildActiveMeetingMembersFilter(nowIso))
-        .returns<Array<{ state: string; reserved_until: string | null }>>()
-
-      if (countError) {
-        // Transient DB read failure: pin the fallback grace timer to the authoritative
-        // room_epoch returned by the webhook transaction so a later epoch can never be closed.
-        if (eventRoomEpoch != null && eventRoomEpoch > 0) {
-          scheduleLiveRoomGraceReconciliation({
-            meetingId: row.meeting_id,
-            roomEpoch: eventRoomEpoch,
-            providerRoom: row.room_name,
-            delayMs: LIVE_HOST_GRACE_MS,
-            requestId,
-          })
-        }
-      } else {
-        const rows = activeRows ?? []
-        const activeMemberCount = rows.length
-        const joinedCount = rows.filter((r) => r.state === "joined").length
-
-        if (joinedCount === 0) {
+    await reconcileWebhookParticipantLeft(
+      {
+        eventType,
+        finalOutcome,
+        meetingId: row.meeting_id,
+        roomName: row.room_name,
+        eventRoomEpoch,
+        requestId,
+        graceDelayMs: LIVE_HOST_GRACE_MS,
+      },
+      {
+        async readActiveMembers() {
+          const nowIso = new Date().toISOString()
+          const { data: activeRows, error: countError } = await adminSupabase
+            .from("meeting_members")
+            .select("state, reserved_until")
+            .eq("meeting_id", row.meeting_id!)
+            .or(buildActiveMeetingMembersFilter(nowIso))
+            .returns<Array<{ state: string; reserved_until: string | null }>>()
+          if (countError) {
+            return { ok: false, error: countError }
+          }
+          return { ok: true, rows: activeRows ?? [] }
+        },
+        async readMeeting() {
           const { data: mRow, error: mError } = await adminSupabase
             .from("meetings")
             .select("status, room_epoch, provider_room")
-            .eq("id", row.meeting_id)
+            .eq("id", row.meeting_id!)
             .maybeSingle<{
               status: string
               room_epoch: number
               provider_room: string | null
             }>()
-
           if (mError) {
-            // Transient DB read failure: do not tombstone an active room's AI bot;
-            // schedule epoch-pinned grace reconciliation using the webhook's room_epoch.
-            if (eventRoomEpoch != null && eventRoomEpoch > 0) {
-              scheduleLiveRoomGraceReconciliation({
-                meetingId: row.meeting_id,
-                roomEpoch: eventRoomEpoch,
-                providerRoom: row.room_name,
-                delayMs: LIVE_HOST_GRACE_MS,
-                requestId,
-              })
-            }
-          } else if (mRow && mRow.status === "active") {
-            scheduleLiveRoomGraceReconciliation({
-              meetingId: row.meeting_id,
-              roomEpoch: mRow.room_epoch,
-              providerRoom: mRow.provider_room ?? row.room_name,
-              delayMs: LIVE_HOST_GRACE_MS,
-              requestId,
-            })
-          } else if (
-            shouldStopLiveBotAfterWebhookLeave({
-              eventType,
-              finalOutcome,
-              meetingId: row.meeting_id,
-              activeMemberCount,
-              countError,
-            })
-          ) {
-            await stopAiLiveSession({ roomId: row.meeting_id, requestId })
+            return { ok: false, error: mError }
           }
-        }
+          return { ok: true, row: mRow ?? null }
+        },
+        scheduleGrace(scheduleParams) {
+          scheduleLiveRoomGraceReconciliation(scheduleParams)
+        },
+        stopBot(meetingId, reqId) {
+          return stopAiLiveSession({ roomId: meetingId, requestId: reqId })
+        },
       }
-    }
+    )
 
     return apiSuccess(
       {
