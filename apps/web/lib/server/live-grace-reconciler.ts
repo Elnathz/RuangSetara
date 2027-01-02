@@ -30,7 +30,7 @@ export interface GraceReconcileDeps {
    */
   tryAtomicClose: (params: {
     meetingId: string
-    roomEpoch: number
+    roomEpoch: number | null
   }) => Promise<AtomicGraceCloseResult>
   clearEphemeralStores: (meetingId: string) => void
   stopBot: (meetingId: string, requestId: string) => Promise<unknown>
@@ -65,7 +65,7 @@ export function computeReservationExpiryDelayMs(
 export async function reconcileLiveRoomAfterGrace(
   params: {
     meetingId: string
-    roomEpoch: number
+    roomEpoch: number | null
     providerRoom?: string | null
     requestId: string
     errorAttempt?: number
@@ -144,41 +144,64 @@ export async function reconcileLiveRoomAfterGrace(
 }
 
 interface PendingGraceEntry {
-  roomEpoch: number
+  roomEpoch: number | null
+  generation: number
   timer: ReturnType<typeof setTimeout>
 }
 
 export class LiveGraceReconciler {
   private readonly pending = new Map<string, PendingGraceEntry>()
+  private readonly generations = new Map<string, number>()
 
   schedule(params: {
     meetingId: string
-    roomEpoch: number
+    roomEpoch: number | null
     providerRoom?: string | null
     delayMs: number
     requestId: string
-    run: () => Promise<unknown>
-  }): void {
+    expectedGeneration?: number
+    run: (generation: number) => Promise<unknown>
+  }): number | null {
     const key = params.meetingId.trim().toLowerCase()
-    if (!key) return
+    if (!key) return null
+
+    const currentGen = this.generations.get(key) ?? 0
+    // Reject stale reschedules from an in-flight callback if cancel() or a newer schedule() ran.
+    if (
+      params.expectedGeneration !== undefined &&
+      currentGen !== params.expectedGeneration
+    ) {
+      return null
+    }
 
     const existing = this.pending.get(key)
     if (existing) {
-      if (params.roomEpoch < existing.roomEpoch) {
-        return
+      if (
+        existing.roomEpoch !== null &&
+        params.roomEpoch !== null &&
+        params.roomEpoch < existing.roomEpoch
+      ) {
+        return null
+      }
+      // Do not overwrite an epoch-pinned timer with a null-epoch fallback timer.
+      if (existing.roomEpoch !== null && params.roomEpoch === null) {
+        return null
       }
       clearTimeout(existing.timer)
       this.pending.delete(key)
     }
 
+    const myGen = currentGen + 1
+    this.generations.set(key, myGen)
+
     const safeDelay = Math.max(0, Math.floor(params.delayMs))
     const timer = setTimeout(() => {
       const current = this.pending.get(key)
-      if (!current || current.timer !== timer) {
+      if (!current || current.timer !== timer || current.generation !== myGen) {
         return
       }
       this.pending.delete(key)
-      void params.run().catch(() => {
+      void params.run(myGen).catch(() => {
         // Never allow unhandled rejection from background timer.
       })
     }, safeDelay)
@@ -189,12 +212,17 @@ export class LiveGraceReconciler {
 
     this.pending.set(key, {
       roomEpoch: params.roomEpoch,
+      generation: myGen,
       timer,
     })
+    return myGen
   }
 
   cancel(meetingId: string): void {
     const key = meetingId.trim().toLowerCase()
+    if (!key) return
+    // Always advance generation so any in-flight callback cannot re-arm a zombie timer.
+    this.generations.set(key, (this.generations.get(key) ?? 0) + 1)
     const existing = this.pending.get(key)
     if (!existing) return
     clearTimeout(existing.timer)
@@ -205,7 +233,14 @@ export class LiveGraceReconciler {
     return this.pending.has(meetingId.trim().toLowerCase())
   }
 
+  getGeneration(meetingId: string): number {
+    return this.generations.get(meetingId.trim().toLowerCase()) ?? 0
+  }
+
   clearAll(): void {
+    for (const key of this.pending.keys()) {
+      this.generations.set(key, (this.generations.get(key) ?? 0) + 1)
+    }
     for (const entry of this.pending.values()) {
       clearTimeout(entry.timer)
     }
@@ -230,16 +265,17 @@ interface ReconcileRpcRow {
 
 export function scheduleLiveRoomGraceReconciliation(params: {
   meetingId: string
-  roomEpoch: number
+  roomEpoch: number | null
   providerRoom?: string | null
   delayMs?: number
   requestId: string
   errorAttempt?: number
+  expectedGeneration?: number
 }): void {
   const delayMs = params.delayMs ?? LIVE_HOST_GRACE_MS
   const errorAttempt = params.errorAttempt ?? 0
 
-  const runOnce = async () => {
+  const runOnce = async (myGeneration: number) => {
     const { createSupabaseAdminClient } = await import("./supabase")
     const adminSupabase = createSupabaseAdminClient()
     await reconcileLiveRoomAfterGrace(
@@ -305,6 +341,7 @@ export function scheduleLiveRoomGraceReconciliation(params: {
             delayMs: nextDelayMs,
             requestId: params.requestId,
             errorAttempt: nextErrorAttempt,
+            expectedGeneration: myGeneration,
           })
         },
       }
@@ -317,6 +354,7 @@ export function scheduleLiveRoomGraceReconciliation(params: {
     providerRoom: params.providerRoom ?? null,
     delayMs,
     requestId: params.requestId,
+    expectedGeneration: params.expectedGeneration,
     run: runOnce,
   })
 }

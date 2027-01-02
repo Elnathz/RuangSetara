@@ -5,7 +5,7 @@
 
 CREATE OR REPLACE FUNCTION public.reconcile_empty_meeting_after_grace(
   p_meeting_id uuid,
-  p_expected_epoch integer
+  p_expected_epoch integer DEFAULT NULL
 )
 RETURNS TABLE (
   outcome text,
@@ -24,7 +24,7 @@ DECLARE
   v_reserved integer := 0;
   v_latest_reserved timestamptz := NULL;
 BEGIN
-  IF p_meeting_id IS NULL OR p_expected_epoch IS NULL OR p_expected_epoch < 1 THEN
+  IF p_meeting_id IS NULL OR (p_expected_epoch IS NOT NULL AND p_expected_epoch < 1) THEN
     RAISE EXCEPTION 'INVALID_INPUT' USING ERRCODE = '22023';
   END IF;
 
@@ -45,7 +45,7 @@ BEGIN
     RETURN;
   END IF;
 
-  IF v_meeting.room_epoch <> p_expected_epoch THEN
+  IF p_expected_epoch IS NOT NULL AND v_meeting.room_epoch <> p_expected_epoch THEN
     RETURN QUERY SELECT 'skip_epoch_mismatch'::text, v_meeting.provider_room, 0, NULL::timestamptz;
     RETURN;
   END IF;

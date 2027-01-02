@@ -570,11 +570,21 @@ test("webhook participant_left bot cleanup handles ignored_not_joined and filter
     true
   )
 
-  // Direct LiveKit disconnect arrives as left
+  // Direct LiveKit disconnect arrives as left; ejected leave arrives as ignored_ejected
   assert.equal(
     shouldStopLiveBotAfterWebhookLeave({
       eventType: "participant_left",
       finalOutcome: "left",
+      meetingId,
+      activeMemberCount: 0,
+      countError: null,
+    }),
+    true
+  )
+  assert.equal(
+    shouldStopLiveBotAfterWebhookLeave({
+      eventType: "participant_left",
+      finalOutcome: "ignored_ejected",
       meetingId,
       activeMemberCount: 0,
       countError: null,
@@ -909,4 +919,103 @@ test("grace reconciliation: RPC failure never touches bot or LiveKit and schedul
   )
   assert.equal(exhausted.action, "skip_error_exhausted")
   assert.equal(sideEffects.length, 0)
+})
+
+test("LiveGraceReconciler generation guard prevents zombie timers after cancel() and protects fresh 90s timers from stale reschedules", async () => {
+  const reconciler = new LiveGraceReconciler()
+  const meetingId = "00000000-0000-4000-8000-000000000915"
+  let releaseFirstRpc: (() => void) | null = null
+  let firstStartedResolve: (() => void) | null = null
+  const firstStarted = new Promise<void>((resolve) => {
+    firstStartedResolve = resolve
+  })
+  let firstFinishedResolve: (() => void) | null = null
+  const firstFinished = new Promise<void>((resolve) => {
+    firstFinishedResolve = resolve
+  })
+
+  // Case 1: cancel() arrives while timer #1 callback is awaiting DB -> reschedule MUST be dropped (no zombie timer).
+  reconciler.schedule({
+    meetingId,
+    roomEpoch: 1,
+    delayMs: 10,
+    requestId: "req-gen-1",
+    run: async (myGen) => {
+      firstStartedResolve?.()
+      await new Promise<void>((resolve) => {
+        releaseFirstRpc = resolve
+      })
+      const armed = reconciler.schedule({
+        meetingId,
+        roomEpoch: 1,
+        delayMs: 20,
+        requestId: "req-gen-1-retry",
+        expectedGeneration: myGen,
+        run: async () => {},
+      })
+      assert.equal(armed, null)
+      firstFinishedResolve?.()
+    },
+  })
+
+  await firstStarted
+  reconciler.cancel(meetingId)
+  releaseFirstRpc!()
+  await firstFinished
+  assert.equal(reconciler.hasPending(meetingId), false)
+
+  // Case 2: fresh 90s timer #2 (same roomEpoch) is scheduled while timer #1 is in flight -> stale 2s reschedule MUST NOT overwrite timer #2.
+  let releaseOldRpc: (() => void) | null = null
+  let oldStartedResolve: (() => void) | null = null
+  const oldStarted = new Promise<void>((resolve) => {
+    oldStartedResolve = resolve
+  })
+  let oldFinishedResolve: (() => void) | null = null
+  const oldFinished = new Promise<void>((resolve) => {
+    oldFinishedResolve = resolve
+  })
+  let staleFired = false
+
+  reconciler.schedule({
+    meetingId,
+    roomEpoch: 2,
+    delayMs: 10,
+    requestId: "req-old-in-flight",
+    run: async (oldGen) => {
+      oldStartedResolve?.()
+      await new Promise<void>((resolve) => {
+        releaseOldRpc = resolve
+      })
+      const armed = reconciler.schedule({
+        meetingId,
+        roomEpoch: 2,
+        delayMs: 15,
+        requestId: "req-stale-2s",
+        expectedGeneration: oldGen,
+        run: async () => {
+          staleFired = true
+        },
+      })
+      assert.equal(armed, null)
+      oldFinishedResolve?.()
+    },
+  })
+
+  await oldStarted
+  const freshGen = reconciler.schedule({
+    meetingId,
+    roomEpoch: 2,
+    delayMs: 60_000,
+    requestId: "req-fresh-90s",
+    run: async () => {},
+  })
+  assert.ok(freshGen !== null)
+  releaseOldRpc!()
+  await oldFinished
+
+  await new Promise((r) => setTimeout(r, 40))
+  assert.equal(staleFired, false)
+  assert.equal(reconciler.hasPending(meetingId), true)
+  assert.equal(reconciler.getGeneration(meetingId), freshGen)
+  reconciler.clearAll()
 })

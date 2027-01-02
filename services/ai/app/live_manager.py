@@ -83,6 +83,10 @@ class ActiveLiveBot:
     reason: str | None = "bot_error"
 
 
+class SessionConflictError(ValueError):
+    """Raised when a session start conflicts with a terminally closed room or stale epoch."""
+
+
 class LiveBotManager:
     """Manages at most one active LiveKit AI bot session (MAX_ACTIVE_ROOMS = 1)."""
 
@@ -175,24 +179,24 @@ class LiveBotManager:
         async with self._lock:
             # 0. Reject terminally closed rooms BEFORE touching any active session.
             if self._is_room_closed_locked(room_id, room_epoch):
-                raise ValueError("Room has already been closed")
+                raise SessionConflictError("Room has already been closed")
 
             # 1. Reject stale room_epoch BEFORE detaching or cancelling any active session.
             max_seen = self._max_seen_epoch.get(room_id, 0)
             if room_epoch < max_seen:
-                raise ValueError("Stale room_epoch cannot replace newer session")
+                raise SessionConflictError("Stale room_epoch cannot replace newer session")
             if (
                 self._active is not None
                 and self._active.room_id == room_id
                 and room_epoch < self._active.room_epoch
             ):
-                raise ValueError("Stale room_epoch cannot replace newer session")
+                raise SessionConflictError("Stale room_epoch cannot replace newer session")
             if (
                 self._pending_start is not None
                 and self._pending_start[1] == room_id
                 and room_epoch < self._pending_start[2]
             ):
-                raise ValueError("Stale room_epoch cannot replace newer session")
+                raise SessionConflictError("Stale room_epoch cannot replace newer session")
 
             # 2. Coalesce identical active OR in-flight startup for the same (room_id, room_epoch).
             if (

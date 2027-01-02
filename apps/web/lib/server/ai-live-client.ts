@@ -544,7 +544,8 @@ export function shouldStopLiveBotAfterWebhookLeave(params: {
   if (params.eventType !== "participant_left") return false
   if (
     params.finalOutcome !== "left" &&
-    params.finalOutcome !== "ignored_not_joined"
+    params.finalOutcome !== "ignored_not_joined" &&
+    params.finalOutcome !== "ignored_ejected"
   ) {
     return false
   }

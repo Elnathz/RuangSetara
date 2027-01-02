@@ -11,7 +11,6 @@ import {
 import { handRaiseStore } from "@/lib/server/hand-raise-store"
 import {
   LIVE_HOST_GRACE_MS,
-  computeReservationExpiryDelayMs,
   liveGraceReconciler,
   scheduleLiveRoomGraceReconciliation,
 } from "@/lib/server/live-grace-reconciler"
@@ -265,11 +264,12 @@ export async function POST(request: Request): Promise<Response> {
     //   recover seamlessly while abandoned rooms & expired reservations always release the slot.
     if (
       eventType === "participant_left" &&
-      (finalOutcome === "left" || finalOutcome === "ignored_not_joined") &&
+      (finalOutcome === "left" ||
+        finalOutcome === "ignored_not_joined" ||
+        finalOutcome === "ignored_ejected") &&
       row.meeting_id
     ) {
-      const nowMs = Date.now()
-      const nowIso = new Date(nowMs).toISOString()
+      const nowIso = new Date().toISOString()
       const { data: activeRows, error: countError } = await adminSupabase
         .from("meeting_members")
         .select("state, reserved_until")
@@ -277,7 +277,17 @@ export async function POST(request: Request): Promise<Response> {
         .or(buildActiveMeetingMembersFilter(nowIso))
         .returns<Array<{ state: string; reserved_until: string | null }>>()
 
-      if (!countError) {
+      if (countError) {
+        // Transient DB read failure: schedule fallback grace reconciliation so an empty
+        // room + global slot cannot leak without another webhook arriving.
+        scheduleLiveRoomGraceReconciliation({
+          meetingId: row.meeting_id,
+          roomEpoch: null,
+          providerRoom: row.room_name,
+          delayMs: LIVE_HOST_GRACE_MS,
+          requestId,
+        })
+      } else {
         const rows = activeRows ?? []
         const activeMemberCount = rows.length
         const joinedCount = rows.filter((r) => r.state === "joined").length
@@ -294,30 +304,21 @@ export async function POST(request: Request): Promise<Response> {
             }>()
 
           if (mError) {
-            // Transient DB read failure: do not tombstone an active room's AI bot.
+            // Transient DB read failure: do not tombstone an active room's AI bot,
+            // but schedule fallback grace reconciliation so the slot cannot leak.
+            scheduleLiveRoomGraceReconciliation({
+              meetingId: row.meeting_id,
+              roomEpoch: null,
+              providerRoom: row.room_name,
+              delayMs: LIVE_HOST_GRACE_MS,
+              requestId,
+            })
           } else if (mRow && mRow.status === "active") {
-            let latestIso: string | null = null
-            let latestMs = -1
-            for (const r of rows) {
-              if (r.state === "reserved" && r.reserved_until) {
-                const ms = Date.parse(r.reserved_until)
-                if (Number.isFinite(ms) && ms > latestMs) {
-                  latestMs = ms
-                  latestIso = r.reserved_until
-                }
-              }
-            }
-            const delayMs = latestIso
-              ? Math.max(
-                  LIVE_HOST_GRACE_MS,
-                  computeReservationExpiryDelayMs(latestIso, nowMs)
-                )
-              : LIVE_HOST_GRACE_MS
             scheduleLiveRoomGraceReconciliation({
               meetingId: row.meeting_id,
               roomEpoch: mRow.room_epoch,
               providerRoom: mRow.provider_room ?? row.room_name,
-              delayMs,
+              delayMs: LIVE_HOST_GRACE_MS,
               requestId,
             })
           } else if (

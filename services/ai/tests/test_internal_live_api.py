@@ -1021,3 +1021,30 @@ def test_epoch_scoped_stop_blocks_old_epoch_but_allows_newer_epoch():
         await manager.shutdown()
 
     asyncio.run(scenario())
+
+
+def test_http_start_returns_409_conflict_for_closed_room(monkeypatch):
+    from app.main import app
+
+    monkeypatch.setenv("INTERNAL_API_TOKEN", "live-test-token")
+    room_id = uuid4()
+    headers = {"X-Internal-Token": "live-test-token"}
+    client = TestClient(app)
+
+    res_stop = client.delete(f"/internal/v1/live/sessions/{room_id}", headers=headers)
+    assert res_stop.status_code == 200
+
+    res_start = client.post(
+        "/internal/v1/live/sessions",
+        headers=headers,
+        json={
+            "room_id": str(room_id),
+            "room_epoch": 1,
+            "livekit_url": "wss://livekit.example.invalid",
+            "bot_token": "header.payload.signature",
+            "participants": [],
+            "context_id": "general",
+        },
+    )
+    assert res_start.status_code == 409
+    assert res_start.json()["detail"]["code"] == "CONFLICT"

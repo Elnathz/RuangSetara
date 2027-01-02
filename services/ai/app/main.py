@@ -9,7 +9,7 @@ from uuid import UUID
 from fastapi import Depends, FastAPI, Header, HTTPException, Query
 from pydantic import BaseModel, Field
 
-from app.live_manager import LiveBotManager
+from app.live_manager import LiveBotManager, SessionConflictError
 
 live_manager = LiveBotManager()
 
@@ -88,6 +88,11 @@ async def start_live_session(payload: StartLiveSessionRequest) -> dict[str, obje
             provider_room=payload.provider_room,
         )
         return {"data": data}
+    except SessionConflictError as exc:
+        raise HTTPException(
+            status_code=409,
+            detail={"code": "CONFLICT", "message": str(exc)},
+        ) from exc
     except ValueError as exc:
         raise HTTPException(
             status_code=400,
