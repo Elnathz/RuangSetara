@@ -493,7 +493,7 @@ class SupabaseStudioStore:
         query = urllib.parse.urlencode({
             "select": "id,owner_id,source_key,source_format",
             "status": "eq.deleting",
-            "capacity_released_at": "is.null",
+            "order": "deleted_at.asc.nullslast",
             "limit": str(max(1, min(100, int(limit)))),
         })
         rows = await self._get(f"/rest/v1/studio_assets?{query}")
@@ -668,6 +668,24 @@ def _safe_rmtree(path: Path, media_root: Path) -> None:
     shutil.rmtree(resolved, ignore_errors=True)
 
 
+def _strict_unlink(path: Path) -> None:
+    path.unlink(missing_ok=True)
+
+
+def _strict_rmtree(path: Path, media_root: Path) -> None:
+    root = media_root.resolve(strict=False)
+    resolved = path.resolve(strict=False)
+    if resolved == root or not resolved.is_relative_to(root):
+        raise StudioMediaError(
+            "INVALID_SOURCE_KEY",
+            f"Refusing to remove directory outside media root: {path}",
+        )
+    try:
+        shutil.rmtree(resolved)
+    except FileNotFoundError:
+        return
+
+
 @dataclass
 class _JobRuntimeState:
     stage: str = "validating"
@@ -750,25 +768,37 @@ class StudioWorker:
 
         media_root = self._config.media_root
         for item in pending:
-            if item.source_key:
-                try:
-                    src = resolve_media_path(media_root, item.source_key)
-                    await asyncio.to_thread(_safe_unlink, src)
-                except StudioMediaError:
-                    pass
-
             owner_str = str(item.owner_id)
             asset_str = str(item.asset_id)
             checkpoints_dir = media_root / "checkpoints" / owner_str / asset_str
             manifests_dir = media_root / "manifests" / owner_str / asset_str
             staging_dir = media_root / "staging" / owner_str
-            await asyncio.to_thread(_safe_rmtree, checkpoints_dir, media_root)
-            await asyncio.to_thread(_safe_rmtree, manifests_dir, media_root)
-            if staging_dir.is_dir():
-                def _clean_parts() -> None:
-                    for part in staging_dir.glob(f".{asset_str}.*.part"):
-                        _safe_unlink(part)
-                await asyncio.to_thread(_clean_parts)
+
+            def _delete_asset_files(
+                _item: PendingDeletionAsset = item,
+                _asset_str: str = asset_str,
+                _checkpoints_dir: Path = checkpoints_dir,
+                _manifests_dir: Path = manifests_dir,
+                _staging_dir: Path = staging_dir,
+            ) -> None:
+                if _item.source_key:
+                    src = resolve_media_path(media_root, _item.source_key)
+                    _strict_unlink(src)
+                _strict_rmtree(_checkpoints_dir, media_root)
+                _strict_rmtree(_manifests_dir, media_root)
+                if _staging_dir.exists():
+                    for part in _staging_dir.glob(f".{_asset_str}.*.part"):
+                        _strict_unlink(part)
+
+            try:
+                await asyncio.to_thread(_delete_asset_files)
+            except (StudioMediaError, OSError) as exc:
+                logger.warning(
+                    "studio.cleanup file_delete_failed asset_id=%s err=%s; deferring finalization",
+                    item.asset_id,
+                    exc,
+                )
+                continue
 
             try:
                 released_bytes = await self._store.finalize_deleted_studio_asset(

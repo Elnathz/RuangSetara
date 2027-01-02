@@ -597,6 +597,137 @@ def test_worker_maintenance_cleans_deleting_assets_and_stale_tmp(tmp_path: Path)
     assert fresh_tmp.exists()
 
 
+def test_worker_cleanup_defers_finalization_on_io_errors_and_retries_cleanly(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    import errno
+    import shutil
+
+    owner_id = uuid4()
+    asset_eio = uuid4()
+    asset_perm = uuid4()
+    asset_ok = uuid4()
+
+    # Asset 1: source unlink fails with EIO
+    src_eio = tmp_path / f"staging/{owner_id}/{asset_eio}.mp4"
+    src_eio.parent.mkdir(parents=True, exist_ok=True)
+    src_eio.write_bytes(b"eio-source")
+
+    # Asset 2: checkpoints rmtree fails with PermissionError
+    cp_perm = tmp_path / f"checkpoints/{owner_id}/{asset_perm}/job.json"
+    cp_perm.parent.mkdir(parents=True, exist_ok=True)
+    cp_perm.write_text("{}", encoding="utf-8")
+
+    # Asset 3: healthy asset (must still be cleaned and finalized even when earlier assets fail)
+    src_ok = tmp_path / f"staging/{owner_id}/{asset_ok}.wav"
+    src_ok.write_bytes(b"ok-source")
+
+    store = FakeStudioStore()
+    store.pending_deletions = [
+        PendingDeletionAsset(asset_id=asset_eio, owner_id=owner_id, source_key=f"staging/{owner_id}/{asset_eio}.mp4", source_format="mp4"),
+        PendingDeletionAsset(asset_id=asset_perm, owner_id=owner_id, source_key=f"staging/{owner_id}/{asset_perm}.mp4", source_format="mp4"),
+        PendingDeletionAsset(asset_id=asset_ok, owner_id=owner_id, source_key=f"staging/{owner_id}/{asset_ok}.wav", source_format="wav"),
+    ]
+    worker = StudioWorker(
+        store=store,
+        config=StudioWorkerConfig(media_root=tmp_path),
+        transcribe=lambda _pcm: asyncio.sleep(0, result=None),
+        catalog_loader=_make_catalog,
+    )
+
+    orig_unlink = Path.unlink
+    orig_rmtree = shutil.rmtree
+    inject_errors = {"eio": True, "perm": True}
+
+    def flaky_unlink(self: Path, missing_ok: bool = False) -> None:
+        if inject_errors["eio"] and self.resolve(strict=False) == src_eio.resolve(strict=False):
+            raise OSError(errno.EIO, "simulated disk I/O error")
+        return orig_unlink(self, missing_ok=missing_ok)
+
+    def flaky_rmtree(path: Any, *args: Any, **kwargs: Any) -> None:
+        if inject_errors["perm"] and Path(path).resolve(strict=False) == cp_perm.parent.resolve(strict=False):
+            raise PermissionError(errno.EACCES, "simulated permission denied")
+        return orig_rmtree(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "unlink", flaky_unlink)
+    monkeypatch.setattr(shutil, "rmtree", flaky_rmtree)
+
+    # First pass: asset_eio and asset_perm must NOT be finalized; asset_ok MUST be finalized.
+    cleaned_first = asyncio.run(worker.cleanup_deleting_assets())
+    assert cleaned_first == 1
+    assert store.finalized_deletions == [asset_ok]
+    assert src_eio.exists()
+    assert cp_perm.exists()
+    assert not src_ok.exists()
+
+    # Storage recovers: retry only the remaining two assets -> both finalize exactly once.
+    inject_errors["eio"] = False
+    inject_errors["perm"] = False
+    store.pending_deletions = [
+        PendingDeletionAsset(asset_id=asset_eio, owner_id=owner_id, source_key=f"staging/{owner_id}/{asset_eio}.mp4", source_format="mp4"),
+        PendingDeletionAsset(asset_id=asset_perm, owner_id=owner_id, source_key=f"staging/{owner_id}/{asset_perm}.mp4", source_format="mp4"),
+    ]
+    cleaned_second = asyncio.run(worker.cleanup_deleting_assets())
+    assert cleaned_second == 2
+    assert store.finalized_deletions == [asset_ok, asset_eio, asset_perm]
+    assert not src_eio.exists()
+    assert not cp_perm.parent.exists()
+
+
+def test_list_pending_deletions_includes_already_capacity_released_deleting_assets(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    import urllib.request
+
+    from studio.worker import SupabaseStudioStore
+
+    captured_urls: list[str] = []
+    owner_id = uuid4()
+    asset_id = uuid4()
+
+    class _Resp:
+        def __init__(self, payload: Any) -> None:
+            self._raw = json.dumps(payload).encode("utf-8")
+
+        def read(self) -> bytes:
+            return self._raw
+
+        def __enter__(self) -> _Resp:
+            return self
+
+        def __exit__(self, *_args: object) -> None:
+            return None
+
+    def fake_urlopen(req: urllib.request.Request, timeout: float = 15.0) -> Any:
+        captured_urls.append(req.full_url)
+        if "/rest/v1/studio_assets" in req.full_url:
+            return _Resp([
+                {
+                    "id": str(asset_id),
+                    "owner_id": str(owner_id),
+                    "source_key": f"staging/{owner_id}/{asset_id}.mp4",
+                    "source_format": "mp4",
+                }
+            ])
+        # Simulate already-released uploading asset: finalize returns released_bytes = 0 (no double release).
+        return _Resp([{"asset_id": str(asset_id), "released_bytes": 0}])
+
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    store = SupabaseStudioStore(url="https://example.supabase.co", secret_key="sb_secret_xyz")
+
+    async def _run() -> tuple[list[PendingDeletionAsset], int]:
+        items = await store.list_pending_deletions(limit=10)
+        released = await store.finalize_deleted_studio_asset(asset_id=items[0].asset_id)
+        return items, released
+
+    items, released = asyncio.run(_run())
+    assert len(items) == 1
+    assert items[0].asset_id == asset_id
+    assert released == 0
+    assert "status=eq.deleting" in captured_urls[0]
+    assert "capacity_released_at" not in captured_urls[0]
+
+
 def test_studio_worker_runner_env_gating(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.delenv("SUPABASE_URL", raising=False)
     monkeypatch.delenv("SUPABASE_SECRET_KEY", raising=False)
