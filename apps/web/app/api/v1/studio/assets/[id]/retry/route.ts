@@ -117,10 +117,12 @@ export async function POST(
       })
     }
 
-    // Check idempotency replay & conflict first so matching replays do not fail on
-    // transient AI volume checks and mismatched keys fail fast with 409 before
-    // touching storage; atomic RPC conflict checks remain enforced for concurrent races.
-    const { data: existingIdemJob, error: existingIdemError } = await supabase
+    // Check idempotency replay & conflict via admin client (scoped strictly to
+    // owner_id + idempotency_key) so keys belonging to soft-deleted assets are also
+    // caught as 409 IDEMPOTENCY_CONFLICT before touching storage, matching the
+    // SECURITY DEFINER scope of retry_studio_asset.
+    const admin = createSupabaseAdminClient()
+    const { data: existingIdemJob, error: existingIdemError } = await admin
       .from("studio_jobs")
       .select("id, asset_id, kind")
       .eq("owner_id", user.id)
@@ -150,7 +152,6 @@ export async function POST(
       })
     }
 
-    const admin = createSupabaseAdminClient()
     const { data: rows, error: rpcError } = await admin
       .rpc("retry_studio_asset", {
         p_asset_id: id,
