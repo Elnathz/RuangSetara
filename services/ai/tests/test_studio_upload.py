@@ -250,21 +250,105 @@ def test_upload_rolls_back_new_file_on_db_error_but_protects_existing_committed_
     wav_data = make_wav_bytes(duration_ms=500)
     final_path = media_root / "staging" / OWNER_ID / f"{ASSET_ID}.wav"
 
-    # 1) DB unavailable on first upload -> newly written file must be unlinked
+    # 1) Definitive 4xx rejection on first upload -> newly written file MUST be unlinked
     monkeypatch.setattr(
         upload,
         "enqueue_upload_fn",
-        AsyncMock(side_effect=upload.UploadApiError("PROVIDER_UNAVAILABLE", "db down", status_code=503, retryable=True)),
+        AsyncMock(side_effect=upload.UploadApiError("CONFLICT", "asset not uploading", status_code=409)),
     )
     res = client.put(
         f"/uploads/{ASSET_ID}",
         content=wav_data,
         headers={"Authorization": f"Bearer {make_token(fmt='wav')}"},
     )
-    assert res.status_code == 503
+    assert res.status_code == 409
     assert not final_path.exists()
+    assert list(final_path.parent.glob("*.part")) == []
 
-    # 2) Existing committed file must NOT be overwritten or deleted if replay gets 409 CONFLICT
+    # 2) Uncertain 5xx/timeout AFTER DB commit -> final_path MUST be preserved, and idempotent retry
+    #    with the same jti returns was_existing=True without overwriting original bytes.
+    committed_jobs: list[dict[str, object]] = []
+    retry_token = make_token(fmt="wav", jti="jti-timeout-after-commit")
+
+    async def enqueue_commit_then_timeout(**kwargs):
+        if not committed_jobs:
+            committed_jobs.append({"job_id": "job-committed-1", **kwargs})
+            raise upload.UploadApiError(
+                "PROVIDER_UNAVAILABLE", "rpc response timed out", status_code=503, retryable=True
+            )
+        return {
+            "job_id": committed_jobs[0]["job_id"],
+            "asset_id": kwargs["asset_id"],
+            "status": "queued",
+            "context_id": "general",
+            "was_existing": True,
+        }
+
+    monkeypatch.setattr(upload, "enqueue_upload_fn", enqueue_commit_then_timeout)
+    first_res = client.put(
+        f"/uploads/{ASSET_ID}",
+        content=wav_data,
+        headers={"Authorization": f"Bearer {retry_token}"},
+    )
+    assert first_res.status_code == 503
+    assert final_path.is_file()
+    assert final_path.read_bytes() == wav_data
+    assert list(final_path.parent.glob("*.part")) == []
+
+    wav_retry_different = make_wav_bytes(duration_ms=700)
+    second_res = client.put(
+        f"/uploads/{ASSET_ID}",
+        content=wav_retry_different,
+        headers={"Authorization": f"Bearer {retry_token}"},
+    )
+    assert second_res.status_code == 200
+    assert second_res.json()["data"]["job_id"] == "job-committed-1"
+    assert second_res.json()["data"]["was_existing"] is True
+    assert len(committed_jobs) == 1
+    assert final_path.read_bytes() == wav_data
+    assert list(final_path.parent.glob("*.part")) == []
+
+    # 3) Unexpected exception (timeout before DB commit) preserves file until retry commits
+    #    with was_existing=False and replaces the file atomically without leaving .part files.
+    final_path.unlink()
+    pre_commit_attempts = 0
+    retry_token_2 = make_token(fmt="wav", jti="jti-timeout-before-commit")
+
+    async def enqueue_timeout_before_commit(**kwargs):
+        nonlocal pre_commit_attempts
+        pre_commit_attempts += 1
+        if pre_commit_attempts == 1:
+            raise TimeoutError("socket read timeout")
+        return {
+            "job_id": "job-recovered-2",
+            "asset_id": kwargs["asset_id"],
+            "status": "queued",
+            "context_id": "general",
+            "was_existing": False,
+        }
+
+    monkeypatch.setattr(upload, "enqueue_upload_fn", enqueue_timeout_before_commit)
+    err_res = client.put(
+        f"/uploads/{ASSET_ID}",
+        content=wav_data,
+        headers={"Authorization": f"Bearer {retry_token_2}"},
+    )
+    assert err_res.status_code == 500
+    assert final_path.is_file()
+    assert list(final_path.parent.glob("*.part")) == []
+
+    ok_res = client.put(
+        f"/uploads/{ASSET_ID}",
+        content=wav_retry_different,
+        headers={"Authorization": f"Bearer {retry_token_2}"},
+    )
+    assert ok_res.status_code == 200
+    assert ok_res.json()["data"]["job_id"] == "job-recovered-2"
+    assert ok_res.json()["data"]["was_existing"] is False
+    assert final_path.read_bytes() == wav_retry_different
+    assert list(final_path.parent.glob("*.part")) == []
+
+    # 4) Existing committed file must NOT be overwritten or deleted if replay gets 409 CONFLICT
     final_path.parent.mkdir(parents=True, exist_ok=True)
     original_bytes = b"committed-original-media"
     final_path.write_bytes(original_bytes)

@@ -695,15 +695,18 @@ async def receive_studio_upload(
         )
     except UploadApiError as exc:
         _safe_unlink(tmp_path)
-        if placed_new_final:
+        # Only unlink a newly placed final file when DB definitively rejected the upload (4xx).
+        # For 5xx/timeout errors the DB commit outcome is uncertain; keep final_path intact so an
+        # already-committed job never loses its source file and idempotent retry can safely recover.
+        if placed_new_final and exc.status_code < 500:
             _safe_unlink(final_path)
         if exc.status_code in (413, 415, 422):
             await fail_upload_fn(asset_id=cap.asset_id, owner_id=cap.owner_id)
         return _error_response(exc, request_id)
     except Exception:
         _safe_unlink(tmp_path)
-        if placed_new_final:
-            _safe_unlink(final_path)
+        # Do not unlink final_path when placed_new_final is True: an unexpected error after moving
+        # the file (e.g. lost HTTP response after DB commit) has an uncertain transaction outcome.
         return _error_response(
             UploadApiError(
                 "INTERNAL_ERROR",
