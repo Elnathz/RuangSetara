@@ -1122,7 +1122,18 @@ test("cross-instance epoch-pinned fallback via reconcileWebhookParticipantLeft: 
   assert.equal(slotUnlocked, false)
   assert.equal(sideEffects.length, 0)
 
-  // 2. Concurrent epoch advance before mRow read (eventRoomEpoch=1, mRow.room_epoch=2) must NOT overwrite epoch 2's timer.
+  // 2. Concurrent epoch advance before mRow read (eventRoomEpoch=1, mRow.room_epoch=2):
+  // pre-existing epoch-2 timer owned by start MUST remain completely intact (same generation).
+  const startEpoch2Gen = processA.schedule({
+    meetingId,
+    roomEpoch: 2,
+    providerRoom,
+    delayMs: 60_000,
+    requestId: "req-start-epoch2-timer",
+    run: async () => {},
+  })
+  assert.ok(startEpoch2Gen !== null)
+
   const staleAdvanceRes = await reconcileWebhookParticipantLeft(
     {
       eventType: "participant_left",
@@ -1139,7 +1150,15 @@ test("cross-instance epoch-pinned fallback via reconcileWebhookParticipantLeft: 
         ok: true,
         row: { status: "active", room_epoch: 2, provider_room: providerRoom },
       }),
-      scheduleGrace: () => {
+      scheduleGrace: (s) => {
+        processA.schedule({
+          meetingId: s.meetingId,
+          roomEpoch: s.roomEpoch,
+          providerRoom: s.providerRoom,
+          delayMs: s.delayMs,
+          requestId: s.requestId,
+          run: async () => {},
+        })
         sideEffects.push("unexpected-overwrite-epoch2")
       },
       stopBot: async () => {
@@ -1152,6 +1171,39 @@ test("cross-instance epoch-pinned fallback via reconcileWebhookParticipantLeft: 
     eventRoomEpoch: 1,
     currentRoomEpoch: 2,
   })
+  assert.equal(processA.getGeneration(meetingId), startEpoch2Gen)
+  assert.equal(processA.hasPending(meetingId), true)
+  assert.equal(sideEffects.length, 0)
+  processA.clearAll()
+
+  // 2b. Matching active epoch (eventRoomEpoch=1, mRow.room_epoch=1) schedules grace timer cleanly.
+  const scheduledForEpoch1: number[] = []
+  const matchingRes = await reconcileWebhookParticipantLeft(
+    {
+      eventType: "participant_left",
+      finalOutcome: "left",
+      meetingId,
+      roomName: providerRoom,
+      eventRoomEpoch: 1,
+      requestId: "req-matching-epoch1",
+      graceDelayMs: 25,
+    },
+    {
+      readActiveMembers: async () => ({ ok: true, rows: [] }),
+      readMeeting: async () => ({
+        ok: true,
+        row: { status: "active", room_epoch: 1, provider_room: providerRoom },
+      }),
+      scheduleGrace: (s) => {
+        scheduledForEpoch1.push(s.roomEpoch)
+      },
+      stopBot: async () => {
+        sideEffects.push("unexpected-stopBot")
+      },
+    }
+  )
+  assert.deepEqual(matchingRes, { action: "scheduled_grace", roomEpoch: 1 })
+  assert.deepEqual(scheduledForEpoch1, [1])
   assert.equal(sideEffects.length, 0)
 
   // 3. Repeat WITHOUT epoch bump (meeting stays at epoch 1) -> once DB recovers, cleanup closes room & unlocks slot!

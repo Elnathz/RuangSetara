@@ -466,25 +466,24 @@ export async function reconcileWebhookParticipantLeft(
 
   const mRow = meetingRes.row
   if (mRow && mRow.status === "active") {
-    if (eventEpoch !== null && mRow.room_epoch !== eventEpoch) {
+    if (eventEpoch === null) {
+      return { action: "no_op" }
+    }
+    if (mRow.room_epoch !== eventEpoch) {
       return {
         action: "skip_epoch_advanced",
         eventRoomEpoch: eventEpoch,
         currentRoomEpoch: mRow.room_epoch,
       }
     }
-    const targetEpoch = eventEpoch ?? mRow.room_epoch
-    if (Number.isInteger(targetEpoch) && targetEpoch > 0) {
-      deps.scheduleGrace({
-        meetingId,
-        roomEpoch: targetEpoch,
-        providerRoom: mRow.provider_room ?? params.roomName,
-        delayMs,
-        requestId: params.requestId,
-      })
-      return { action: "scheduled_grace", roomEpoch: targetEpoch }
-    }
-    return { action: "no_op" }
+    deps.scheduleGrace({
+      meetingId,
+      roomEpoch: eventEpoch,
+      providerRoom: mRow.provider_room ?? params.roomName,
+      delayMs,
+      requestId: params.requestId,
+    })
+    return { action: "scheduled_grace", roomEpoch: eventEpoch }
   }
 
   if (
