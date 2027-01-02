@@ -435,11 +435,13 @@ export async function startMeeting(
 
 export async function joinMeeting(
   id: string,
-  fetchImpl?: typeof fetch
+  options?: typeof fetch | { signal?: AbortSignal; fetchImpl?: typeof fetch }
 ): Promise<ApiResult<JoinMeetingResponse>> {
+  const fetchImpl = typeof options === "function" ? options : options?.fetchImpl
+  const signal = typeof options === "function" ? undefined : options?.signal
   const res = await apiRequest<JoinMeetingResponse>(
     `/api/v1/meetings/${encodeURIComponent(id)}/join`,
-    { method: "POST", fetchImpl }
+    { method: "POST", signal, fetchImpl }
   )
   if (!res.ok) return res
   return {

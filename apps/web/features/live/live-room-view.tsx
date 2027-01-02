@@ -130,13 +130,16 @@ import {
 import {
   DEFAULT_SNAPSHOT_POLL_MS,
   REPEAT_COOLDOWN_FALLBACK_SECONDS,
+  createLiveSeatRecoveryController,
   createSnapshotPollCoordinator,
   generateClientRequestUuid,
   getRepeatStatusCopy,
   mergeServerRosterWithHands,
   reconcileServerRepeatState,
+  resolveParticipantsPanelViewState,
   resolveRepeatSubmitGuard,
   toLiveRepeatRequest,
+  type LiveSeatRecoveryController,
   type SeatRecoveryOutcome,
   type SnapshotPollCoordinator,
 } from "@/features/live/room-controls-helpers"
@@ -330,9 +333,11 @@ export function LiveRoomView({
   const remoteMediaParticipantsRef = useRef<readonly RemoteMediaParticipant[]>(
     []
   )
-  const seatRecoveryPromiseRef = useRef<Promise<SeatRecoveryOutcome> | null>(
+  const seatRecoveryControllerRef = useRef<LiveSeatRecoveryController | null>(
     null
   )
+  const sessionExitingRef = useRef(false)
+  const [sessionExiting, setSessionExiting] = useState(false)
   const [localLiveKitMedia, setLocalLiveKitMedia] = useState<LocalMediaState>(
     EMPTY_LOCAL_MEDIA_STATE
   )
@@ -747,6 +752,13 @@ export function LiveRoomView({
     [getDcSession, prefetchAndDrainVisualQueue, selfUserId]
   )
 
+  const beginSessionExit = useCallback(() => {
+    sessionExitingRef.current = true
+    setSessionExiting(true)
+    seatRecoveryControllerRef.current?.beginExit()
+    snapshotCoordinatorRef.current?.dispose()
+  }, [])
+
   const handleTerminalServerState = useCallback(
     (
       outcome:
@@ -754,6 +766,7 @@ export function LiveRoomView({
         | { kind: "ejected"; message: string }
         | { kind: "room_ended" }
     ) => {
+      beginSessionExit()
       stopAllMediaRef.current({ lock: true })
       void liveKitControllerRef.current?.disconnect()
       clearMeetingJoinTicket(meetingId)
@@ -771,82 +784,81 @@ export function LiveRoomView({
       }
       setSessionEnded(true)
     },
-    [code, meetingId, router]
+    [beginSessionExit, code, meetingId, router]
   )
 
-  const fetchSnapshotOnce = useCallback(async (): Promise<void> => {
-    if (!isServerMeeting) return
-    const coordinator = snapshotCoordinatorRef.current
-    if (coordinator) {
-      await coordinator.runManualRefresh()
-    }
-  }, [isServerMeeting])
+  const fetchSnapshotOnce = useCallback(
+    async (options?: { manual?: boolean }): Promise<void> => {
+      if (!isServerMeeting || sessionExitingRef.current) return
+      const coordinator = snapshotCoordinatorRef.current
+      if (!coordinator) return
+      if (options?.manual) {
+        await coordinator.runManualRefresh()
+      } else {
+        await coordinator.runSyncRefresh()
+      }
+    },
+    [isServerMeeting]
+  )
 
   const meetingMetaRef = useRef(meetingMeta)
   useEffect(() => {
     meetingMetaRef.current = meetingMeta
   }, [meetingMeta])
 
-  const recoverMeetingSeat = useCallback((): Promise<SeatRecoveryOutcome> => {
-    if (!isServerMeeting) return Promise.resolve("failed")
-    if (seatRecoveryPromiseRef.current) {
-      return seatRecoveryPromiseRef.current
-    }
-    const task: Promise<SeatRecoveryOutcome> = (async () => {
-      const joinRes = await joinMeeting(meetingId)
-      if (!mountedRef.current) return "terminal"
-      if (!joinRes.ok) {
-        if (joinRes.status === 401 || joinRes.code === "AUTH_REQUIRED") {
-          handleTerminalServerState({ kind: "redirect_login" })
-          return "terminal"
-        }
-        if (joinRes.code === "ROOM_EJECTED") {
-          handleTerminalServerState({
-            kind: "ejected",
-            message: joinRes.message,
-          })
-          return "terminal"
-        }
-        if (joinRes.code === "ROOM_NOT_ACTIVE") {
-          handleTerminalServerState({ kind: "room_ended" })
-          return "terminal"
-        }
-        return "failed"
-      }
-
-      const freshTicket: StoredMeetingJoinTicket = {
-        ...joinRes.data,
+  useEffect(() => {
+    if (!isServerMeeting) return
+    sessionExitingRef.current = false
+    const controller = createLiveSeatRecoveryController({
+      join: (signal) => joinMeeting(meetingId, { signal }),
+      getTicketMetadata: () => ({
         code: meetingMetaRef.current.code,
         title: meetingMetaRef.current.title,
-        issued_at_ms: Date.now(),
-      }
-      saveMeetingJoinTicket(freshTicket)
-      if (joinRes.data.role !== roleRef.current) {
-        roleRef.current = joinRes.data.role
-        setRole(joinRes.data.role)
-      }
-      // Keep active/in-flight LiveKit WebRTC connection uninterrupted while renewing DB seat reservation;
-      // only replace joinTicket state if LiveKit is disconnected or errored.
-      const lkStatus = liveKitControllerRef.current?.getConnectionStatus()
-      if (
-        lkStatus !== "connected" &&
-        lkStatus !== "connecting" &&
-        lkStatus !== "reconnecting"
-      ) {
-        setJoinTicket(freshTicket)
-      }
-      return "recovered"
-    })().finally(() => {
-      if (seatRecoveryPromiseRef.current === task) {
-        seatRecoveryPromiseRef.current = null
-      }
+      }),
+      getLiveKitStatus: () => liveKitControllerRef.current?.getConnectionStatus(),
+      saveTicket: saveMeetingJoinTicket,
+      applyTicket: (freshTicket) => {
+        if (!sessionExitingRef.current) {
+          setJoinTicket(freshTicket)
+        }
+      },
+      onRoleChange: (nextRole) => {
+        if (nextRole !== roleRef.current) {
+          roleRef.current = nextRole
+          setRole(nextRole)
+        }
+      },
+      onTerminal: handleTerminalServerState,
+      isMounted: () => mountedRef.current && !sessionExitingRef.current,
     })
-    seatRecoveryPromiseRef.current = task
-    return task
+    seatRecoveryControllerRef.current = controller
+    return () => {
+      controller.dispose()
+      if (seatRecoveryControllerRef.current === controller) {
+        seatRecoveryControllerRef.current = null
+      }
+    }
   }, [handleTerminalServerState, isServerMeeting, meetingId])
 
+  const recoverMeetingSeat = useCallback((): Promise<SeatRecoveryOutcome> => {
+    if (!isServerMeeting || sessionExitingRef.current) {
+      return Promise.resolve("terminal")
+    }
+    const controller = seatRecoveryControllerRef.current
+    if (!controller) return Promise.resolve("failed")
+    return controller.recoverSeat()
+  }, [isServerMeeting])
+
   useEffect(() => {
-    if (!isServerMeeting || sessionEnded || ejectedMessage || !joinTicket) return
+    if (
+      !isServerMeeting ||
+      sessionEnded ||
+      ejectedMessage ||
+      sessionExiting ||
+      !joinTicket
+    ) {
+      return
+    }
 
     const coordinator = createSnapshotPollCoordinator({
       baseIntervalMs: DEFAULT_SNAPSHOT_POLL_MS,
@@ -884,6 +896,7 @@ export function LiveRoomView({
     meetingId,
     recoverMeetingSeat,
     sessionEnded,
+    sessionExiting,
   ])
 
   useEffect(() => {
@@ -998,7 +1011,13 @@ export function LiveRoomView({
 
   // LiveKit WebRTC room lifecycle (connect with joinTicket, handle DataChannel bot & chat packets, reconnect cleanly)
   useEffect(() => {
-    if (!isServerMeeting || sessionEnded || ejectedMessage || !joinTicket) {
+    if (
+      !isServerMeeting ||
+      sessionEnded ||
+      ejectedMessage ||
+      sessionExiting ||
+      !joinTicket
+    ) {
       return
     }
     let cancelled = false
@@ -1111,6 +1130,7 @@ export function LiveRoomView({
     joinTicket,
     prefetchAndDrainVisualQueue,
     sessionEnded,
+    sessionExiting,
   ])
 
   const selfProfileDisplayName =
@@ -1200,7 +1220,7 @@ export function LiveRoomView({
       }
 
       const joinRes = await joinMeeting(meetingId)
-      if (!active) return
+      if (!active || sessionExitingRef.current) return
       if (!joinRes.ok) {
         if (joinRes.status === 401 || joinRes.code === "AUTH_REQUIRED") {
           handleTerminalServerState({ kind: "redirect_login" })
@@ -1842,6 +1862,7 @@ export function LiveRoomView({
   }
 
   function handleForceExitToLive() {
+    beginSessionExit()
     media.stopAllMedia({ lock: true })
     void liveKitControllerRef.current?.disconnect()
     if (isServerMeeting) {
@@ -1855,6 +1876,9 @@ export function LiveRoomView({
 
   async function handleLeaveOnly() {
     if (leaving || ending) return
+    // Immediately lock/cancel in-flight seat recovery & snapshot polling before
+    // disconnecting LiveKit so a late join response can never reconnect media.
+    beginSessionExit()
     setLeaving(true)
     setEndError(null)
     setLeaveError(null)
@@ -1902,6 +1926,7 @@ export function LiveRoomView({
       if (!res.ok) {
         setEnding(false)
         if (res.status === 401 || res.code === "AUTH_REQUIRED") {
+          beginSessionExit()
           router.replace(
             buildLoginRedirectHref(
               `/live/${encodeURIComponent(meetingId)}${code ? `?code=${encodeURIComponent(code)}` : ""}`
@@ -1912,7 +1937,10 @@ export function LiveRoomView({
         setEndError(res.message)
         return
       }
+      beginSessionExit()
       clearMeetingJoinTicket(meetingId)
+    } else {
+      beginSessionExit()
     }
     media.stopAllMedia({ lock: true })
     await liveKitControllerRef.current?.disconnect()
@@ -1922,6 +1950,7 @@ export function LiveRoomView({
   }
 
   async function handleReconnect() {
+    if (sessionExitingRef.current) return
     if (!isServerMeeting) {
       setConnectionState("reconnecting")
       setLiveAnnouncement("Menyambung ulang ke ruang pertemuan...")
@@ -2396,7 +2425,7 @@ export function LiveRoomView({
             </span>
             <button
               type="button"
-              onClick={() => void fetchSnapshotOnce()}
+              onClick={() => void fetchSnapshotOnce({ manual: true })}
               className="min-h-8 cursor-pointer rounded-full bg-white px-3 text-[11px] font-bold text-[#4a4300] hover:bg-[#fef3c7]"
             >
               Muat ulang
@@ -2814,85 +2843,109 @@ export function LiveRoomView({
                       {speakerNotice}
                     </div>
                   ) : null}
-                  {isServerMeeting && !serverSnapshotLoaded ? (
-                    <p
-                      role="status"
-                      className="rounded-[14px] border border-[#ece7f2] bg-[#faf8fc] p-3 text-[12px] text-[#52525b]"
-                    >
-                      Memuat daftar peserta aktif dari server...
-                    </p>
-                  ) : effectiveParticipants.length === 0 ? (
-                    <p className="rounded-[14px] border border-[#ece7f2] bg-[#faf8fc] p-3 text-[12px] text-[#52525b]">
-                      Belum ada peserta aktif yang tercatat di ruang ini.
-                    </p>
-                  ) : (
-                    <ul className="space-y-2">
-                      {effectiveParticipants.map((person) => {
-                        const isCurrentFloor =
-                          Boolean(serverActiveSpeakerId) &&
-                          serverActiveSpeakerId?.toLowerCase() ===
-                            person.id.toLowerCase()
-                        const isSpeakerBusy =
-                          speakerActionBusyId === person.id ||
-                          (isCurrentFloor &&
-                            speakerActionBusyId === "__clear__")
-                        return (
-                          <li
-                            key={person.id}
-                            className="space-y-2 rounded-[14px] border border-[#ece7f2] bg-[#faf8fc] p-3"
+                  {(() => {
+                    const participantsPanelMode =
+                      resolveParticipantsPanelViewState({
+                        isServerMeeting,
+                        serverSnapshotLoaded,
+                        participantCount: effectiveParticipants.length,
+                      })
+                    if (participantsPanelMode === "loading") {
+                      return (
+                        <p
+                          role="status"
+                          className="rounded-[14px] border border-[#ece7f2] bg-[#faf8fc] p-3 text-[12px] text-[#52525b]"
+                        >
+                          Memuat daftar peserta aktif dari server...
+                        </p>
+                      )
+                    }
+                    if (participantsPanelMode === "empty") {
+                      return (
+                        <p className="rounded-[14px] border border-[#ece7f2] bg-[#faf8fc] p-3 text-[12px] text-[#52525b]">
+                          Belum ada peserta aktif yang tercatat di ruang ini.
+                        </p>
+                      )
+                    }
+                    return (
+                      <>
+                        {participantsPanelMode === "list_syncing" ? (
+                          <p
+                            role="status"
+                            className="rounded-[12px] border border-[#ece7f2] bg-[#faf8fc] px-3 py-2 text-[11px] text-[#52525b]"
                           >
-                            <div className="flex items-center justify-between gap-2">
-                              <div className="min-w-0 space-y-0.5">
-                                <p className="truncate text-[13px] font-semibold text-[#1e1e24]">
-                                  {person.displayName}
-                                </p>
-                                <p className="text-[11px] text-[#52525b]">
-                                  {person.role === "host" ? "Host" : "Peserta"}
-                                  {person.isSpeaking ? " · Pembicara aktif" : ""}
-                                  {person.handRaised ? " · Angkat tangan" : ""}
-                                </p>
-                              </div>
-                            </div>
+                            Menyelaraskan status peserta dan peran dari server...
+                          </p>
+                        ) : null}
+                        <ul className="space-y-2">
+                          {effectiveParticipants.map((person) => {
+                            const isCurrentFloor =
+                              Boolean(serverActiveSpeakerId) &&
+                              serverActiveSpeakerId?.toLowerCase() ===
+                                person.id.toLowerCase()
+                            const isSpeakerBusy =
+                              speakerActionBusyId === person.id ||
+                              (isCurrentFloor &&
+                                speakerActionBusyId === "__clear__")
+                            return (
+                              <li
+                                key={person.id}
+                                className="space-y-2 rounded-[14px] border border-[#ece7f2] bg-[#faf8fc] p-3"
+                              >
+                                <div className="flex items-center justify-between gap-2">
+                                  <div className="min-w-0 space-y-0.5">
+                                    <p className="truncate text-[13px] font-semibold text-[#1e1e24]">
+                                      {person.displayName}
+                                    </p>
+                                    <p className="text-[11px] text-[#52525b]">
+                                      {person.role === "host" ? "Host" : "Peserta"}
+                                      {person.isSpeaking ? " · Pembicara aktif" : ""}
+                                      {person.handRaised ? " · Angkat tangan" : ""}
+                                    </p>
+                                  </div>
+                                </div>
 
-                            {role === "host" ? (
-                              <div className="flex flex-wrap gap-1.5">
-                                {isServerMeeting ? (
-                                  <Button
-                                    variant={isCurrentFloor ? "soft" : "outline"}
-                                    size="sm"
-                                    disabled={Boolean(speakerActionBusyId)}
-                                    onClick={() =>
-                                      void handleSetActiveSpeaker(
-                                        isCurrentFloor ? null : person.id
-                                      )
-                                    }
-                                  >
-                                    {isSpeakerBusy
-                                      ? "Menyimpan..."
-                                      : isCurrentFloor
-                                        ? "Cabut giliran"
-                                        : "Beri giliran"}
-                                  </Button>
+                                {role === "host" ? (
+                                  <div className="flex flex-wrap gap-1.5">
+                                    {isServerMeeting ? (
+                                      <Button
+                                        variant={isCurrentFloor ? "soft" : "outline"}
+                                        size="sm"
+                                        disabled={Boolean(speakerActionBusyId)}
+                                        onClick={() =>
+                                          void handleSetActiveSpeaker(
+                                            isCurrentFloor ? null : person.id
+                                          )
+                                        }
+                                      >
+                                        {isSpeakerBusy
+                                          ? "Menyimpan..."
+                                          : isCurrentFloor
+                                            ? "Cabut giliran"
+                                            : "Beri giliran"}
+                                      </Button>
+                                    ) : null}
+                                    {!person.isSelf ? (
+                                      <Button
+                                        variant="outline"
+                                        size="sm"
+                                        onClick={() => {
+                                          setEjectError(null)
+                                          setEjectTarget(person)
+                                        }}
+                                      >
+                                        Keluarkan
+                                      </Button>
+                                    ) : null}
+                                  </div>
                                 ) : null}
-                                {!person.isSelf ? (
-                                  <Button
-                                    variant="outline"
-                                    size="sm"
-                                    onClick={() => {
-                                      setEjectError(null)
-                                      setEjectTarget(person)
-                                    }}
-                                  >
-                                    Keluarkan
-                                  </Button>
-                                ) : null}
-                              </div>
-                            ) : null}
-                          </li>
-                        )
-                      })}
-                    </ul>
-                  )}
+                              </li>
+                            )
+                          })}
+                        </ul>
+                      </>
+                    )
+                  })()}
                 </div>
               ) : null}
 

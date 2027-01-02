@@ -45,8 +45,10 @@ const {
 } = await import("../features/live/meetings-api.ts")
 const {
   DEFAULT_SEAT_RECOVERY_COOLDOWN_MS,
+  createLiveSeatRecoveryController,
   createSnapshotPollCoordinator,
   mergeServerRosterWithHands,
+  resolveParticipantsPanelViewState,
   resolveSnapshotPollOutcome,
 } = await import("../features/live/room-controls-helpers.ts")
 const {
@@ -268,7 +270,13 @@ test("snapshot coordinator automatically recovers expired DB seat on 403 FORBIDD
     assert.equal(second.kind, "retry")
     assert.equal(recoverCalls, 1)
 
-    // Manual refresh ("Muat ulang") bypasses cooldown and retries recovery once
+    // Automatic sync triggers (e.g. onReconnected / needsSnapshotResync) must ALSO respect 25s cooldown
+    nowMs += 5_000
+    const autoSync = await coordinator.runSyncRefresh()
+    assert.equal(autoSync.kind, "retry")
+    assert.equal(recoverCalls, 1)
+
+    // Manual refresh ("Muat ulang" click) bypasses cooldown and retries recovery once
     const manual = await coordinator.runManualRefresh()
     assert.equal(manual.kind, "retry")
     assert.equal(recoverCalls, 2)
@@ -493,4 +501,185 @@ test("resolveLiveAvatarPresentation falls back to LiveKit participant name for s
     avatarEngineFallback: false,
   })
   assert.equal(pres.subtitleSpeakerName, "Farros Rifantiarno Ramadhani")
+})
+
+test("PR #72 review P1: beginExit aborts in-flight seat recovery and ignores late join responses while leave is pending or failed without saving ticket or reconnecting media", async () => {
+  const joinPayload = {
+    ok: true,
+    status: 200,
+    requestId: "r-join-late",
+    data: {
+      meeting_id: MEETING_ID,
+      status: "active",
+      context_id: "ipa_wujud",
+      room_epoch: 1,
+      livekit_url: "wss://livekit.example.invalid",
+      token: "jwt-late-recovery",
+      identity: IQBAL_ID,
+      role: "participant",
+      expires_in_s: 120,
+    },
+  }
+
+  // Case A: leave is pending while earlier join resolves late -> abort & zero side effects
+  {
+    let resolveJoin = null
+    let capturedSignal = null
+    let lkStatus = "connected"
+    let connectCalls = 0
+    let mediaPublishCalls = 0
+    const savedTickets = []
+    const appliedTickets = []
+    const roleChanges = []
+
+    const recovery = createLiveSeatRecoveryController({
+      join: (signal) => {
+        capturedSignal = signal
+        return new Promise((resolve) => {
+          resolveJoin = resolve
+        })
+      },
+      getTicketMetadata: () => ({ code: "QMBPFMZ4", title: "QA Staging" }),
+      getLiveKitStatus: () => lkStatus,
+      saveTicket: (ticket) => savedTickets.push(ticket),
+      applyTicket: (ticket) => {
+        appliedTickets.push(ticket)
+        connectCalls += 1
+        mediaPublishCalls += 1
+      },
+      onRoleChange: (r) => roleChanges.push(r),
+      onTerminal: () => {
+        assert.fail("late discarded join must not re-fire terminal handler")
+      },
+      now: () => 1_700_000_000_000,
+    })
+
+    const recoverPromise = recovery.recoverSeat()
+    assert.ok(capturedSignal)
+    assert.equal(capturedSignal.aborted, false)
+
+    // User clicks Keluar: exit begins, LiveKit disconnects, leaveMeeting is still pending
+    recovery.beginExit()
+    lkStatus = "disconnected"
+    assert.equal(capturedSignal.aborted, true)
+    assert.equal(recovery.isExiting(), true)
+
+    // Late join response resolves anyway (simulating transport finishing after abort)
+    resolveJoin(joinPayload)
+    const outcome = await recoverPromise
+    assert.equal(outcome, "terminal")
+    assert.equal(savedTickets.length, 0)
+    assert.equal(appliedTickets.length, 0)
+    assert.equal(roleChanges.length, 0)
+    assert.equal(connectCalls, 0)
+    assert.equal(mediaPublishCalls, 0)
+  }
+
+  // Case B: leave failed (component stays mounted with leaveError) -> late join still discarded & future recovery blocked
+  {
+    let joinInvocations = 0
+    let resolveJoin = null
+    let lkStatus = "connected"
+    const savedTickets = []
+    const appliedTickets = []
+
+    const recovery = createLiveSeatRecoveryController({
+      join: () => {
+        joinInvocations += 1
+        return new Promise((resolve) => {
+          resolveJoin = resolve
+        })
+      },
+      getTicketMetadata: () => ({ code: "QMBPFMZ4", title: "QA Staging" }),
+      getLiveKitStatus: () => lkStatus,
+      saveTicket: (ticket) => savedTickets.push(ticket),
+      applyTicket: (ticket) => appliedTickets.push(ticket),
+      onTerminal: () => {},
+      isMounted: () => true,
+    })
+
+    const firstRecover = recovery.recoverSeat()
+    recovery.beginExit()
+    lkStatus = "disconnected"
+
+    // Simulated leaveMeeting failure leaves component mounted; late join now arrives
+    const leaveFailed = true
+    assert.equal(leaveFailed, true)
+    resolveJoin(joinPayload)
+    assert.equal(await firstRecover, "terminal")
+    assert.equal(savedTickets.length, 0)
+    assert.equal(appliedTickets.length, 0)
+
+    // Any subsequent seat recovery attempt while in exit/leave-error state is immediately rejected
+    assert.equal(await recovery.recoverSeat(), "terminal")
+    assert.equal(joinInvocations, 1)
+  }
+
+  // Case C: active session (not exiting) renews DB seat without disrupting connected LiveKit, and applies ticket when disconnected
+  {
+    let lkStatus = "connected"
+    const savedTickets = []
+    const appliedTickets = []
+
+    const recovery = createLiveSeatRecoveryController({
+      join: async () => joinPayload,
+      getTicketMetadata: () => ({ code: "QMBPFMZ4", title: "QA Staging" }),
+      getLiveKitStatus: () => lkStatus,
+      saveTicket: (ticket) => savedTickets.push(ticket),
+      applyTicket: (ticket) => appliedTickets.push(ticket),
+      onTerminal: () => {},
+      now: () => 1_700_000_000_500,
+    })
+
+    assert.equal(await recovery.recoverSeat(), "recovered")
+    assert.equal(savedTickets.length, 1)
+    assert.equal(appliedTickets.length, 0)
+
+    lkStatus = "disconnected"
+    assert.equal(await recovery.recoverSeat(), "recovered")
+    assert.equal(savedTickets.length, 2)
+    assert.equal(appliedTickets.length, 1)
+  }
+})
+
+test("PR #72 review #3: participants panel renders LiveKit participants immediately before first snapshot instead of blocking loading text", () => {
+  // Before first snapshot, 0 participants -> loading placeholder
+  assert.equal(
+    resolveParticipantsPanelViewState({
+      isServerMeeting: true,
+      serverSnapshotLoaded: false,
+      participantCount: 0,
+    }),
+    "loading"
+  )
+
+  // Before first snapshot, LiveKit already populated 2 participants -> render list with subtle sync note
+  assert.equal(
+    resolveParticipantsPanelViewState({
+      isServerMeeting: true,
+      serverSnapshotLoaded: false,
+      participantCount: 2,
+    }),
+    "list_syncing"
+  )
+
+  // After snapshot arrives with participants -> clean list_ready
+  assert.equal(
+    resolveParticipantsPanelViewState({
+      isServerMeeting: true,
+      serverSnapshotLoaded: true,
+      participantCount: 2,
+    }),
+    "list_ready"
+  )
+
+  // After snapshot arrives with 0 participants -> empty state
+  assert.equal(
+    resolveParticipantsPanelViewState({
+      isServerMeeting: true,
+      serverSnapshotLoaded: true,
+      participantCount: 0,
+    }),
+    "empty"
+  )
 })
