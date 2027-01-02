@@ -21,7 +21,16 @@ Dokumen ini menjadi panduan operasional ringkas untuk rilis kandidat (**RC**, ta
 
 ## 2. Prosedur Deploy (Staging / RC)
 
-Deployment otomatis berjalan melalui `.github/workflows/deploy-staging.yml` setiap kali commit masuk ke `develop` (dengan `vars.STAGING_DEPLOY_ENABLED == 'true'`) atau melalui `workflow_dispatch`.
+Deployment otomatis berjalan melalui `.github/workflows/deploy-staging.yml` setiap kali commit masuk ke `develop` (dengan `vars.STAGING_DEPLOY_ENABLED == 'true'`) atau melalui `workflow_dispatch`. Kedua job (`quality` dan `deploy`) tetap memeriksa `github.ref == 'refs/heads/develop'` serta `vars.STAGING_DEPLOY_ENABLED == 'true'` pada dispatch manual.
+
+Untuk pemicu manual (`workflow_dispatch`) — jalankan hanya saat deploy sudah disetujui, flag bernilai `true`, dan target branch benar:
+```sh
+gh variable get STAGING_DEPLOY_ENABLED
+gh workflow run deploy-staging.yml --ref develop
+gh run list --workflow deploy-staging.yml --branch develop --event workflow_dispatch --limit 5
+gh run view "$RUN_ID" --json headSha,conclusion,jobs
+```
+Pilih `$RUN_ID` yang sesuai waktu serta SHA target, pastikan job `deploy` berstatus `success` (bukan `skipped`), lalu cocokkan revisi aktif staging dengan `headSha` sebelum smoke test.
 
 Alur yang dieksekusi workflow di VPS (`/srv/ruangsetara`):
 1. `git fetch origin develop` dan verifikasi working tree bersih (`git status --porcelain`).
@@ -54,7 +63,15 @@ Jalankan rollback apabila deploy baru menyebabkan healthcheck gagal, regresi P0 
 1. **Hentikan sesi aktif secara terkoordinasi:**
    - Akhiri pertemuan Live yang sedang berjalan dari UI/API agar `system_capacity.active_room_id` terlepas dan bot berhenti bersih.
 2. **Kembalikan kode ke versi stabil terakhir:**
-   - **Jalur utama (via GitHub & CI/CD):** buat commit revert (`git revert <BAD_SHA>`) ke branch `develop` agar workflow `deploy-staging.yml` melakukan deploy ulang dengan jejak audit lengkap.
+   - **Jalur utama (via GitHub & CI/CD):** siapkan revert di branch pemulihan dari `develop` terbaru:
+     ```sh
+     git fetch origin develop
+     git switch -c fix/s4-11-rollback origin/develop
+     git show -s --format='%H %P %s' "$BAD_SHA"
+     ```
+     - Jika commit memiliki **satu parent**, jalankan `git revert "$BAD_SHA"`.
+     - Jika commit adalah **merge commit** (dua parent), periksa riwayat kedua parent terlebih dahulu; gunakan `git revert -m 1 "$BAD_SHA"` hanya jika parent pertama adalah `develop` sebelum merge (jika berbeda, pilih nomor parent `develop` yang benar).
+     - Periksa diff dan jalankan tes, lalu ajukan PR ke `develop` agar workflow `deploy-staging.yml` melakukan deploy ulang dengan jejak audit lengkap.
    - **Jalur darurat (langsung di VPS bila CI/CD tidak dapat menunggu):**
      ```bash
      cd /srv/ruangsetara
