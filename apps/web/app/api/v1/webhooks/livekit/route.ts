@@ -9,6 +9,12 @@ import {
   createRequestId,
 } from "@/lib/server/api-response"
 import { handRaiseStore } from "@/lib/server/hand-raise-store"
+import {
+  LIVE_HOST_GRACE_MS,
+  computeReservationExpiryDelayMs,
+  liveGraceReconciler,
+  scheduleLiveRoomGraceReconciliation,
+} from "@/lib/server/live-grace-reconciler"
 import { smartRepeatStore } from "@/lib/server/repeat-store"
 import {
   LiveKitConfigError,
@@ -181,9 +187,12 @@ export async function POST(request: Request): Promise<Response> {
         smartRepeatStore.clearUser(row.meeting_id, row.participant_identity)
       }
     } else if (eventType === "room_finished" && row.outcome === "room_ended" && row.meeting_id) {
+      liveGraceReconciler.cancel(row.meeting_id)
       handRaiseStore.clearRoom(row.meeting_id)
       smartRepeatStore.clearRoom(row.meeting_id)
       await stopAiLiveSession({ roomId: row.meeting_id, requestId })
+    } else if (eventType === "participant_joined" && row.outcome === "joined" && row.meeting_id) {
+      liveGraceReconciler.cancel(row.meeting_id)
     } else if (
       eventType === "participant_left" &&
       row.outcome === "left" &&
@@ -249,28 +258,80 @@ export async function POST(request: Request): Promise<Response> {
     // Reconcile when the last human participant leaves while the AI bot is still in the room,
     // including the normal UI leave flow where POST /leave already set state='left'
     // (finalOutcome='ignored_not_joined'), while ignoring expired 'reserved' seats.
+    // - If the meeting is no longer active and 0 active members remain: stop the bot immediately.
+    // - If the meeting is still active with 0 joined humans: keep the bot alive during the
+    //   90s host reconnect grace window (TDD §7.1 line 312) and schedule reconciliation for
+    //   at least LIVE_HOST_GRACE_MS (or reservation expiry if later), so returning hosts
+    //   recover seamlessly while abandoned rooms & expired reservations always release the slot.
     if (
       eventType === "participant_left" &&
       (finalOutcome === "left" || finalOutcome === "ignored_not_joined") &&
       row.meeting_id
     ) {
-      const nowIso = new Date().toISOString()
-      const { count, error: countError } = await adminSupabase
+      const nowMs = Date.now()
+      const nowIso = new Date(nowMs).toISOString()
+      const { data: activeRows, error: countError } = await adminSupabase
         .from("meeting_members")
-        .select("user_id", { count: "exact", head: true })
+        .select("state, reserved_until")
         .eq("meeting_id", row.meeting_id)
         .or(buildActiveMeetingMembersFilter(nowIso))
+        .returns<Array<{ state: string; reserved_until: string | null }>>()
 
-      if (
-        shouldStopLiveBotAfterWebhookLeave({
-          eventType,
-          finalOutcome,
-          meetingId: row.meeting_id,
-          activeMemberCount: count,
-          countError,
-        })
-      ) {
-        await stopAiLiveSession({ roomId: row.meeting_id, requestId })
+      if (!countError) {
+        const rows = activeRows ?? []
+        const activeMemberCount = rows.length
+        const joinedCount = rows.filter((r) => r.state === "joined").length
+
+        if (joinedCount === 0) {
+          const { data: mRow, error: mError } = await adminSupabase
+            .from("meetings")
+            .select("status, room_epoch, provider_room")
+            .eq("id", row.meeting_id)
+            .maybeSingle<{
+              status: string
+              room_epoch: number
+              provider_room: string | null
+            }>()
+
+          if (mError) {
+            // Transient DB read failure: do not tombstone an active room's AI bot.
+          } else if (mRow && mRow.status === "active") {
+            let latestIso: string | null = null
+            let latestMs = -1
+            for (const r of rows) {
+              if (r.state === "reserved" && r.reserved_until) {
+                const ms = Date.parse(r.reserved_until)
+                if (Number.isFinite(ms) && ms > latestMs) {
+                  latestMs = ms
+                  latestIso = r.reserved_until
+                }
+              }
+            }
+            const delayMs = latestIso
+              ? Math.max(
+                  LIVE_HOST_GRACE_MS,
+                  computeReservationExpiryDelayMs(latestIso, nowMs)
+                )
+              : LIVE_HOST_GRACE_MS
+            scheduleLiveRoomGraceReconciliation({
+              meetingId: row.meeting_id,
+              roomEpoch: mRow.room_epoch,
+              providerRoom: mRow.provider_room ?? row.room_name,
+              delayMs,
+              requestId,
+            })
+          } else if (
+            shouldStopLiveBotAfterWebhookLeave({
+              eventType,
+              finalOutcome,
+              meetingId: row.meeting_id,
+              activeMemberCount,
+              countError,
+            })
+          ) {
+            await stopAiLiveSession({ roomId: row.meeting_id, requestId })
+          }
+        }
       }
     }
 

@@ -866,3 +866,158 @@ def test_catalog_loader_exception_wakes_coalesced_waiter_immediately():
         await manager.shutdown()
 
     asyncio.run(scenario())
+
+
+def test_late_start_after_terminal_stop_does_not_disrupt_room_b():
+    """PR #47 review #1: stop(A) before start(A) -> start(B) -> late start(A) must keep B idle."""
+    async def scenario():
+        room_a = uuid4()
+        room_b = uuid4()
+        sessions: dict[UUID, _FakeSession] = {}
+
+        @asynccontextmanager
+        async def fake_session(**kwargs):
+            rid = kwargs["room_id"]
+            if rid == room_a:
+                raise RuntimeError("late connect A should never even be invoked")
+            sess = _FakeSession(rid, kwargs["room_epoch"])
+            sessions[rid] = sess
+            try:
+                yield sess
+            finally:
+                sess.invalidate()
+
+        manager = LiveBotManager(
+            session_factory=fake_session,
+            catalog_loader=lambda: ((), {}, "v1"),
+        )
+
+        # 1. Terminal stop for room A arrives before POST start(A) ever reached AI.
+        stop_a = await manager.stop_session(room_id=room_a)
+        assert stop_a["stopped"] is False
+
+        # 2. Room B starts cleanly and enters idle state.
+        start_b = await manager.start_session(
+            room_id=room_b,
+            room_epoch=1,
+            livekit_url="wss://livekit.example.invalid",
+            bot_token="header.payload.signature",
+            participants=[],
+            context_id="general",
+        )
+        assert start_b["status"] == "idle"
+        assert not sessions[room_b].invalidated.is_set()
+
+        # 3. Delayed start for room A arrives: must be rejected BEFORE detaching room B!
+        try:
+            await manager.start_session(
+                room_id=room_a,
+                room_epoch=1,
+                livekit_url="wss://livekit.example.invalid",
+                bot_token="header.payload.signature",
+                participants=[],
+                context_id="general",
+            )
+            assert False, "Expected ValueError for terminally closed room A"
+        except ValueError as exc:
+            assert "closed" in str(exc).lower()
+
+        # 4. Room B MUST remain active and idle (never disrupted).
+        status_b = await manager.get_status(room_id=room_b)
+        assert status_b["status"] == "idle"
+        assert status_b["room_epoch"] == 1
+        assert not sessions[room_b].invalidated.is_set()
+
+        await manager.shutdown()
+
+    asyncio.run(scenario())
+
+
+def test_single_attempt_cancel_does_not_terminally_close_room():
+    """Cancelling one attempt_id must not block a subsequent start for the same room."""
+    async def scenario():
+        room_c = uuid4()
+
+        @asynccontextmanager
+        async def fake_session(**kwargs):
+            sess = _FakeSession(kwargs["room_id"], kwargs["room_epoch"])
+            try:
+                yield sess
+            finally:
+                sess.invalidate()
+
+        manager = LiveBotManager(
+            session_factory=fake_session,
+            catalog_loader=lambda: ((), {}, "v1"),
+        )
+
+        # Single-attempt cancel (attempt_id set) when no session exists yet.
+        cancel_res = await manager.stop_session(
+            room_id=room_c,
+            room_epoch=1,
+            attempt_id="att-timed-out",
+        )
+        assert cancel_res["stopped"] is False
+
+        # Subsequent retry for room_c must succeed.
+        start_c = await manager.start_session(
+            room_id=room_c,
+            room_epoch=1,
+            livekit_url="wss://livekit.example.invalid",
+            bot_token="header.payload.signature",
+            participants=[],
+            context_id="general",
+            attempt_id="att-fresh",
+        )
+        assert start_c["status"] == "idle"
+        await manager.shutdown()
+
+    asyncio.run(scenario())
+
+
+def test_epoch_scoped_stop_blocks_old_epoch_but_allows_newer_epoch():
+    async def scenario():
+        room_d = uuid4()
+
+        @asynccontextmanager
+        async def fake_session(**kwargs):
+            sess = _FakeSession(kwargs["room_id"], kwargs["room_epoch"])
+            try:
+                yield sess
+            finally:
+                sess.invalidate()
+
+        manager = LiveBotManager(
+            session_factory=fake_session,
+            catalog_loader=lambda: ((), {}, "v1"),
+        )
+
+        await manager.stop_session(room_id=room_d, room_epoch=1)
+
+        try:
+            await manager.start_session(
+                room_id=room_d,
+                room_epoch=1,
+                livekit_url="wss://livekit.example.invalid",
+                bot_token="header.payload.signature",
+                participants=[],
+                context_id="general",
+            )
+            assert False, "Expected ValueError for closed epoch 1"
+        except ValueError:
+            pass
+
+        # Newer epoch 2 is still allowed after epoch-scoped stop(epoch=1).
+        res = await manager.start_session(
+            room_id=room_d,
+            room_epoch=2,
+            livekit_url="wss://livekit.example.invalid",
+            bot_token="header.payload.signature",
+            participants=[],
+            context_id="general",
+        )
+        assert res["status"] == "idle"
+        assert res["room_epoch"] == 2
+        await manager.shutdown()
+
+    asyncio.run(scenario())

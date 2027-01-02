@@ -105,6 +105,24 @@ class LiveBotManager:
         self._last_disrupted: dict[UUID, dict[str, Any]] = {}
         self._epoch_high_water: dict[tuple[UUID, int], tuple[int, int]] = {}
         self._max_seen_epoch: dict[UUID, int] = {}
+        self._closed_rooms: dict[UUID, int | None] = {}
+
+    def _record_closed_room_locked(self, room_id: UUID, room_epoch: int | None) -> None:
+        has_prev = room_id in self._closed_rooms
+        prev = self._closed_rooms.pop(room_id, None)
+        while len(self._closed_rooms) >= MAX_SEQ_WATERMARK_CACHE:
+            oldest_key = next(iter(self._closed_rooms))
+            self._closed_rooms.pop(oldest_key, None)
+        if room_epoch is None or (has_prev and prev is None):
+            self._closed_rooms[room_id] = None
+        else:
+            self._closed_rooms[room_id] = max(prev, room_epoch) if prev is not None else room_epoch
+
+    def _is_room_closed_locked(self, room_id: UUID, room_epoch: int) -> bool:
+        if room_id not in self._closed_rooms:
+            return False
+        closed_epoch = self._closed_rooms[room_id]
+        return closed_epoch is None or room_epoch <= closed_epoch
 
     def _record_max_epoch_locked(self, room_id: UUID, room_epoch: int) -> None:
         prev = self._max_seen_epoch.pop(room_id, 0)
@@ -155,6 +173,10 @@ class LiveBotManager:
         pending_done = asyncio.Event()
 
         async with self._lock:
+            # 0. Reject terminally closed rooms BEFORE touching any active session.
+            if self._is_room_closed_locked(room_id, room_epoch):
+                raise ValueError("Room has already been closed")
+
             # 1. Reject stale room_epoch BEFORE detaching or cancelling any active session.
             max_seen = self._max_seen_epoch.get(room_id, 0)
             if room_epoch < max_seen:
@@ -486,6 +508,9 @@ class LiveBotManager:
         async with self._lock:
             if attempt_id is None:
                 self._last_disrupted.pop(room_id, None)
+                # Record terminal close even when room_id is not currently active/pending
+                # so a delayed start for room A can never evict an active session for room B.
+                self._record_closed_room_locked(room_id, room_epoch)
 
             if self._pending_start is not None:
                 _, pending_room, pending_epoch, pending_attempt, pending_ev = self._pending_start

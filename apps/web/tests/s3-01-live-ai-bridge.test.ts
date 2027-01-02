@@ -13,6 +13,12 @@ import {
   validateSpeakerFloorInput,
   type AiLiveSessionStatus,
 } from "../lib/server/ai-live-client.ts"
+import {
+  LIVE_HOST_GRACE_MS,
+  LiveGraceReconciler,
+  computeReservationExpiryDelayMs,
+  reconcileLiveRoomAfterGrace,
+} from "../lib/server/live-grace-reconciler.ts"
 import { createLiveKitBotToken } from "../lib/server/livekit.ts"
 
 const TEST_URL = "wss://livekit.example.invalid"
@@ -615,4 +621,274 @@ test("webhook participant_left bot cleanup handles ignored_not_joined and filter
     }),
     false
   )
+})
+
+test("grace reconciliation: host never joins -> stops bot, ends room, unlocks slot, deletes LiveKit room", async () => {
+  const reconciler = new LiveGraceReconciler()
+  const meetingId = "00000000-0000-4000-8000-000000000911"
+  const providerRoom = `rs_${meetingId}`
+  const events: string[] = []
+
+  let doneResolve: (() => void) | null = null
+  const donePromise = new Promise<void>((resolve) => {
+    doneResolve = resolve
+  })
+
+  reconciler.schedule({
+    meetingId,
+    roomEpoch: 1,
+    providerRoom,
+    delayMs: 15,
+    requestId: "req-host-never-joined",
+    run: async () => {
+      const outcome = await reconcileLiveRoomAfterGrace(
+        {
+          meetingId,
+          roomEpoch: 1,
+          providerRoom,
+          requestId: "req-host-never-joined",
+        },
+        {
+          readMeeting: async () => ({
+            kind: "found",
+            id: meetingId,
+            status: "active",
+            roomEpoch: 1,
+            providerRoom,
+          }),
+          readActiveRoster: async () => ({
+            kind: "ok",
+            joinedCount: 0,
+            unexpiredReservedCount: 0,
+            latestReservedUntilIso: null,
+          }),
+          clearEphemeralStores: (id) => events.push(`clear:${id}`),
+          stopBot: async (id) => {
+            events.push(`stopBot:${id}`)
+          },
+          endMeetingAndUnlock: async ({ meetingId: id, roomEpoch, providerRoom: pr }) => {
+            events.push(`end:${id}:e${roomEpoch}:${pr}`)
+          },
+          deleteLiveKitRoom: async (pr) => {
+            events.push(`deleteLK:${pr}`)
+          },
+          reschedule: () => {
+            events.push("unexpected-reschedule")
+          },
+        }
+      )
+      assert.equal(outcome.action, "ended_empty_room")
+      doneResolve?.()
+    },
+  })
+
+  assert.equal(reconciler.hasPending(meetingId), true)
+  await donePromise
+  assert.equal(reconciler.hasPending(meetingId), false)
+  assert.deepEqual(events, [
+    `clear:${meetingId}`,
+    `stopBot:${meetingId}`,
+    `end:${meetingId}:e1:${providerRoom}`,
+    `deleteLK:${providerRoom}`,
+  ])
+})
+
+test("grace reconciliation: pending reservation expires without new webhook -> reschedules then closes room", async () => {
+  const meetingId = "00000000-0000-4000-8000-000000000912"
+  const providerRoom = `rs_${meetingId}`
+  const baseNowMs = Date.parse("2027-01-02T05:00:00.000Z")
+  const reservedUntilIso = "2027-01-02T05:00:25.000Z"
+
+  assert.equal(
+    computeReservationExpiryDelayMs(reservedUntilIso, baseNowMs),
+    26_000
+  )
+
+  const events: string[] = []
+  let rescheduleDelay: number | null = null
+
+  // Pass 1: last participant left while another reservation is still valid (25s left).
+  const first = await reconcileLiveRoomAfterGrace(
+    {
+      meetingId,
+      roomEpoch: 2,
+      providerRoom,
+      requestId: "req-res-exp-1",
+    },
+    {
+      nowMs: () => baseNowMs,
+      readMeeting: async () => ({
+        kind: "found",
+        id: meetingId,
+        status: "active",
+        roomEpoch: 2,
+        providerRoom,
+      }),
+      readActiveRoster: async () => ({
+        kind: "ok",
+        joinedCount: 0,
+        unexpiredReservedCount: 1,
+        latestReservedUntilIso: reservedUntilIso,
+      }),
+      clearEphemeralStores: () => events.push("clear"),
+      stopBot: async () => {
+        events.push("stopBot")
+      },
+      endMeetingAndUnlock: async () => {
+        events.push("end")
+      },
+      deleteLiveKitRoom: async () => {
+        events.push("deleteLK")
+      },
+      reschedule: (delayMs) => {
+        rescheduleDelay = delayMs
+      },
+    }
+  )
+  assert.equal(first.action, "rescheduled_for_reservation_expiry")
+  assert.equal(rescheduleDelay, 26_000)
+  assert.equal(events.length, 0)
+
+  // Pass 2: after 26s, no new webhook arrived; reservation is now expired -> closes bot & room.
+  const second = await reconcileLiveRoomAfterGrace(
+    {
+      meetingId,
+      roomEpoch: 2,
+      providerRoom,
+      requestId: "req-res-exp-2",
+    },
+    {
+      nowMs: () => baseNowMs + 26_000,
+      readMeeting: async () => ({
+        kind: "found",
+        id: meetingId,
+        status: "active",
+        roomEpoch: 2,
+        providerRoom,
+      }),
+      readActiveRoster: async () => ({
+        kind: "ok",
+        joinedCount: 0,
+        unexpiredReservedCount: 0,
+        latestReservedUntilIso: null,
+      }),
+      clearEphemeralStores: () => events.push("clear"),
+      stopBot: async () => {
+        events.push("stopBot")
+      },
+      endMeetingAndUnlock: async () => {
+        events.push("end")
+      },
+      deleteLiveKitRoom: async () => {
+        events.push("deleteLK")
+      },
+      reschedule: () => {
+        events.push("unexpected-reschedule")
+      },
+    }
+  )
+  assert.equal(second.action, "ended_empty_room")
+  assert.deepEqual(events, ["clear", "stopBot", "end", "deleteLK"])
+})
+
+test("grace reconciliation: host returns before 90s (cancel or joinedCount>0) and stale epoch never closes room", async () => {
+  assert.equal(LIVE_HOST_GRACE_MS, 90_000)
+  const reconciler = new LiveGraceReconciler()
+  const meetingId = "00000000-0000-4000-8000-000000000913"
+  const providerRoom = `rs_${meetingId}`
+  let timerFired = false
+
+  // 1. Host joins before 90s -> webhook cancels timer cleanly.
+  reconciler.schedule({
+    meetingId,
+    roomEpoch: 1,
+    providerRoom,
+    delayMs: 30,
+    requestId: "req-host-returns",
+    run: async () => {
+      timerFired = true
+    },
+  })
+  assert.equal(reconciler.hasPending(meetingId), true)
+  reconciler.cancel(meetingId)
+  assert.equal(reconciler.hasPending(meetingId), false)
+  await new Promise((r) => setTimeout(r, 50))
+  assert.equal(timerFired, false)
+
+  // 2. Even if reconciliation fires concurrently while host is joined, it MUST no-op.
+  const events: string[] = []
+  const presentOutcome = await reconcileLiveRoomAfterGrace(
+    {
+      meetingId,
+      roomEpoch: 1,
+      providerRoom,
+      requestId: "req-host-present",
+    },
+    {
+      readMeeting: async () => ({
+        kind: "found",
+        id: meetingId,
+        status: "active",
+        roomEpoch: 1,
+        providerRoom,
+      }),
+      readActiveRoster: async () => ({
+        kind: "ok",
+        joinedCount: 1,
+        unexpiredReservedCount: 0,
+        latestReservedUntilIso: null,
+      }),
+      clearEphemeralStores: () => events.push("clear"),
+      stopBot: async () => {
+        events.push("stopBot")
+      },
+      endMeetingAndUnlock: async () => {
+        events.push("end")
+      },
+      deleteLiveKitRoom: async () => {
+        events.push("deleteLK")
+      },
+      reschedule: () => events.push("reschedule"),
+    }
+  )
+  assert.equal(presentOutcome.action, "skip_humans_present")
+  assert.equal(events.length, 0)
+
+  // 3. Stale epoch timer must NOT close a newer room_epoch.
+  const staleOutcome = await reconcileLiveRoomAfterGrace(
+    {
+      meetingId,
+      roomEpoch: 1,
+      providerRoom,
+      requestId: "req-stale-epoch",
+    },
+    {
+      readMeeting: async () => ({
+        kind: "found",
+        id: meetingId,
+        status: "active",
+        roomEpoch: 2,
+        providerRoom,
+      }),
+      readActiveRoster: async () => ({
+        kind: "ok",
+        joinedCount: 0,
+        unexpiredReservedCount: 0,
+        latestReservedUntilIso: null,
+      }),
+      clearEphemeralStores: () => events.push("clear"),
+      stopBot: async () => {
+        events.push("stopBot")
+      },
+      endMeetingAndUnlock: async () => {
+        events.push("end")
+      },
+      deleteLiveKitRoom: async () => {
+        events.push("deleteLK")
+      },
+      reschedule: () => events.push("reschedule"),
+    }
+  )
+  assert.equal(staleOutcome.action, "skip_epoch_mismatch")
+  assert.equal(events.length, 0)
 })

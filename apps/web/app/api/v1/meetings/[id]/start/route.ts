@@ -11,6 +11,10 @@ import {
   isSameOriginRequest,
 } from "@/lib/server/api-response"
 import {
+  LIVE_HOST_GRACE_MS,
+  scheduleLiveRoomGraceReconciliation,
+} from "@/lib/server/live-grace-reconciler"
+import {
   LiveKitConfigError,
   buildProviderRoomName,
   createLiveKitBotToken,
@@ -267,6 +271,14 @@ export async function POST(
       }
       translationStatus = "disrupted"
     }
+
+    scheduleLiveRoomGraceReconciliation({
+      meetingId: row.id,
+      roomEpoch: effectiveRoomEpoch,
+      providerRoom: row.provider_room,
+      delayMs: LIVE_HOST_GRACE_MS,
+      requestId,
+    })
 
     return apiSuccess(
       {

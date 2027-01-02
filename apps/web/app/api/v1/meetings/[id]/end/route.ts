@@ -6,6 +6,7 @@ import {
   isSameOriginRequest,
 } from "@/lib/server/api-response"
 import { handRaiseStore } from "@/lib/server/hand-raise-store"
+import { liveGraceReconciler } from "@/lib/server/live-grace-reconciler"
 import {
   LiveKitConfigError,
   deleteLiveKitRoom,
@@ -115,6 +116,7 @@ export async function POST(
       })
     }
 
+    liveGraceReconciler.cancel(row.id)
     smartRepeatStore.clearRoom(row.id)
     handRaiseStore.clearRoom(row.id)
     await stopAiLiveSession({ roomId: row.id, requestId })
