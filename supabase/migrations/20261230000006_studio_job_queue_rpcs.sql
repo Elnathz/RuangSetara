@@ -971,13 +971,21 @@ BEGIN
   WHERE a.id = v_job.asset_id
   FOR UPDATE;
 
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'RESOURCE_NOT_FOUND' USING ERRCODE = 'P0002';
+  END IF;
+
   SELECT *
   INTO v_job
   FROM public.studio_jobs j
   WHERE j.id = p_job_id
   FOR UPDATE;
 
-  IF NOT FOUND OR v_asset.deleted_at IS NOT NULL OR v_asset.status = 'deleting' THEN
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'RESOURCE_NOT_FOUND' USING ERRCODE = 'P0002';
+  END IF;
+
+  IF v_asset.deleted_at IS NOT NULL OR v_asset.status = 'deleting' THEN
     RAISE EXCEPTION 'ASSET_DELETING' USING ERRCODE = 'P0001';
   END IF;
 
@@ -1198,11 +1206,19 @@ BEGIN
   WHERE a.id = v_job.asset_id
   FOR UPDATE;
 
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'RESOURCE_NOT_FOUND' USING ERRCODE = 'P0002';
+  END IF;
+
   SELECT *
   INTO v_job
   FROM public.studio_jobs j
   WHERE j.id = p_job_id
   FOR UPDATE;
+
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'RESOURCE_NOT_FOUND' USING ERRCODE = 'P0002';
+  END IF;
 
   v_now := clock_timestamp();
 

@@ -95,10 +95,14 @@ export async function GET(
     } else if (asset.current_result_id) {
       resultQuery = resultQuery.eq("id", asset.current_result_id)
     } else {
+      const isPendingProcessing =
+        asset.status === "uploading" ||
+        asset.status === "queued" ||
+        asset.status === "processing"
       return apiError(
         "CONFLICT",
         "Manifest hasil materi Studio belum tersedia.",
-        { status: 409, retryable: true, requestId }
+        { status: 409, retryable: isPendingProcessing, requestId }
       )
     }
 
@@ -142,11 +146,19 @@ export async function GET(
       )
     }
 
+    if (!segmentRows || segmentRows.length === 0) {
+      return apiError(
+        "RESOURCE_NOT_FOUND",
+        "Manifest materi Studio tidak ditemukan atau sedang dihapus.",
+        { status: 404, requestId }
+      )
+    }
+
     const manifest = buildStudioManifestPayload({
       assetId: asset.id,
       contextId: asset.context_id,
       result,
-      segments: segmentRows ?? [],
+      segments: segmentRows,
     })
 
     return apiSuccess(manifest, { status: 200, requestId })

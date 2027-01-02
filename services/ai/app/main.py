@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import errno
 import hmac
 import os
 import stat
@@ -57,8 +58,19 @@ def verify_studio_source(
         return {"data": {"exists": False, "reason": "invalid_source_key"}}
 
     media_root_raw = os.getenv("MEDIA_ROOT", "/data/media").strip() or "/data/media"
-    media_root = Path(media_root_raw).resolve(strict=False)
-    if not media_root.is_dir():
+    try:
+        media_root = Path(media_root_raw).resolve(strict=False)
+        root_st = media_root.stat()
+    except (OSError, RuntimeError) as exc:
+        raise HTTPException(
+            status_code=503,
+            detail={
+                "code": "PROVIDER_UNAVAILABLE",
+                "message": "Volume penyimpanan media tidak tersedia.",
+            },
+        ) from exc
+
+    if not stat.S_ISDIR(root_st.st_mode):
         raise HTTPException(
             status_code=503,
             detail={
@@ -67,7 +79,23 @@ def verify_studio_source(
             },
         )
 
-    candidate = (media_root / key).resolve(strict=False)
+    try:
+        candidate = (media_root / key).resolve(strict=False)
+    except RuntimeError:
+        return {"data": {"exists": False, "reason": "invalid_source_key"}}
+    except (FileNotFoundError, NotADirectoryError):
+        return {"data": {"exists": False, "reason": "source_missing"}}
+    except OSError as exc:
+        if exc.errno in (errno.ELOOP, errno.ENAMETOOLONG):
+            return {"data": {"exists": False, "reason": "invalid_source_key"}}
+        raise HTTPException(
+            status_code=503,
+            detail={
+                "code": "PROVIDER_UNAVAILABLE",
+                "message": "Volume penyimpanan media gagal dibaca.",
+            },
+        ) from exc
+
     try:
         candidate.relative_to(media_root)
     except ValueError:
@@ -81,6 +109,8 @@ def verify_studio_source(
     except (FileNotFoundError, NotADirectoryError):
         return {"data": {"exists": False, "reason": "source_missing"}}
     except OSError as exc:
+        if exc.errno in (errno.ELOOP, errno.ENAMETOOLONG):
+            return {"data": {"exists": False, "reason": "invalid_source_key"}}
         raise HTTPException(
             status_code=503,
             detail={

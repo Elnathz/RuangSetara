@@ -133,3 +133,53 @@ def test_studio_source_verify_distinguishes_eio_from_file_not_found(
     )
     assert res_enoent.status_code == 200
     assert res_enoent.json()["data"] == {"exists": False, "reason": "source_missing"}
+
+
+def test_studio_source_verify_handles_root_eio_symlink_loop_and_enametoolong(
+    monkeypatch, tmp_path: Path
+):
+    monkeypatch.setenv("INTERNAL_API_TOKEN", "studio-internal-secret")
+    monkeypatch.setenv("MEDIA_ROOT", str(tmp_path))
+    headers = {"X-Internal-Token": "studio-internal-secret"}
+    client = TestClient(app)
+
+    # 1. Symlink loop inside media_root must not crash with HTTP 500.
+    loop_a = tmp_path / "loop_a"
+    loop_b = tmp_path / "loop_b"
+    loop_a.symlink_to(loop_b)
+    loop_b.symlink_to(loop_a)
+    res_loop = client.get(
+        "/internal/v1/studio/sources/verify",
+        params={"source_key": "loop_a"},
+        headers=headers,
+    )
+    assert res_loop.status_code == 200
+    assert res_loop.json()["data"] == {"exists": False, "reason": "invalid_source_key"}
+
+    # 2. >255-byte filename segment inside existing dir (ENAMETOOLONG) returns invalid_source_key (not 503).
+    (tmp_path / "uploads").mkdir()
+    res_long = client.get(
+        "/internal/v1/studio/sources/verify",
+        params={"source_key": "uploads/" + ("a" * 300) + ".mp4"},
+        headers=headers,
+    )
+    assert res_long.status_code == 200
+    assert res_long.json()["data"] == {"exists": False, "reason": "invalid_source_key"}
+
+    # 3. EIO on media_root itself returns 503 PROVIDER_UNAVAILABLE (never HTTP 500).
+    resolved_root = str(tmp_path.resolve())
+    orig_stat = Path.stat
+
+    def root_eio(self: Path, *args, **kwargs):
+        if str(self) == resolved_root:
+            raise OSError(errno.EIO, "Mount I/O error")
+        return orig_stat(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "stat", root_eio)
+    res_root_eio = client.get(
+        "/internal/v1/studio/sources/verify",
+        params={"source_key": "uploads/anything.mp4"},
+        headers=headers,
+    )
+    assert res_root_eio.status_code == 503
+    assert res_root_eio.json()["detail"]["code"] == "PROVIDER_UNAVAILABLE"

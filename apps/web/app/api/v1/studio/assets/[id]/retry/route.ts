@@ -116,7 +116,42 @@ export async function POST(
       })
     }
 
-    if (assetRow.status === "failed" && assetRow.source_verified_at !== null) {
+    // Check idempotency replay first so replaying an existing Idempotency-Key does not
+    // fail on transient AI volume checks; for any new retry attempt, strictly require
+    // status='failed' + verified source and verify actual disk availability before RPC.
+    const { data: existingIdemJob, error: existingIdemError } = await supabase
+      .from("studio_jobs")
+      .select("id, asset_id")
+      .eq("owner_id", user.id)
+      .eq("idempotency_key", idem.key)
+      .maybeSingle<{ id: string; asset_id: string }>()
+
+    if (existingIdemError) {
+      return apiError(
+        "INTERNAL_ERROR",
+        "Gagal memeriksa kunci idempotensi ulang proses Studio.",
+        { status: 500, retryable: true, requestId }
+      )
+    }
+
+    const isIdempotencyReplay = existingIdemJob !== null
+
+    if (!isIdempotencyReplay) {
+      if (assetRow.status !== "failed") {
+        return apiError(
+          "CONFLICT",
+          "Hanya materi Studio dengan status gagal yang dapat diproses ulang.",
+          { status: 409, retryable: false, requestId }
+        )
+      }
+      if (assetRow.source_verified_at === null) {
+        return apiError(
+          "CONFLICT",
+          "Sumber materi belum terverifikasi. Unggah ulang berkas baru.",
+          { status: 409, retryable: false, requestId }
+        )
+      }
+
       const sourceCheck = await verifyStudioSourceViaAi(assetRow.source_key, {
         requestId,
       })

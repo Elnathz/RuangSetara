@@ -169,12 +169,19 @@ export type StudioSourceVerifyResult =
 
 export function validateStudioSourceKey(sourceKey: string | null | undefined): string | null {
   const key = (sourceKey ?? "").trim()
-  if (!key || key.includes("\0") || isAbsolute(key) || key.startsWith("\\")) {
+  if (
+    !key ||
+    key.length > 512 ||
+    key.includes("\0") ||
+    isAbsolute(key) ||
+    key.startsWith("\\")
+  ) {
     return null
   }
   const normalized = posix.normalize(key.replace(/\\/g, "/"))
   if (
     !normalized ||
+    normalized.length > 512 ||
     normalized === "." ||
     normalized === ".." ||
     normalized.startsWith("../") ||
