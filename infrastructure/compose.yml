@@ -33,9 +33,13 @@ services:
       - "8000"
     environment:
       MEDIA_ROOT: /data/media
+      MIN_FREE_BYTES: ${MIN_FREE_BYTES:-8000000000}
       RS_MODEL_DIR: ${RS_MODEL_DIR:-/data/models}
       RS_WHISPER_CLI: /usr/local/bin/whisper-cli
       STT_CPU_THREADS: ${STT_CPU_THREADS:-2}
+      UPLOAD_SIGNING_KEY: ${UPLOAD_SIGNING_KEY:-}
+      SUPABASE_URL: ${SUPABASE_URL:-}
+      SUPABASE_SECRET_KEY: ${SUPABASE_SECRET_KEY:-}
     mem_limit: ${AI_MEM_LIMIT:-4608m}
     volumes:
       - media:/data
