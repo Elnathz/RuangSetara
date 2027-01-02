@@ -332,3 +332,96 @@ export function mapStudioRetryRpcError(errorMessage: string | undefined): Mapped
     retryable: true,
   }
 }
+
+export interface StudioRetryPrecheckAsset {
+  id: string
+  source_key: string | null
+  status: string
+  source_verified_at: string | null
+}
+
+export interface StudioRetryExistingIdemJob {
+  id: string
+  asset_id: string
+  kind: string
+}
+
+export type StudioRetryPrecheckResult =
+  | { ok: true; mode: "replay" | "new" }
+  | {
+      ok: false
+      code: ApiErrorCode
+      status: number
+      retryable: boolean
+      message: string
+    }
+
+/**
+ * Evaluates idempotency replay vs conflict vs fresh disk source verification
+ * before invoking the atomic service_role `retry_studio_asset` RPC.
+ */
+export async function evaluateStudioRetryPrecheck(params: {
+  asset: StudioRetryPrecheckAsset
+  existingIdemJob: StudioRetryExistingIdemJob | null
+  verifySource: (
+    sourceKey: string | null
+  ) => Promise<StudioSourceVerifyResult>
+}): Promise<StudioRetryPrecheckResult> {
+  const { asset, existingIdemJob, verifySource } = params
+
+  if (existingIdemJob) {
+    if (
+      existingIdemJob.asset_id !== asset.id ||
+      existingIdemJob.kind !== "retry"
+    ) {
+      const mapped = mapStudioRetryRpcError("IDEMPOTENCY_CONFLICT")
+      return { ok: false, ...mapped }
+    }
+    return { ok: true, mode: "replay" }
+  }
+
+  if (asset.status !== "failed") {
+    return {
+      ok: false,
+      code: "CONFLICT",
+      status: 409,
+      retryable: false,
+      message:
+        "Hanya materi Studio dengan status gagal yang dapat diproses ulang.",
+    }
+  }
+
+  if (asset.source_verified_at === null) {
+    return {
+      ok: false,
+      code: "CONFLICT",
+      status: 409,
+      retryable: false,
+      message: "Sumber materi belum terverifikasi. Unggah ulang berkas baru.",
+    }
+  }
+
+  const sourceCheck = await verifySource(asset.source_key)
+  if (!sourceCheck.ok) {
+    if (sourceCheck.kind === "missing") {
+      return {
+        ok: false,
+        code: "CONFLICT",
+        status: 409,
+        retryable: false,
+        message:
+          "Berkas sumber materi sudah tidak tersedia di penyimpanan. Unggah ulang berkas baru.",
+      }
+    }
+    return {
+      ok: false,
+      code: "PROVIDER_UNAVAILABLE",
+      status: 503,
+      retryable: true,
+      message:
+        "Layanan penyimpanan media sementara tidak dapat dijangkau. Coba lagi sebentar.",
+    }
+  }
+
+  return { ok: true, mode: "new" }
+}

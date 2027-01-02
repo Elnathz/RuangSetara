@@ -5,6 +5,7 @@ import test from "node:test"
 
 import {
   buildStudioManifestPayload,
+  evaluateStudioRetryPrecheck,
   mapStudioRetryRpcError,
   parseManifestVersionParam,
   parseRetryIdempotencyKey,
@@ -258,4 +259,85 @@ test("verifyStudioSourceViaAi verifies via AI service and distinguishes missing 
       assert.equal(res.kind, "missing")
     }
   }
+})
+
+test("evaluateStudioRetryPrecheck covers retry replay while verifier offline (202), initial/other-asset key conflicts (409) without verifier, and new key with unreadable source (503)", async () => {
+  const assetA = {
+    id: "11111111-1111-4111-8111-000000000001",
+    source_key: "uploads/u1/a.mp4",
+    status: "failed",
+    source_verified_at: "2027-01-02T01:00:00Z",
+  }
+  const assetBId = "11111111-1111-4111-8111-000000000002"
+
+  let verifierCalls = 0
+  const offlineVerifier = async () => {
+    verifierCalls += 1
+    return {
+      ok: false as const,
+      kind: "unavailable" as const,
+      reason: "storage_503",
+    }
+  }
+
+  // 1. Replay of same retry job while verifier is offline -> proceeds to RPC (202) without calling verifier.
+  const replayRes = await evaluateStudioRetryPrecheck({
+    asset: assetA,
+    existingIdemJob: {
+      id: "22222222-2222-4222-8222-000000000001",
+      asset_id: assetA.id,
+      kind: "retry",
+    },
+    verifySource: offlineVerifier,
+  })
+  assert.deepEqual(replayRes, { ok: true, mode: "replay" })
+  assert.equal(verifierCalls, 0)
+
+  // 2. Idempotency key from initial job -> 409 conflict without calling verifier.
+  const initialConflict = await evaluateStudioRetryPrecheck({
+    asset: assetA,
+    existingIdemJob: {
+      id: "22222222-2222-4222-8222-000000000002",
+      asset_id: assetA.id,
+      kind: "initial",
+    },
+    verifySource: offlineVerifier,
+  })
+  assert.equal(initialConflict.ok, false)
+  if (!initialConflict.ok) {
+    assert.equal(initialConflict.status, 409)
+    assert.equal(initialConflict.code, "CONFLICT")
+  }
+  assert.equal(verifierCalls, 0)
+
+  // 3. Idempotency key from another asset of same user -> 409 conflict without calling verifier.
+  const otherAssetConflict = await evaluateStudioRetryPrecheck({
+    asset: assetA,
+    existingIdemJob: {
+      id: "22222222-2222-4222-8222-000000000003",
+      asset_id: assetBId,
+      kind: "retry",
+    },
+    verifySource: offlineVerifier,
+  })
+  assert.equal(otherAssetConflict.ok, false)
+  if (!otherAssetConflict.ok) {
+    assert.equal(otherAssetConflict.status, 409)
+    assert.equal(otherAssetConflict.code, "CONFLICT")
+  }
+  assert.equal(verifierCalls, 0)
+
+  // 4. Fresh key with unreadable storage -> calls verifier once and returns 503 (never reaches RPC).
+  const newKeyOutage = await evaluateStudioRetryPrecheck({
+    asset: assetA,
+    existingIdemJob: null,
+    verifySource: offlineVerifier,
+  })
+  assert.equal(newKeyOutage.ok, false)
+  if (!newKeyOutage.ok) {
+    assert.equal(newKeyOutage.status, 503)
+    assert.equal(newKeyOutage.code, "PROVIDER_UNAVAILABLE")
+    assert.equal(newKeyOutage.retryable, true)
+  }
+  assert.equal(verifierCalls, 1)
 })
