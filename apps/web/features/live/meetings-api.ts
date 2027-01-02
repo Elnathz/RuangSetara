@@ -186,6 +186,32 @@ export interface SetHandRaiseResponse {
 const UUID_PATTERN =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i
 const TICKET_STORAGE_PREFIX = "ruangsetara.join_ticket."
+export const JOIN_TICKET_EXPIRY_BUFFER_SECONDS = 15
+export const JOIN_TICKET_MAX_REUSE_SECONDS = 45
+
+export function isJoinTicketExpired(
+  ticket: Partial<Pick<StoredMeetingJoinTicket, "issued_at_ms" | "expires_in_s">>,
+  nowMs = Date.now()
+): boolean {
+  if (
+    typeof ticket.issued_at_ms !== "number" ||
+    !Number.isFinite(ticket.issued_at_ms) ||
+    ticket.issued_at_ms <= 0
+  ) {
+    return true
+  }
+  const rawExpiresSec =
+    typeof ticket.expires_in_s === "number" &&
+    Number.isFinite(ticket.expires_in_s) &&
+    ticket.expires_in_s > 0
+      ? ticket.expires_in_s
+      : JOIN_TICKET_MAX_REUSE_SECONDS + JOIN_TICKET_EXPIRY_BUFFER_SECONDS
+  const safeWindowSec = Math.min(
+    JOIN_TICKET_MAX_REUSE_SECONDS,
+    Math.max(0, rawExpiresSec - JOIN_TICKET_EXPIRY_BUFFER_SECONDS)
+  )
+  return nowMs >= ticket.issued_at_ms + safeWindowSec * 1000
+}
 
 export function isUuidString(value: string): boolean {
   return UUID_PATTERN.test(value.trim())
@@ -659,21 +685,23 @@ export function saveMeetingJoinTicket(ticket: StoredMeetingJoinTicket): void {
 }
 
 export function loadMeetingJoinTicket(
-  meetingId: string
+  meetingId: string,
+  nowMs = Date.now()
 ): StoredMeetingJoinTicket | null {
   if (typeof window === "undefined") return null
+  const storageKey = `${TICKET_STORAGE_PREFIX}${meetingId.trim().toLowerCase()}`
   try {
-    const raw = window.sessionStorage.getItem(
-      `${TICKET_STORAGE_PREFIX}${meetingId.trim().toLowerCase()}`
-    )
+    const raw = window.sessionStorage.getItem(storageKey)
     if (!raw) return null
     const parsed = JSON.parse(raw) as Partial<StoredMeetingJoinTicket>
     if (
       !parsed ||
       typeof parsed.meeting_id !== "string" ||
       typeof parsed.token !== "string" ||
-      typeof parsed.role !== "string"
+      typeof parsed.role !== "string" ||
+      isJoinTicketExpired(parsed, nowMs)
     ) {
+      window.sessionStorage.removeItem(storageKey)
       return null
     }
     return {

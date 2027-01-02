@@ -86,6 +86,7 @@ import {
   dispatchLiveChatMessage,
   dispatchLiveMediaToggle,
   evaluateSpeakerFloorResponse,
+  reconcileChatMessageSenders,
   resolveEffectiveLiveMediaState,
   resolveLiveAvatarPresentation,
   resolveMeetingMediaIntent,
@@ -136,6 +137,7 @@ import {
   reconcileServerRepeatState,
   resolveRepeatSubmitGuard,
   toLiveRepeatRequest,
+  type SeatRecoveryOutcome,
   type SnapshotPollCoordinator,
 } from "@/features/live/room-controls-helpers"
 import {
@@ -325,6 +327,12 @@ export function LiveRoomView({
   const [remoteMediaParticipants, setRemoteMediaParticipants] = useState<
     readonly RemoteMediaParticipant[]
   >([])
+  const remoteMediaParticipantsRef = useRef<readonly RemoteMediaParticipant[]>(
+    []
+  )
+  const seatRecoveryPromiseRef = useRef<Promise<SeatRecoveryOutcome> | null>(
+    null
+  )
   const [localLiveKitMedia, setLocalLiveKitMedia] = useState<LocalMediaState>(
     EMPTY_LOCAL_MEDIA_STATE
   )
@@ -352,6 +360,7 @@ export function LiveRoomView({
         isServerMeeting,
         dcState,
         roster: serverRoster,
+        remoteParticipants: isServerMeeting ? remoteMediaParticipants : undefined,
         fallbackStatus: translationStatus,
         fallbackSegment: previewSamples.segment,
         activeSequenceClipStatuses,
@@ -363,6 +372,7 @@ export function LiveRoomView({
       dcState,
       isServerMeeting,
       previewSamples.segment,
+      remoteMediaParticipants,
       serverRoster,
       translationStatus,
     ]
@@ -660,6 +670,13 @@ export function LiveRoomView({
       setSnapshotSyncNotice(null)
       serverRosterRef.current = snapshot.participants
       setServerRoster(snapshot.participants)
+      setChatMessages((prev) =>
+        reconcileChatMessageSenders(
+          prev,
+          snapshot.participants,
+          remoteMediaParticipantsRef.current
+        )
+      )
       if (Array.isArray(snapshot.raised_hands)) {
         setServerRaisedHands(snapshot.raised_hands)
       }
@@ -765,8 +782,71 @@ export function LiveRoomView({
     }
   }, [isServerMeeting])
 
+  const meetingMetaRef = useRef(meetingMeta)
   useEffect(() => {
-    if (!isServerMeeting || sessionEnded || ejectedMessage) return
+    meetingMetaRef.current = meetingMeta
+  }, [meetingMeta])
+
+  const recoverMeetingSeat = useCallback((): Promise<SeatRecoveryOutcome> => {
+    if (!isServerMeeting) return Promise.resolve("failed")
+    if (seatRecoveryPromiseRef.current) {
+      return seatRecoveryPromiseRef.current
+    }
+    const task: Promise<SeatRecoveryOutcome> = (async () => {
+      const joinRes = await joinMeeting(meetingId)
+      if (!mountedRef.current) return "terminal"
+      if (!joinRes.ok) {
+        if (joinRes.status === 401 || joinRes.code === "AUTH_REQUIRED") {
+          handleTerminalServerState({ kind: "redirect_login" })
+          return "terminal"
+        }
+        if (joinRes.code === "ROOM_EJECTED") {
+          handleTerminalServerState({
+            kind: "ejected",
+            message: joinRes.message,
+          })
+          return "terminal"
+        }
+        if (joinRes.code === "ROOM_NOT_ACTIVE") {
+          handleTerminalServerState({ kind: "room_ended" })
+          return "terminal"
+        }
+        return "failed"
+      }
+
+      const freshTicket: StoredMeetingJoinTicket = {
+        ...joinRes.data,
+        code: meetingMetaRef.current.code,
+        title: meetingMetaRef.current.title,
+        issued_at_ms: Date.now(),
+      }
+      saveMeetingJoinTicket(freshTicket)
+      if (joinRes.data.role !== roleRef.current) {
+        roleRef.current = joinRes.data.role
+        setRole(joinRes.data.role)
+      }
+      // Keep active/in-flight LiveKit WebRTC connection uninterrupted while renewing DB seat reservation;
+      // only replace joinTicket state if LiveKit is disconnected or errored.
+      const lkStatus = liveKitControllerRef.current?.getConnectionStatus()
+      if (
+        lkStatus !== "connected" &&
+        lkStatus !== "connecting" &&
+        lkStatus !== "reconnecting"
+      ) {
+        setJoinTicket(freshTicket)
+      }
+      return "recovered"
+    })().finally(() => {
+      if (seatRecoveryPromiseRef.current === task) {
+        seatRecoveryPromiseRef.current = null
+      }
+    })
+    seatRecoveryPromiseRef.current = task
+    return task
+  }, [handleTerminalServerState, isServerMeeting, meetingId])
+
+  useEffect(() => {
+    if (!isServerMeeting || sessionEnded || ejectedMessage || !joinTicket) return
 
     const coordinator = createSnapshotPollCoordinator({
       baseIntervalMs: DEFAULT_SNAPSHOT_POLL_MS,
@@ -774,6 +854,7 @@ export function LiveRoomView({
       onApply: applyServerSnapshot,
       onNotice: (message) => setSnapshotSyncNotice(message),
       onTerminal: handleTerminalServerState,
+      onRecoverSeat: recoverMeetingSeat,
       isVisible: () =>
         typeof document === "undefined" ||
         document.visibilityState !== "hidden",
@@ -799,7 +880,9 @@ export function LiveRoomView({
     ejectedMessage,
     handleTerminalServerState,
     isServerMeeting,
+    joinTicket,
     meetingId,
+    recoverMeetingSeat,
     sessionEnded,
   ])
 
@@ -938,7 +1021,11 @@ export function LiveRoomView({
       },
       onRemoteParticipantsChange: (remotes) => {
         if (cancelled) return
+        remoteMediaParticipantsRef.current = remotes
         setRemoteMediaParticipants(remotes)
+        setChatMessages((prev) =>
+          reconcileChatMessageSenders(prev, serverRosterRef.current, remotes)
+        )
       },
       onLocalMediaChange: (local) => {
         if (cancelled) return
@@ -964,6 +1051,7 @@ export function LiveRoomView({
             payload,
             publisherIdentity: participantIdentity,
             roster: serverRosterRef.current,
+            remoteParticipants: remoteMediaParticipantsRef.current,
             botIdentity: dc.getState().botIdentity,
           })
           if (decoded) {
@@ -1008,6 +1096,7 @@ export function LiveRoomView({
 
     return () => {
       cancelled = true
+      remoteMediaParticipantsRef.current = []
       if (liveKitControllerRef.current === controller) {
         liveKitControllerRef.current = null
       }
@@ -1024,6 +1113,9 @@ export function LiveRoomView({
     sessionEnded,
   ])
 
+  const selfProfileDisplayName =
+    session.profile?.display_name || prefs.displayName || null
+
   const effectiveParticipants = useMemo(() => {
     if (!isServerMeeting) return participants
     return mergeServerRosterWithHands({
@@ -1033,12 +1125,20 @@ export function LiveRoomView({
       activeSpeakerId: serverActiveSpeakerId,
       selfMicEnabled: effectiveMicEnabled,
       selfCameraEnabled: effectiveCameraEnabled,
+      remoteMediaParticipants,
+      botIdentity: dcState?.botIdentity ?? null,
+      selfDisplayName: selfProfileDisplayName,
+      selfRole: role,
     })
   }, [
+    dcState?.botIdentity,
     effectiveCameraEnabled,
     effectiveMicEnabled,
     isServerMeeting,
     participants,
+    remoteMediaParticipants,
+    role,
+    selfProfileDisplayName,
     selfUserId,
     serverActiveSpeakerId,
     serverRaisedHands,

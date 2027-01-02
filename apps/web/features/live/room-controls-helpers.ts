@@ -9,6 +9,7 @@
 
 import type { ApiResult } from "../api/client"
 import type { LiveParticipant, LiveRepeatRequest, LiveRole } from "./contracts"
+import type { RemoteMediaParticipant } from "./livekit-room-controller"
 import type {
   ServerHandRaiseEntry,
   ServerMeetingSnapshot,
@@ -18,6 +19,7 @@ import type {
 
 export const DEFAULT_SNAPSHOT_POLL_MS = 4000
 export const REPEAT_COOLDOWN_FALLBACK_SECONDS = 5
+export const DEFAULT_SEAT_RECOVERY_COOLDOWN_MS = 25000
 
 export function generateClientRequestUuid(): string {
   if (
@@ -54,6 +56,30 @@ export function toLiveRepeatRequest(item: ServerRepeatItem): LiveRepeatRequest {
   }
 }
 
+function isLiveBotIdentity(
+  identity: string,
+  botIdentity?: string | null
+): boolean {
+  const normalized = identity.trim().toLowerCase()
+  if (!normalized) return true
+  const normalizedBot = botIdentity?.trim().toLowerCase() ?? ""
+  if (normalizedBot && normalized === normalizedBot) return true
+  return normalized.startsWith("rs-bot-")
+}
+
+function resolveRemoteMediaDisplayName(
+  remote: Pick<RemoteMediaParticipant, "identity" | "name">
+): string {
+  const cleanName = remote.name.trim()
+  if (
+    cleanName.length > 0 &&
+    cleanName.toLowerCase() !== remote.identity.trim().toLowerCase()
+  ) {
+    return cleanName
+  }
+  return "Peserta"
+}
+
 export function mergeServerRosterWithHands(params: {
   participants: readonly ServerSnapshotParticipant[]
   raisedHands: readonly ServerHandRaiseEntry[]
@@ -61,6 +87,13 @@ export function mergeServerRosterWithHands(params: {
   activeSpeakerId: string | null
   selfMicEnabled: boolean
   selfCameraEnabled: boolean
+  remoteMediaParticipants?: readonly Pick<
+    RemoteMediaParticipant,
+    "identity" | "name" | "cameraMuted" | "micMuted"
+  >[]
+  botIdentity?: string | null
+  selfDisplayName?: string | null
+  selfRole?: LiveRole
 }): LiveParticipant[] {
   const selfLower = params.selfUserId?.trim().toLowerCase() ?? null
   const speakerLower = params.activeSpeakerId?.trim().toLowerCase() ?? null
@@ -70,20 +103,81 @@ export function mergeServerRosterWithHands(params: {
       .map((entry) => entry.user_id.trim().toLowerCase())
   )
 
-  return params.participants.map((member) => {
+  const remoteById = new Map<
+    string,
+    Pick<RemoteMediaParticipant, "identity" | "name" | "cameraMuted" | "micMuted">
+  >()
+  for (const remote of params.remoteMediaParticipants ?? []) {
+    if (isLiveBotIdentity(remote.identity, params.botIdentity)) continue
+    const idLower = remote.identity.trim().toLowerCase()
+    if (!remoteById.has(idLower)) {
+      remoteById.set(idLower, remote)
+    }
+  }
+
+  const seenIds = new Set<string>()
+  const merged: LiveParticipant[] = []
+
+  for (const member of params.participants) {
     const idLower = member.id.trim().toLowerCase()
+    if (!idLower || seenIds.has(idLower)) continue
+    seenIds.add(idLower)
     const isSelf = selfLower !== null && idLower === selfLower
-    return {
+    const liveRemote = !isSelf ? remoteById.get(idLower) : undefined
+    merged.push({
       id: member.id,
       displayName: isSelf ? `${member.display_name} (Anda)` : member.display_name,
       role: member.role,
       isSelf,
       isSpeaking: speakerLower !== null && idLower === speakerLower,
-      micEnabled: isSelf ? params.selfMicEnabled : false,
-      cameraEnabled: isSelf ? params.selfCameraEnabled : false,
+      micEnabled: isSelf
+        ? params.selfMicEnabled
+        : liveRemote
+          ? !liveRemote.micMuted
+          : false,
+      cameraEnabled: isSelf
+        ? params.selfCameraEnabled
+        : liveRemote
+          ? !liveRemote.cameraMuted
+          : false,
       handRaised: raisedSet.has(idLower),
-    }
-  })
+    })
+  }
+
+  // Fallback when snapshot has not landed yet or is recovering: keep self visible
+  const cleanSelfName = params.selfDisplayName?.trim() ?? ""
+  if (selfLower && !seenIds.has(selfLower) && cleanSelfName.length > 0) {
+    seenIds.add(selfLower)
+    merged.push({
+      id: params.selfUserId!,
+      displayName: `${cleanSelfName} (Anda)`,
+      role: params.selfRole ?? "participant",
+      isSelf: true,
+      isSpeaking: speakerLower !== null && selfLower === speakerLower,
+      micEnabled: params.selfMicEnabled,
+      cameraEnabled: params.selfCameraEnabled,
+      handRaised: raisedSet.has(selfLower),
+    })
+  }
+
+  // Fallback for human participants already connected in LiveKit before the next snapshot poll
+  for (const [idLower, remote] of remoteById.entries()) {
+    if (seenIds.has(idLower)) continue
+    if (selfLower && idLower === selfLower) continue
+    seenIds.add(idLower)
+    merged.push({
+      id: remote.identity,
+      displayName: resolveRemoteMediaDisplayName(remote),
+      role: "participant",
+      isSelf: false,
+      isSpeaking: speakerLower !== null && idLower === speakerLower,
+      micEnabled: !remote.micMuted,
+      cameraEnabled: !remote.cameraMuted,
+      handRaised: raisedSet.has(idLower),
+    })
+  }
+
+  return merged
 }
 
 export interface RepeatReconcileResult {
@@ -233,6 +327,7 @@ export type SnapshotPollOutcome =
   | { action: "redirect_login" }
   | { action: "ejected"; message: string }
   | { action: "room_ended"; message: string }
+  | { action: "rejoin_seat"; nextDelayMs: number; message: string }
   | { action: "backoff"; nextDelayMs: number; message: string }
   | { action: "retry"; nextDelayMs: number; message: string }
 
@@ -266,6 +361,14 @@ export function resolveSnapshotPollOutcome(
       action: "room_ended",
       message:
         result.message || "Pertemuan sudah berakhir atau tidak lagi aktif.",
+    }
+  }
+
+  if (result.status === 403 && result.code === "FORBIDDEN") {
+    return {
+      action: "rejoin_seat",
+      nextDelayMs: Math.min(15000, baseIntervalMs * 2),
+      message: result.message,
     }
   }
 
@@ -325,13 +428,18 @@ export type SnapshotTerminalOutcome =
   | { kind: "ejected"; message: string }
   | { kind: "room_ended" }
 
+export type SeatRecoveryOutcome = "recovered" | "terminal" | "failed"
+
 export interface SnapshotPollCoordinatorOptions {
   baseIntervalMs?: number
+  seatRecoveryCooldownMs?: number
   fetcher: (signal?: AbortSignal) => Promise<ApiResult<ServerMeetingSnapshot>>
   onApply: (snapshot: ServerMeetingSnapshot) => void
   onNotice: (message: string) => void
   onTerminal: (outcome: SnapshotTerminalOutcome) => void
+  onRecoverSeat?: () => Promise<SeatRecoveryOutcome>
   isVisible?: () => boolean
+  now?: () => number
   setTimer?: (fn: () => void, delayMs: number) => unknown
   clearTimer?: (handle: unknown) => void
 }
@@ -351,12 +459,17 @@ export interface SnapshotPollCoordinator {
  * - Memisahkan respons kedaluwarsa (`stale`) dari status terminal (`terminal`).
  * - Memastikan tepat satu penjadwal timer tetap aktif meski polling berkala dan
  *   refresh manual setelah aksi saling tumpang tindih pada urutan respons mana pun.
+ * - Memulihkan reservasi kursi DB lewat `onRecoverSeat` saat snapshot mendapat
+ *   403 FORBIDDEN (mis. reservasi 60 detik berakhir sebelum webhook LiveKit tiba).
  */
 export function createSnapshotPollCoordinator(
   options: SnapshotPollCoordinatorOptions
 ): SnapshotPollCoordinator {
   const baseIntervalMs = options.baseIntervalMs ?? DEFAULT_SNAPSHOT_POLL_MS
+  const seatRecoveryCooldownMs =
+    options.seatRecoveryCooldownMs ?? DEFAULT_SEAT_RECOVERY_COOLDOWN_MS
   const isVisible = options.isVisible ?? (() => true)
+  const now = options.now ?? (() => Date.now())
   const setTimer =
     options.setTimer ??
     ((fn: () => void, delayMs: number) => setTimeout(fn, delayMs))
@@ -368,6 +481,7 @@ export function createSnapshotPollCoordinator(
   let latestSeq = 0
   let highestAppliedSeq = 0
   let lastDelayMs = baseIntervalMs
+  let lastSeatRecoveryAttemptMs = Number.NEGATIVE_INFINITY
   let timerHandle: unknown = null
   let activePollController: AbortController | null = null
 
@@ -388,8 +502,9 @@ export function createSnapshotPollCoordinator(
   }
 
   async function executeFetch(
-    _source: "poll" | "manual",
-    signal?: AbortSignal
+    source: "poll" | "manual",
+    signal?: AbortSignal,
+    allowSeatRecovery = true
   ): Promise<SnapshotFetchStepResult> {
     if (stopped) return { kind: "terminal" }
     const seq = ++latestSeq
@@ -432,6 +547,38 @@ export function createSnapshotPollCoordinator(
       activePollController?.abort()
       options.onTerminal({ kind: "room_ended" })
       return { kind: "terminal" }
+    }
+
+    if (outcome.action === "rejoin_seat" && allowSeatRecovery && options.onRecoverSeat) {
+      const currentNow = now()
+      const canRecoverNow =
+        source === "manual" ||
+        currentNow - lastSeatRecoveryAttemptMs >= seatRecoveryCooldownMs
+      if (canRecoverNow) {
+        lastSeatRecoveryAttemptMs = currentNow
+        const recovery = await options.onRecoverSeat()
+        if (stopped) {
+          return { kind: "terminal" }
+        }
+        if (signal?.aborted) {
+          return { kind: "aborted" }
+        }
+        if (seq < latestSeq || seq <= highestAppliedSeq) {
+          if (timerHandle === null && !stopped && isVisible()) {
+            scheduleSingleTimer(lastDelayMs)
+          }
+          return { kind: "stale", nextDelayMs: lastDelayMs }
+        }
+        if (recovery === "terminal") {
+          stopped = true
+          clearScheduledTimer()
+          activePollController?.abort()
+          return { kind: "terminal" }
+        }
+        if (recovery === "recovered") {
+          return executeFetch(source, signal, false)
+        }
+      }
     }
 
     if (outcome.action === "apply") {
