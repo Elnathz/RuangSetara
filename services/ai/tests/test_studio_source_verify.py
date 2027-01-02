@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import errno
 from pathlib import Path
 
 from fastapi.testclient import TestClient
@@ -88,3 +89,47 @@ def test_studio_source_verify_checks_real_media_root_and_rejects_traversal(
         headers=headers,
     )
     assert res_outage.status_code == 503
+
+
+def test_studio_source_verify_distinguishes_eio_from_file_not_found(
+    monkeypatch, tmp_path: Path
+):
+    monkeypatch.setenv("INTERNAL_API_TOKEN", "studio-internal-secret")
+    monkeypatch.setenv("MEDIA_ROOT", str(tmp_path))
+    uploads_dir = tmp_path / "uploads"
+    uploads_dir.mkdir()
+    target = (uploads_dir / "flaky.mp4").resolve()
+    target.write_bytes(b"ok")
+
+    headers = {"X-Internal-Token": "studio-internal-secret"}
+    client = TestClient(app)
+
+    orig_stat = Path.stat
+
+    def stat_eio(self: Path, *args, **kwargs):
+        if str(self) == str(target):
+            raise OSError(errno.EIO, "Input/output error")
+        return orig_stat(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "stat", stat_eio)
+    res_eio = client.get(
+        "/internal/v1/studio/sources/verify",
+        params={"source_key": "uploads/flaky.mp4"},
+        headers=headers,
+    )
+    assert res_eio.status_code == 503
+    assert res_eio.json()["detail"]["code"] == "PROVIDER_UNAVAILABLE"
+
+    def stat_enoent(self: Path, *args, **kwargs):
+        if str(self) == str(target):
+            raise FileNotFoundError(errno.ENOENT, "No such file or directory")
+        return orig_stat(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "stat", stat_enoent)
+    res_enoent = client.get(
+        "/internal/v1/studio/sources/verify",
+        params={"source_key": "uploads/flaky.mp4"},
+        headers=headers,
+    )
+    assert res_enoent.status_code == 200
+    assert res_enoent.json()["data"] == {"exists": False, "reason": "source_missing"}

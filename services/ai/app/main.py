@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hmac
 import os
+import stat
 from pathlib import Path
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query
@@ -76,13 +77,10 @@ def verify_studio_source(
         return {"data": {"exists": False, "reason": "invalid_source_key"}}
 
     try:
-        if not candidate.is_file():
-            return {"data": {"exists": False, "reason": "source_missing"}}
-        size = candidate.stat().st_size
-        if size <= 0:
-            return {"data": {"exists": False, "reason": "not_a_file"}}
-        return {"data": {"exists": True, "size": size}}
-    except PermissionError as exc:
+        st = candidate.stat()
+    except (FileNotFoundError, NotADirectoryError):
+        return {"data": {"exists": False, "reason": "source_missing"}}
+    except OSError as exc:
         raise HTTPException(
             status_code=503,
             detail={
@@ -90,5 +88,7 @@ def verify_studio_source(
                 "message": "Volume penyimpanan media gagal dibaca.",
             },
         ) from exc
-    except OSError:
-        return {"data": {"exists": False, "reason": "source_missing"}}
+
+    if not stat.S_ISREG(st.st_mode) or st.st_size <= 0:
+        return {"data": {"exists": False, "reason": "not_a_file"}}
+    return {"data": {"exists": True, "size": st.st_size}}
