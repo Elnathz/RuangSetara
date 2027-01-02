@@ -7,43 +7,35 @@ import { smartRepeatStore } from "./repeat-store.ts"
 // and automatic reconciliation when pending reservations expire without a new webhook.
 export const LIVE_HOST_GRACE_MS = 90_000
 export const RESERVATION_EXPIRY_BUFFER_MS = 1_000
+export const GRACE_ERROR_RETRY_DELAY_MS = 15_000
+export const MAX_GRACE_ERROR_RETRIES = 3
 
-export type GraceReconcileMeetingRead =
-  | {
-      kind: "found"
-      id: string
-      status: string
-      roomEpoch: number
-      providerRoom: string | null
-    }
-  | { kind: "not_found" }
-  | { kind: "error" }
-
-export type GraceReconcileRosterRead =
-  | {
-      kind: "ok"
-      joinedCount: number
-      unexpiredReservedCount: number
-      latestReservedUntilIso: string | null
-    }
+export type AtomicGraceCloseResult =
+  | { kind: "ended"; providerRoom: string | null }
+  | { kind: "skip_not_active" }
+  | { kind: "skip_epoch_mismatch" }
+  | { kind: "skip_humans_present"; joinedCount: number }
+  | { kind: "pending_reservation"; latestReservedUntilIso: string | null }
   | { kind: "error" }
 
 export interface GraceReconcileDeps {
   nowMs?: () => number
-  readMeeting: (meetingId: string) => Promise<GraceReconcileMeetingRead>
-  readActiveRoster: (
-    meetingId: string,
-    nowIso: string
-  ) => Promise<GraceReconcileRosterRead>
-  clearEphemeralStores: (meetingId: string) => void
-  stopBot: (meetingId: string, requestId: string) => Promise<unknown>
-  endMeetingAndUnlock: (params: {
+  maxErrorRetries?: number
+  errorRetryDelayMs?: number
+  /**
+   * Atomically checks meeting status='active', matching roomEpoch, 0 joined humans,
+   * and 0 unexpired reservations inside one DB transaction, and transitions the
+   * meeting to 'ended' + unlocks system_capacity.active_room_id before any
+   * external side effects (stopBot / deleteLiveKitRoom) are executed.
+   */
+  tryAtomicClose: (params: {
     meetingId: string
     roomEpoch: number
-    providerRoom: string
-  }) => Promise<unknown>
+  }) => Promise<AtomicGraceCloseResult>
+  clearEphemeralStores: (meetingId: string) => void
+  stopBot: (meetingId: string, requestId: string) => Promise<unknown>
   deleteLiveKitRoom: (providerRoom: string) => Promise<unknown>
-  reschedule: (delayMs: number) => void
+  reschedule: (delayMs: number, nextErrorAttempt: number) => void
 }
 
 export type GraceReconcileOutcome =
@@ -51,8 +43,9 @@ export type GraceReconcileOutcome =
   | { action: "skip_epoch_mismatch" }
   | { action: "skip_humans_present"; joinedCount: number }
   | { action: "rescheduled_for_reservation_expiry"; delayMs: number }
+  | { action: "rescheduled_after_error"; delayMs: number; nextErrorAttempt: number }
+  | { action: "skip_error_exhausted"; errorAttempt: number }
   | { action: "ended_empty_room" }
-  | { action: "skip_error" }
 
 export function computeReservationExpiryDelayMs(
   latestReservedUntilIso: string | null,
@@ -75,60 +68,71 @@ export async function reconcileLiveRoomAfterGrace(
     roomEpoch: number
     providerRoom?: string | null
     requestId: string
+    errorAttempt?: number
   },
   deps: GraceReconcileDeps
 ): Promise<GraceReconcileOutcome> {
-  const meeting = await deps.readMeeting(params.meetingId)
-  if (meeting.kind === "error") {
-    return { action: "skip_error" }
+  const errorAttempt = params.errorAttempt ?? 0
+  const maxErrorRetries = deps.maxErrorRetries ?? MAX_GRACE_ERROR_RETRIES
+  const errorRetryDelayMs = deps.errorRetryDelayMs ?? GRACE_ERROR_RETRY_DELAY_MS
+
+  let atomicResult: AtomicGraceCloseResult
+  try {
+    atomicResult = await deps.tryAtomicClose({
+      meetingId: params.meetingId,
+      roomEpoch: params.roomEpoch,
+    })
+  } catch {
+    atomicResult = { kind: "error" }
   }
-  if (meeting.kind === "not_found" || meeting.status !== "active") {
+
+  if (atomicResult.kind === "error") {
+    if (errorAttempt < maxErrorRetries) {
+      const nextErrorAttempt = errorAttempt + 1
+      deps.reschedule(errorRetryDelayMs, nextErrorAttempt)
+      return {
+        action: "rescheduled_after_error",
+        delayMs: errorRetryDelayMs,
+        nextErrorAttempt,
+      }
+    }
+    return { action: "skip_error_exhausted", errorAttempt }
+  }
+
+  if (atomicResult.kind === "skip_not_active") {
     return { action: "skip_not_active" }
   }
-  if (meeting.roomEpoch !== params.roomEpoch) {
+
+  if (atomicResult.kind === "skip_epoch_mismatch") {
     return { action: "skip_epoch_mismatch" }
   }
 
-  const nowMs = deps.nowMs ? deps.nowMs() : Date.now()
-  const nowIso = new Date(nowMs).toISOString()
-  const roster = await deps.readActiveRoster(params.meetingId, nowIso)
-  if (roster.kind === "error") {
-    return { action: "skip_error" }
+  if (atomicResult.kind === "skip_humans_present") {
+    return { action: "skip_humans_present", joinedCount: atomicResult.joinedCount }
   }
 
-  if (roster.joinedCount > 0) {
-    return { action: "skip_humans_present", joinedCount: roster.joinedCount }
-  }
-
-  if (roster.unexpiredReservedCount > 0) {
+  if (atomicResult.kind === "pending_reservation") {
+    const nowMs = deps.nowMs ? deps.nowMs() : Date.now()
     const delayMs = computeReservationExpiryDelayMs(
-      roster.latestReservedUntilIso,
+      atomicResult.latestReservedUntilIso,
       nowMs
     )
-    deps.reschedule(delayMs)
+    deps.reschedule(delayMs, 0)
     return { action: "rescheduled_for_reservation_expiry", delayMs }
   }
 
+  // Only reached AFTER the atomic DB transition to 'ended' + slot unlock succeeded.
   deps.clearEphemeralStores(params.meetingId)
 
   try {
     await deps.stopBot(params.meetingId, params.requestId)
   } catch {
-    // Best-effort: still release DB slot & LiveKit room even if AI service is temporarily unreachable.
+    // Best-effort: DB room is already ended and global slot unlocked.
   }
 
-  const effectiveProviderRoom = meeting.providerRoom ?? params.providerRoom ?? null
+  const effectiveProviderRoom =
+    atomicResult.providerRoom ?? params.providerRoom ?? null
   if (effectiveProviderRoom) {
-    try {
-      await deps.endMeetingAndUnlock({
-        meetingId: params.meetingId,
-        roomEpoch: params.roomEpoch,
-        providerRoom: effectiveProviderRoom,
-      })
-    } catch {
-      // Best-effort; idempotent RPC can be retried on subsequent reconciliation.
-    }
-
     try {
       await deps.deleteLiveKitRoom(effectiveProviderRoom)
     } catch {
@@ -217,14 +221,23 @@ export const liveGraceReconciler =
   globalForGrace.__ruangsetaraLiveGraceReconciler ??
   (globalForGrace.__ruangsetaraLiveGraceReconciler = new LiveGraceReconciler())
 
+interface ReconcileRpcRow {
+  outcome: string
+  provider_room: string | null
+  joined_count: number | null
+  latest_reserved_until: string | null
+}
+
 export function scheduleLiveRoomGraceReconciliation(params: {
   meetingId: string
   roomEpoch: number
   providerRoom?: string | null
   delayMs?: number
   requestId: string
+  errorAttempt?: number
 }): void {
   const delayMs = params.delayMs ?? LIVE_HOST_GRACE_MS
+  const errorAttempt = params.errorAttempt ?? 0
 
   const runOnce = async () => {
     const { createSupabaseAdminClient } = await import("./supabase")
@@ -235,61 +248,43 @@ export function scheduleLiveRoomGraceReconciliation(params: {
         roomEpoch: params.roomEpoch,
         providerRoom: params.providerRoom ?? null,
         requestId: params.requestId,
+        errorAttempt,
       },
       {
-        async readMeeting(meetingId) {
+        async tryAtomicClose({ meetingId, roomEpoch }) {
           const { data, error } = await adminSupabase
-            .from("meetings")
-            .select("id, status, room_epoch, provider_room")
-            .eq("id", meetingId)
-            .maybeSingle<{
-              id: string
-              status: string
-              room_epoch: number
-              provider_room: string | null
-            }>()
-          if (error) return { kind: "error" }
-          if (!data) return { kind: "not_found" }
-          return {
-            kind: "found",
-            id: data.id,
-            status: data.status,
-            roomEpoch: data.room_epoch,
-            providerRoom: data.provider_room,
+            .rpc("reconcile_empty_meeting_after_grace", {
+              p_meeting_id: meetingId,
+              p_expected_epoch: roomEpoch,
+            })
+            .returns<ReconcileRpcRow[]>()
+
+          if (error) {
+            return { kind: "error" }
           }
-        },
-        async readActiveRoster(meetingId, nowIso) {
-          const { data, error } = await adminSupabase
-            .from("meeting_members")
-            .select("state, reserved_until")
-            .eq("meeting_id", meetingId)
-            .or(`state.eq.joined,and(state.eq.reserved,reserved_until.gt.${nowIso})`)
-            .returns<Array<{ state: string; reserved_until: string | null }>>()
-          if (error) return { kind: "error" }
-          const rows = data ?? []
-          let joinedCount = 0
-          let unexpiredReservedCount = 0
-          let latestReservedUntilIso: string | null = null
-          let latestMs = -1
-          for (const row of rows) {
-            if (row.state === "joined") {
-              joinedCount += 1
-            } else if (row.state === "reserved") {
-              unexpiredReservedCount += 1
-              if (row.reserved_until) {
-                const ms = Date.parse(row.reserved_until)
-                if (Number.isFinite(ms) && ms > latestMs) {
-                  latestMs = ms
-                  latestReservedUntilIso = row.reserved_until
-                }
+          const row = Array.isArray(data) ? data[0] : null
+          if (!row) {
+            return { kind: "error" }
+          }
+          switch (row.outcome) {
+            case "ended":
+              return { kind: "ended", providerRoom: row.provider_room }
+            case "skip_not_active":
+              return { kind: "skip_not_active" }
+            case "skip_epoch_mismatch":
+              return { kind: "skip_epoch_mismatch" }
+            case "skip_humans_present":
+              return {
+                kind: "skip_humans_present",
+                joinedCount: row.joined_count ?? 1,
               }
-            }
-          }
-          return {
-            kind: "ok",
-            joinedCount,
-            unexpiredReservedCount,
-            latestReservedUntilIso,
+            case "pending_reservation":
+              return {
+                kind: "pending_reservation",
+                latestReservedUntilIso: row.latest_reserved_until,
+              }
+            default:
+              return { kind: "error" }
           }
         },
         clearEphemeralStores(meetingId) {
@@ -299,32 +294,17 @@ export function scheduleLiveRoomGraceReconciliation(params: {
         stopBot(meetingId, reqId) {
           return stopAiLiveSession({ roomId: meetingId, requestId: reqId })
         },
-        async endMeetingAndUnlock({ meetingId, roomEpoch, providerRoom }) {
-          const { error } = await adminSupabase.rpc(
-            "process_livekit_webhook_event",
-            {
-              p_event_id: `grace-reconcile:${meetingId}:epoch-${roomEpoch}`,
-              p_event_type: "room_finished",
-              p_room_name: providerRoom,
-              p_participant_identity: null,
-              p_event_created_at: new Date().toISOString(),
-              p_participant_sid: null,
-            }
-          )
-          if (error) {
-            throw error
-          }
-        },
         deleteLiveKitRoom(providerRoom) {
           return deleteLiveKitRoom(providerRoom)
         },
-        reschedule(nextDelayMs) {
+        reschedule(nextDelayMs, nextErrorAttempt) {
           scheduleLiveRoomGraceReconciliation({
             meetingId: params.meetingId,
             roomEpoch: params.roomEpoch,
             providerRoom: params.providerRoom ?? null,
             delayMs: nextDelayMs,
             requestId: params.requestId,
+            errorAttempt: nextErrorAttempt,
           })
         },
       }

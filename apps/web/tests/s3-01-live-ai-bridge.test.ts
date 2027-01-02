@@ -14,8 +14,10 @@ import {
   type AiLiveSessionStatus,
 } from "../lib/server/ai-live-client.ts"
 import {
+  GRACE_ERROR_RETRY_DELAY_MS,
   LIVE_HOST_GRACE_MS,
   LiveGraceReconciler,
+  MAX_GRACE_ERROR_RETRIES,
   computeReservationExpiryDelayMs,
   reconcileLiveRoomAfterGrace,
 } from "../lib/server/live-grace-reconciler.ts"
@@ -623,7 +625,7 @@ test("webhook participant_left bot cleanup handles ignored_not_joined and filter
   )
 })
 
-test("grace reconciliation: host never joins -> stops bot, ends room, unlocks slot, deletes LiveKit room", async () => {
+test("grace reconciliation: host never joins -> atomic DB close runs BEFORE stopBot & deleteLiveKitRoom", async () => {
   const reconciler = new LiveGraceReconciler()
   const meetingId = "00000000-0000-4000-8000-000000000911"
   const providerRoom = `rs_${meetingId}`
@@ -649,25 +651,13 @@ test("grace reconciliation: host never joins -> stops bot, ends room, unlocks sl
           requestId: "req-host-never-joined",
         },
         {
-          readMeeting: async () => ({
-            kind: "found",
-            id: meetingId,
-            status: "active",
-            roomEpoch: 1,
-            providerRoom,
-          }),
-          readActiveRoster: async () => ({
-            kind: "ok",
-            joinedCount: 0,
-            unexpiredReservedCount: 0,
-            latestReservedUntilIso: null,
-          }),
+          tryAtomicClose: async ({ meetingId: id, roomEpoch }) => {
+            events.push(`atomicClose:${id}:e${roomEpoch}`)
+            return { kind: "ended", providerRoom }
+          },
           clearEphemeralStores: (id) => events.push(`clear:${id}`),
           stopBot: async (id) => {
             events.push(`stopBot:${id}`)
-          },
-          endMeetingAndUnlock: async ({ meetingId: id, roomEpoch, providerRoom: pr }) => {
-            events.push(`end:${id}:e${roomEpoch}:${pr}`)
           },
           deleteLiveKitRoom: async (pr) => {
             events.push(`deleteLK:${pr}`)
@@ -685,10 +675,11 @@ test("grace reconciliation: host never joins -> stops bot, ends room, unlocks sl
   assert.equal(reconciler.hasPending(meetingId), true)
   await donePromise
   assert.equal(reconciler.hasPending(meetingId), false)
+  // Atomic DB transition MUST happen BEFORE stopBot and deleteLiveKitRoom.
   assert.deepEqual(events, [
+    `atomicClose:${meetingId}:e1`,
     `clear:${meetingId}`,
     `stopBot:${meetingId}`,
-    `end:${meetingId}:e1:${providerRoom}`,
     `deleteLK:${providerRoom}`,
   ])
 })
@@ -705,9 +696,9 @@ test("grace reconciliation: pending reservation expires without new webhook -> r
   )
 
   const events: string[] = []
-  let rescheduleDelay: number | null = null
+  let rescheduleCall: { delayMs: number; nextErrorAttempt: number } | null = null
 
-  // Pass 1: last participant left while another reservation is still valid (25s left).
+  // Pass 1: reservation still valid (25s left) -> reschedules without touching bot or LiveKit.
   const first = await reconcileLiveRoomAfterGrace(
     {
       meetingId,
@@ -717,39 +708,27 @@ test("grace reconciliation: pending reservation expires without new webhook -> r
     },
     {
       nowMs: () => baseNowMs,
-      readMeeting: async () => ({
-        kind: "found",
-        id: meetingId,
-        status: "active",
-        roomEpoch: 2,
-        providerRoom,
-      }),
-      readActiveRoster: async () => ({
-        kind: "ok",
-        joinedCount: 0,
-        unexpiredReservedCount: 1,
+      tryAtomicClose: async () => ({
+        kind: "pending_reservation",
         latestReservedUntilIso: reservedUntilIso,
       }),
       clearEphemeralStores: () => events.push("clear"),
       stopBot: async () => {
         events.push("stopBot")
       },
-      endMeetingAndUnlock: async () => {
-        events.push("end")
-      },
       deleteLiveKitRoom: async () => {
         events.push("deleteLK")
       },
-      reschedule: (delayMs) => {
-        rescheduleDelay = delayMs
+      reschedule: (delayMs, nextErrorAttempt) => {
+        rescheduleCall = { delayMs, nextErrorAttempt }
       },
     }
   )
   assert.equal(first.action, "rescheduled_for_reservation_expiry")
-  assert.equal(rescheduleDelay, 26_000)
+  assert.deepEqual(rescheduleCall, { delayMs: 26_000, nextErrorAttempt: 0 })
   assert.equal(events.length, 0)
 
-  // Pass 2: after 26s, no new webhook arrived; reservation is now expired -> closes bot & room.
+  // Pass 2: after 26s, no new webhook arrived; atomic close succeeds -> stops bot & deletes LiveKit room.
   const second = await reconcileLiveRoomAfterGrace(
     {
       meetingId,
@@ -759,25 +738,13 @@ test("grace reconciliation: pending reservation expires without new webhook -> r
     },
     {
       nowMs: () => baseNowMs + 26_000,
-      readMeeting: async () => ({
-        kind: "found",
-        id: meetingId,
-        status: "active",
-        roomEpoch: 2,
-        providerRoom,
-      }),
-      readActiveRoster: async () => ({
-        kind: "ok",
-        joinedCount: 0,
-        unexpiredReservedCount: 0,
-        latestReservedUntilIso: null,
-      }),
+      tryAtomicClose: async () => {
+        events.push("atomicClose")
+        return { kind: "ended", providerRoom }
+      },
       clearEphemeralStores: () => events.push("clear"),
       stopBot: async () => {
         events.push("stopBot")
-      },
-      endMeetingAndUnlock: async () => {
-        events.push("end")
       },
       deleteLiveKitRoom: async () => {
         events.push("deleteLK")
@@ -788,17 +755,17 @@ test("grace reconciliation: pending reservation expires without new webhook -> r
     }
   )
   assert.equal(second.action, "ended_empty_room")
-  assert.deepEqual(events, ["clear", "stopBot", "end", "deleteLK"])
+  assert.deepEqual(events, ["atomicClose", "clear", "stopBot", "deleteLK"])
 })
 
-test("grace reconciliation: host returns before 90s (cancel or joinedCount>0) and stale epoch never closes room", async () => {
+test("grace reconciliation: participant returning during in-flight callback & stale epoch never stop bot or delete room", async () => {
   assert.equal(LIVE_HOST_GRACE_MS, 90_000)
   const reconciler = new LiveGraceReconciler()
   const meetingId = "00000000-0000-4000-8000-000000000913"
   const providerRoom = `rs_${meetingId}`
   let timerFired = false
 
-  // 1. Host joins before 90s -> webhook cancels timer cleanly.
+  // 1. Host returns before 90s -> webhook cancels timer cleanly.
   reconciler.schedule({
     meetingId,
     roomEpoch: 1,
@@ -815,35 +782,26 @@ test("grace reconciliation: host returns before 90s (cancel or joinedCount>0) an
   await new Promise((r) => setTimeout(r, 50))
   assert.equal(timerFired, false)
 
-  // 2. Even if reconciliation fires concurrently while host is joined, it MUST no-op.
+  // 2. Participant returns while timer callback is already in-flight -> atomic DB check rejects close.
   const events: string[] = []
-  const presentOutcome = await reconcileLiveRoomAfterGrace(
+  let releaseAtomicRpc: (() => void) | null = null
+  const inFlightPromise = reconcileLiveRoomAfterGrace(
     {
       meetingId,
       roomEpoch: 1,
       providerRoom,
-      requestId: "req-host-present",
+      requestId: "req-concurrent-return",
     },
     {
-      readMeeting: async () => ({
-        kind: "found",
-        id: meetingId,
-        status: "active",
-        roomEpoch: 1,
-        providerRoom,
-      }),
-      readActiveRoster: async () => ({
-        kind: "ok",
-        joinedCount: 1,
-        unexpiredReservedCount: 0,
-        latestReservedUntilIso: null,
-      }),
+      tryAtomicClose: async () => {
+        await new Promise<void>((resolve) => {
+          releaseAtomicRpc = resolve
+        })
+        return { kind: "skip_humans_present", joinedCount: 1 }
+      },
       clearEphemeralStores: () => events.push("clear"),
       stopBot: async () => {
         events.push("stopBot")
-      },
-      endMeetingAndUnlock: async () => {
-        events.push("end")
       },
       deleteLiveKitRoom: async () => {
         events.push("deleteLK")
@@ -851,6 +809,10 @@ test("grace reconciliation: host returns before 90s (cancel or joinedCount>0) an
       reschedule: () => events.push("reschedule"),
     }
   )
+  // Simulate cancel arriving while callback is already running; atomic RPC resolves with humans present.
+  reconciler.cancel(meetingId)
+  releaseAtomicRpc!()
+  const presentOutcome = await inFlightPromise
   assert.equal(presentOutcome.action, "skip_humans_present")
   assert.equal(events.length, 0)
 
@@ -863,25 +825,10 @@ test("grace reconciliation: host returns before 90s (cancel or joinedCount>0) an
       requestId: "req-stale-epoch",
     },
     {
-      readMeeting: async () => ({
-        kind: "found",
-        id: meetingId,
-        status: "active",
-        roomEpoch: 2,
-        providerRoom,
-      }),
-      readActiveRoster: async () => ({
-        kind: "ok",
-        joinedCount: 0,
-        unexpiredReservedCount: 0,
-        latestReservedUntilIso: null,
-      }),
+      tryAtomicClose: async () => ({ kind: "skip_epoch_mismatch" }),
       clearEphemeralStores: () => events.push("clear"),
       stopBot: async () => {
         events.push("stopBot")
-      },
-      endMeetingAndUnlock: async () => {
-        events.push("end")
       },
       deleteLiveKitRoom: async () => {
         events.push("deleteLK")
@@ -891,4 +838,75 @@ test("grace reconciliation: host returns before 90s (cancel or joinedCount>0) an
   )
   assert.equal(staleOutcome.action, "skip_epoch_mismatch")
   assert.equal(events.length, 0)
+})
+
+test("grace reconciliation: RPC failure never touches bot or LiveKit and schedules bounded retries", async () => {
+  const meetingId = "00000000-0000-4000-8000-000000000914"
+  const providerRoom = `rs_${meetingId}`
+  const sideEffects: string[] = []
+  const retries: Array<{ delayMs: number; nextErrorAttempt: number }> = []
+
+  // Attempts 0, 1, 2 -> reschedule bounded retries (up to MAX_GRACE_ERROR_RETRIES = 3)
+  for (let attempt = 0; attempt < MAX_GRACE_ERROR_RETRIES; attempt++) {
+    const res = await reconcileLiveRoomAfterGrace(
+      {
+        meetingId,
+        roomEpoch: 1,
+        providerRoom,
+        requestId: `req-rpc-err-${attempt}`,
+        errorAttempt: attempt,
+      },
+      {
+        tryAtomicClose: async () => {
+          if (attempt === 1) throw new Error("transient network error")
+          return { kind: "error" }
+        },
+        clearEphemeralStores: () => sideEffects.push("clear"),
+        stopBot: async () => {
+          sideEffects.push("stopBot")
+        },
+        deleteLiveKitRoom: async () => {
+          sideEffects.push("deleteLK")
+        },
+        reschedule: (delayMs, nextErrorAttempt) => {
+          retries.push({ delayMs, nextErrorAttempt })
+        },
+      }
+    )
+    assert.equal(res.action, "rescheduled_after_error")
+  }
+
+  assert.equal(retries.length, MAX_GRACE_ERROR_RETRIES)
+  assert.deepEqual(retries, [
+    { delayMs: GRACE_ERROR_RETRY_DELAY_MS, nextErrorAttempt: 1 },
+    { delayMs: GRACE_ERROR_RETRY_DELAY_MS, nextErrorAttempt: 2 },
+    { delayMs: GRACE_ERROR_RETRY_DELAY_MS, nextErrorAttempt: 3 },
+  ])
+  assert.equal(sideEffects.length, 0)
+
+  // Attempt 3 (exhausted) -> stops retrying cleanly without touching bot or LiveKit.
+  const exhausted = await reconcileLiveRoomAfterGrace(
+    {
+      meetingId,
+      roomEpoch: 1,
+      providerRoom,
+      requestId: "req-rpc-err-exhausted",
+      errorAttempt: MAX_GRACE_ERROR_RETRIES,
+    },
+    {
+      tryAtomicClose: async () => ({ kind: "error" }),
+      clearEphemeralStores: () => sideEffects.push("clear"),
+      stopBot: async () => {
+        sideEffects.push("stopBot")
+      },
+      deleteLiveKitRoom: async () => {
+        sideEffects.push("deleteLK")
+      },
+      reschedule: () => {
+        sideEffects.push("unexpected-retry")
+      },
+    }
+  )
+  assert.equal(exhausted.action, "skip_error_exhausted")
+  assert.equal(sideEffects.length, 0)
 })
