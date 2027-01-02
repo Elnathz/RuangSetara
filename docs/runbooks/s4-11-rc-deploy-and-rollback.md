@@ -13,11 +13,11 @@ Dokumen ini menjadi panduan operasional ringkas untuk rilis kandidat (**RC**, ta
    - Pastikan backup terbaru tersedia di VPS sebelum menjalankan migrasi SQL baru.
    - Jangan jalankan migrasi destruktif tanpa backup terverifikasi.
 3. **Migrasi Supabase berurutan (`supabase/migrations/`):**
-   - Pastikan seluruh migrasi `000001` hingga migrasi terbaru (termasuk `000006_studio_job_queue_rpcs.sql` dan `000007_pti_context.sql`) sudah diterapkan dan RLS aktif pada seluruh tabel `public.*`.
+   - Pastikan seluruh migrasi mulai dari `20261229000001_init_p0_schema_and_rls.sql` hingga migrasi terbaru (termasuk `20261231000007_pti_context.sql` yang sudah ada di `develop` dan `20261230000006_studio_job_queue_rpcs.sql` setelah PR `#46` di-merge) sudah diterapkan dan RLS aktif pada seluruh tabel `public.*`.
 4. **Kapasitas VPS & kuota eksternal (`TDD §19.2`):**
    - Cek ruang disk bebas di VPS (`df -h`): peringatan `< 10 GB`, tolak unggahan `< 8 GB`.
    - Cek penggunaan kuota LiveKit Cloud dan Supabase Free (pastikan proyek Supabase aktif/tidak pause).
-   - Verifikasi seluruh variabel wajib di `/srv/ruangsetara/.env` tersedia (`APP_URL`, `SUPABASE_URL`, `SUPABASE_PUBLISHABLE_KEY`, `SUPABASE_SECRET_KEY`, `LIVEKIT_URL`, `LIVEKIT_API_KEY`, `LIVEKIT_API_SECRET`, `INTERNAL_API_TOKEN`, `UPLOAD_SIGNING_KEY`, `MEDIA_ROOT`).
+   - Verifikasi seluruh variabel wajib di `/srv/ruangsetara/.env` sesuai `.env.example` tersedia (`APP_DOMAIN`, `APP_URL`, `CADDY_CONFIG`, `STAGING_USER`/`STAGING_PASSWORD_HASH` untuk staging, `SUPABASE_URL`, `SUPABASE_PUBLISHABLE_KEY`, `SUPABASE_SECRET_KEY`, `LIVEKIT_URL`, `LIVEKIT_API_KEY`, `LIVEKIT_API_SECRET`, `AI_INTERNAL_URL`, `INTERNAL_API_TOKEN`, `UPLOAD_SIGNING_KEY`, `MEDIA_ROOT`, `LIBRARY_VERSION`, `RIG_VERSION`), serta seluruh feature flag P1 (`BISINDO_RECOGNITION`, `STUDIO_CORRECTION`, `RECORDING`, `SHARE`, `EXPORT`, `RESET_PASSWORD`, `ADMIN`, `QUOTA`) tetap `false`.
 
 ## 2. Prosedur Deploy (Staging / RC)
 
@@ -47,18 +47,22 @@ Alur yang dieksekusi workflow di VPS (`/srv/ruangsetara`):
 
 ## 4. Prosedur Rollback Aman (`TDD §18.3` & `T13`)
 
+> **Status uji:** Prosedur rollback di bawah ini adalah dokumen operasional; simulasi rollback aktual terhadap staging (`T13`) **belum diuji** dan akan dicatat hasilnya di `docs/tests/` setelah dijalankan.
+
 Jalankan rollback apabila deploy baru menyebabkan healthcheck gagal, regresi P0 kritis pada Live/Studio, atau kebocoran otorisasi:
 
 1. **Hentikan sesi aktif secara terkoordinasi:**
    - Akhiri pertemuan Live yang sedang berjalan dari UI/API agar `system_capacity.active_room_id` terlepas dan bot berhenti bersih.
-2. **Kembalikan kode ke commit stabil terakhir (`<LAST_GOOD_SHA>`):**
-   ```bash
-   cd /srv/ruangsetara
-   git checkout --detach <LAST_GOOD_SHA>
-   docker compose --env-file .env -f infrastructure/compose.yml up -d --build --wait
-   docker compose --env-file .env -f infrastructure/compose.yml ps
-   ```
-   *(Jangan menjalankan downgrade skema SQL destruktif terhadap database yang sudah berisi data pengguna; migrasi dirancang expand/backward-compatible.)*
+2. **Kembalikan kode ke versi stabil terakhir:**
+   - **Jalur utama (via GitHub & CI/CD):** buat commit revert (`git revert <BAD_SHA>`) ke branch `develop` agar workflow `deploy-staging.yml` melakukan deploy ulang dengan jejak audit lengkap.
+   - **Jalur darurat (langsung di VPS bila CI/CD tidak dapat menunggu):**
+     ```bash
+     cd /srv/ruangsetara
+     git checkout --detach <LAST_GOOD_SHA>
+     docker compose --env-file .env -f infrastructure/compose.yml up -d --build --wait
+     docker compose --env-file .env -f infrastructure/compose.yml ps
+     ```
+     *(Deploy CI/CD berikutnya tetap menjalankan `git checkout develop && git merge --ff-only`, sehingga posisi detached HEAD kembali bersih otomatis. Jangan menjalankan downgrade skema SQL destruktif terhadap database yang sudah berisi data pengguna; migrasi dirancang expand/backward-compatible.)*
 3. **Verifikasi kesehatan pasca-rollback:**
    - Pastikan `web /api/healthz` (`200`), `ai /healthz` (`200`), login, dan akses koleksi Studio kembali normal.
    - Pastikan `public.system_capacity` memiliki `active_room_id IS NULL` bila tidak ada sesi Live aktif.
