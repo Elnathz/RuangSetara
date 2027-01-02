@@ -27,15 +27,14 @@ class PersistentWhisper:
             self._child = child
             try:
                 async with asyncio.timeout(20):
-                    if await child.stdout.readexactly(4) != b"RS01":
+                    if await child.stdout.readexactly(4) != b"RS02":
                         raise RuntimeError("Invalid Whisper worker handshake")
             except BaseException:
                 await self._stop()
                 raise
 
-    async def _exchange(self, child: asyncio.subprocess.Process, pcm: bytes) -> str:
+    async def _exchange(self, child: asyncio.subprocess.Process) -> str:
         async with asyncio.timeout(8):
-            child.stdin.write(len(pcm).to_bytes(4, "little") + pcm)
             await child.stdin.drain()
             size = int.from_bytes(await child.stdout.readexactly(4), "little")
             if size > 16384:
@@ -49,7 +48,12 @@ class PersistentWhisper:
         await self.start()
         child = self._child
         assert child is not None
-        exchange = asyncio.create_task(self._exchange(child, pcm))
+        try:
+            child.stdin.write(len(pcm).to_bytes(4, "little") + pcm)
+        except Exception:
+            await self._stop()
+            raise
+        exchange = asyncio.create_task(self._exchange(child))
         try:
             return await asyncio.shield(exchange)
         except asyncio.CancelledError:
@@ -59,6 +63,7 @@ class PersistentWhisper:
                 raise
             try:
                 async with asyncio.timeout(CANCEL_DRAIN_SECONDS):
+                    child.stdin.write(bytes(4))
                     await asyncio.shield(exchange)
             except BaseException:
                 await self._abort(exchange)

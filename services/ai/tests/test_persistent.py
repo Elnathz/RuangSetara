@@ -12,10 +12,12 @@ PCM = b"\x01\x00" * 4800
 CHILD = """
 import sys
 r, w = sys.stdin.buffer, sys.stdout.buffer
-w.write(b'RS01')
+w.write(b'RS02')
 w.flush()
 while header := r.read(4):
     buf = r.read(int.from_bytes(header, 'little'))
+    if not buf:
+        continue
     assert len(buf) == 9600
     text = b'dua' if buf[0] == 1 else b'tiga'
     w.write(len(text).to_bytes(4, 'little') + text)
@@ -164,11 +166,78 @@ def test_cancelled_request_never_reuses_unread_response(children):
 def test_reject_bad_startup(children):
     async def scenario():
         scripts, started = children
-        scripts[0] = CHILD.replace("RS01", "FAIL")
+        scripts[0] = CHILD.replace("RS02", "RS01")
         with pytest.raises(RuntimeError):
             async with local.SpeechWorker().live_session():
                 pytest.fail("invalid worker accepted")
         assert started[0].returncode is not None
+
+    asyncio.run(scenario())
+
+
+def test_cancel_sends_marker_and_keeps_same_worker(children, monkeypatch):
+    async def scenario():
+        scripts, started = children
+        scripts[0] = CHILD.replace(
+            "    text = b'dua'",
+            "    if buf[0] == 1:\n"
+            "        assert r.read(4) == bytes(4)\n"
+            "        w.write(bytes(4))\n"
+            "        w.flush()\n"
+            "        continue\n"
+            "    text = b'dua'",
+        )
+        async with local.SpeechWorker().live_session() as live:
+            waiting = asyncio.Event()
+            reader = started[0].stdout
+            read = reader.readexactly
+
+            async def signal_read(size):
+                waiting.set()
+                return await read(size)
+
+            monkeypatch.setattr(reader, "readexactly", signal_read)
+            old = asyncio.create_task(live(PCM))
+            await asyncio.wait_for(waiting.wait(), 2)
+            old.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await old
+            assert await asyncio.wait_for(live(b"\x02\x00" * 4800), 2) == "tiga"
+            assert len(started) == 1
+
+    asyncio.run(scenario())
+
+
+def test_second_cancellation_discards_pending_worker(children, monkeypatch):
+    async def scenario():
+        loop = asyncio.get_running_loop()
+        loop_errors = []
+        loop.set_exception_handler(lambda _loop, ctx: loop_errors.append(ctx))
+        scripts, started = children
+        scripts.insert(0, CHILD.replace("text = b'dua'", "import time; time.sleep(60); text = b'dua'"))
+        async with local.SpeechWorker().live_session() as live:
+            child = started[0]
+            written = asyncio.Event()
+            marker = asyncio.Event()
+            write = child.stdin.write
+
+            def observe(data):
+                write(data)
+                (marker if data == bytes(4) else written).set()
+
+            monkeypatch.setattr(child.stdin, "write", observe)
+            task = asyncio.create_task(live(PCM))
+            await asyncio.wait_for(written.wait(), 2)
+            task.cancel()
+            await asyncio.wait_for(marker.wait(), 2)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            assert child.returncode is not None
+            assert await asyncio.wait_for(live(b"\x02\x00" * 4800), 2) == "tiga"
+            assert len(started) == 2
+        await asyncio.sleep(0)
+        assert not loop_errors
 
     asyncio.run(scenario())
 

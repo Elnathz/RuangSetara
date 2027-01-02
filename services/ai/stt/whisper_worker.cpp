@@ -1,6 +1,8 @@
 // Linux little-endian PCM16. One process per room, one request at a time.
 #include <whisper.h>
 #include <ggml-backend.h>
+#include <poll.h>
+#include <cstdio>
 #include <cstdint>
 #include <iostream>
 #include <memory>
@@ -9,6 +11,8 @@
 
 int main(int argc, char **argv) {
     if (argc != 2) return 1;
+    // poll must see pending cancellation markers even after a buffered read.
+    if (setvbuf(stdin, nullptr, _IONBF, 0)) return 9;
     ggml_backend_load_all();
     auto config = whisper_context_default_params();
     config.use_gpu = false;
@@ -25,17 +29,34 @@ int main(int argc, char **argv) {
     params.greedy.best_of = 5;
     params.beam_search.beam_size = 5;
     params.print_progress = params.print_realtime = params.print_timestamps = false;
-    std::cout.write("RS01", 4).flush();
+    std::cout.write("RS02", 4).flush();
 
     uint32_t size;
     while (std::cin.read(reinterpret_cast<char *>(&size), sizeof(size))) {
-        if (!size || size > 160000 || size % 640) return 3;
+        if (!size) continue;  // Late marker after a normal reply.
+        if (size > 160000 || size % 640) return 3;
         std::vector<int16_t> pcm(size / 2);
         if (!std::cin.read(reinterpret_cast<char *>(pcm.data()), size)) return 4;
         std::vector<float> samples;
         samples.reserve(pcm.size());
         for (auto value : pcm) samples.push_back(value / 32768.0f);
-        if (whisper_full(ctx.get(), params, samples.data(), samples.size())) return 5;
+        bool cancelled = false;
+        params.abort_callback_user_data = &cancelled;
+        params.abort_callback = [](void *data) -> bool {
+            // The session serializes requests. Only a zero marker can follow PCM.
+            pollfd fd{0, POLLIN, 0};
+            if (poll(&fd, 1, 0) > 0 && (fd.revents & POLLIN)) {
+                *static_cast<bool *>(data) = true;
+            }
+            return *static_cast<bool *>(data);
+        };
+        const int rc = whisper_full(ctx.get(), params, samples.data(), samples.size());
+        if (cancelled) {
+            const uint32_t empty = 0;
+            if (!std::cout.write(reinterpret_cast<const char *>(&empty), sizeof(empty)).flush()) return 8;
+            continue;
+        }
+        if (rc) return 5;
         std::string text;
         for (int i = 0; i < whisper_full_n_segments(ctx.get()); ++i) {
             text += whisper_full_get_segment_text(ctx.get(), i);
