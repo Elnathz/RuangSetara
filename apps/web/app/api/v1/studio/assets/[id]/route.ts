@@ -57,6 +57,7 @@ export async function GET(
             "id, title, topic, description, context_id, source_format, bytes, duration_ms, status, source_verified_at, created_at, updated_at"
           )
           .eq("id", id)
+          .eq("owner_id", user.id)
           .maybeSingle<StudioAssetRecord>()
         if (error) throw error
         return data ?? null

@@ -110,27 +110,72 @@
 }
 
 html[data-high-contrast="true"] {
-  --rs-app-bg: #f1edf5;
-  --rs-ink: #111116;
-  --rs-ink-muted: #3f3f49;
-  --rs-ink-subtle: #3f3f49;
-  --rs-border: #b8acc4;
-  --rs-border-frame: #9586a6;
-  --rs-brand: #7b0e8f;
-  --rs-brand-dark: #570966;
+  --rs-app-bg: #ebe4f2;
+  --rs-ink: #0f0e14;
+  --rs-ink-muted: #262530;
+  --rs-ink-subtle: #262530;
+  --rs-border: #7c6f8d;
+  --rs-border-frame: #5d516e;
+  --rs-brand: #6f0d82;
+  --rs-brand-dark: #4b0759;
+  --rs-focus: #570966;
 }
 
 html[data-high-contrast="true"] [data-subtitle-bar="true"] {
-  background-color: #0e0c12;
+  background-color: #0b0910;
   color: #ffffff;
   border: 2px solid #fdfb95;
+}
+
+html[data-high-contrast="true"] .text-\[\#6b6b76\],
+html[data-high-contrast="true"] .text-\[\#5c5c66\],
+html[data-high-contrast="true"] .text-\[\#52525b\] {
+  color: #24232d;
+}
+
+html[data-high-contrast="true"] .border-\[\#eae4f0\],
+html[data-high-contrast="true"] .border-\[\#e3dce7\],
+html[data-high-contrast="true"] .border-\[\#efeaf4\] {
+  border-color: #7c6f8d;
 }
 
 html[data-high-contrast="true"] button,
 html[data-high-contrast="true"] input,
 html[data-high-contrast="true"] select,
 html[data-high-contrast="true"] textarea {
-  box-shadow: inset 0 0 0 1px rgba(30, 30, 36, 0.22);
+  box-shadow: inset 0 0 0 1.5px rgba(30, 30, 36, 0.36);
+}
+
+html[data-high-contrast="true"] :focus-visible {
+  outline: 3px solid var(--rs-focus);
+  outline-offset: 2px;
+}
+
+html[data-high-contrast="true"] [data-subtitle-bar="true"],
+html[data-high-contrast="true"]
+  .bg-\[\#1b1822\]:not(button):not(a):not(input):not(select):not(textarea),
+html[data-high-contrast="true"]
+  .bg-\[\#262130\]:not(button):not(a):not(input):not(select):not(textarea),
+html[data-high-contrast="true"]
+  .bg-\[\#241f2d\]:not(button):not(a):not(input):not(select):not(textarea),
+html[data-high-contrast="true"]
+  .bg-\[\#14111a\]:not(button):not(a):not(input):not(select):not(textarea),
+html[data-high-contrast="true"]
+  .bg-\[\#181421\]:not(button):not(a):not(input):not(select):not(textarea) {
+  --rs-focus: #fdfb95;
+}
+
+html[data-high-contrast="true"]
+  .bg-white:not(button):not(a):not(input):not(select):not(textarea),
+html[data-high-contrast="true"]
+  .bg-\[\#f8f6fb\]:not(button):not(a):not(input):not(select):not(textarea),
+html[data-high-contrast="true"]
+  .bg-\[\#f7f7fa\]:not(button):not(a):not(input):not(select):not(textarea),
+html[data-high-contrast="true"]
+  .bg-\[\#fdfb95\]:not(button):not(a):not(input):not(select):not(textarea),
+html[data-high-contrast="true"]
+  .bg-\[\#fefce8\]:not(button):not(a):not(input):not(select):not(textarea) {
+  --rs-focus: #570966;
 }
 
 @keyframes rs-float-slow {

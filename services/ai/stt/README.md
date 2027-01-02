@@ -68,13 +68,26 @@ Satu proses anak memuat bobot saat masuk sesi, memakai dua thread, beam 5,
 bahasa Indonesia dan konteks audio 256. Tunggu proses siap sebelum
 menghubungkan callback. Status mikrofon siap tetap menunggu frame pertama.
 Setiap segmen diproses tanpa riwayat teks. Protokol stdin/stdout lokal memakai
-penanda kesiapan `RS01`, lalu panjang uint32 little-endian diikuti PCM16
+penanda kesiapan `RS02`, lalu panjang uint32 little-endian diikuti PCM16
 mono 16 kHz (maksimal 5 detik) atau balasan UTF-8 (maksimal 16 KiB).
-Saat startup gagal, sesi gagal dibuka. Saat inferensi dibatalkan, worker
-menunggu maksimal 600 ms untuk membaca dan membuang satu balasan lama.
-Selama itu ucapan berikutnya menunggu. Jika balasan lengkap dan valid,
-proses tetap siap tanpa memuat ulang model. Jika batas waktu terlewati,
-balasan rusak, atau pembatalan terjadi lagi saat menunggu, proses dihentikan.
-Ucapan berikutnya memulai proses baru. Batas inferensi tetap 8 detik.
+Bangun ulang worker dan adapter bersamaan. Sesi menolak handshake `RS01`.
+Saat startup gagal, sesi gagal dibuka. Saat inferensi dibatalkan, adapter
+mengirim penanda panjang nol (`0x00000000`) dan menahan antrean hingga satu
+balasan lama selesai dibaca (maksimal 600 ms). Callback C++ memeriksa stdin
+dan mengirim satu balasan kosong saat pembatalan terdeteksi. Jika balasan
+normal sudah dikirim lebih dulu, worker melewati penanda nol tanpa membalas
+lagi. Adapter membuang hasil lama sehingga proses tetap siap tanpa memuat
+ulang model. Jika batas waktu terlewati, balasan rusak, sesi ditutup, atau
+pembatalan terjadi lagi saat menunggu, proses dihentikan dan ucapan berikutnya
+memulai proses baru. Batas inferensi tetap 8 detik.
+
+Pada whisper.cpp v1.9.6 pemeriksaan pembatalan bawaan umumnya baru berjalan
+setelah encoder selesai. Saat build, `encoder_abort.cmake` memasang callback
+pada backend CPU selama komputasi encoder sinkron lalu melepasnya sebelum
+keluar. Backend tanpa dukungan ini tetap memakai pemeriksaan standar. Jika
+pola sumber upstream berubah, build berhenti (fail closed) agar perubahan
+diperiksa sebelum upgrade. Saat menghapus hook untuk rollback, hapus juga
+langkah `COPY` dan `cmake -P` terkait di `infrastructure/Dockerfile.ai`, lalu
+bangun ulang image dengan pasangan worker dan adapter `RS02`.
 Keluar dari bridge sebelum keluar dari sesi agar tugas aktif ikut dibatalkan.
 Mode ini tidak mengunduh model, membuka port, atau memulai bot secara otomatis.

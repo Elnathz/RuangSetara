@@ -160,7 +160,7 @@ export function Dialog({
             type="button"
             onClick={() => onCloseRef.current()}
             aria-label="Tutup dialog"
-            className="inline-flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-[#f4f1f8] text-[#5c5c66] transition-colors hover:bg-[#e9e2f2] hover:text-[#1e1e24]"
+            className="inline-flex h-11 w-11 shrink-0 items-center justify-center rounded-full bg-[#f4f1f8] text-[#5c5c66] transition-colors hover:bg-[#e9e2f2] hover:text-[#1e1e24]"
           >
             <CloseIcon className="h-4 w-4" />
           </button>

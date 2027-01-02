@@ -1,7 +1,94 @@
+import { isValidUuid } from "./meeting-validation.ts"
 import {
   computeCanRetry,
   type StudioAssetStatus,
 } from "./studio-validation.ts"
+
+// TDD §12.3: Collection page size is 20, sorted by updated_at DESC, id DESC.
+export const STUDIO_COLLECTION_PAGE_SIZE = 20
+
+const ISO_TIMESTAMP_RE =
+  /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.\d{1,6})?(?:Z|[+-]\d{2}:\d{2})$/
+const BASE64URL_RE = /^[A-Za-z0-9_-]+$/
+
+function isValidIsoCalendarTimestamp(value: string): boolean {
+  const match = ISO_TIMESTAMP_RE.exec(value)
+  if (!match) return false
+  const year = Number(match[1])
+  const month = Number(match[2])
+  const day = Number(match[3])
+  const hour = Number(match[4])
+  const minute = Number(match[5])
+  const second = Number(match[6])
+  if (
+    month < 1 ||
+    month > 12 ||
+    day < 1 ||
+    day > 31 ||
+    hour > 23 ||
+    minute > 59 ||
+    second > 59
+  ) {
+    return false
+  }
+  const utcCheck = new Date(Date.UTC(year, month - 1, day))
+  if (
+    utcCheck.getUTCFullYear() !== year ||
+    utcCheck.getUTCMonth() !== month - 1 ||
+    utcCheck.getUTCDate() !== day
+  ) {
+    return false
+  }
+  return !Number.isNaN(Date.parse(value))
+}
+
+export interface StudioAssetCursor {
+  updated_at: string
+  id: string
+}
+
+export function encodeStudioAssetCursor(cursor: StudioAssetCursor): string {
+  const payload = JSON.stringify({
+    updated_at: cursor.updated_at,
+    id: cursor.id,
+  })
+  return Buffer.from(payload, "utf8").toString("base64url")
+}
+
+export function parseStudioAssetCursor(raw: string): StudioAssetCursor | null {
+  const trimmed = raw.trim()
+  if (trimmed.length === 0 || trimmed.length > 256 || !BASE64URL_RE.test(trimmed)) {
+    return null
+  }
+  try {
+    const decoded = Buffer.from(trimmed, "base64url").toString("utf8")
+    const parsed: unknown = JSON.parse(decoded)
+    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+      return null
+    }
+    const obj = parsed as Record<string, unknown>
+    const keys = Object.keys(obj)
+    if (keys.length !== 2 || !("updated_at" in obj) || !("id" in obj)) {
+      return null
+    }
+    if (typeof obj.updated_at !== "string" || typeof obj.id !== "string") {
+      return null
+    }
+    if (!isValidIsoCalendarTimestamp(obj.updated_at)) {
+      return null
+    }
+    if (!isValidUuid(obj.id)) {
+      return null
+    }
+    return { updated_at: obj.updated_at, id: obj.id }
+  } catch {
+    return null
+  }
+}
+
+export function buildStudioAssetCursorOrFilter(cursor: StudioAssetCursor): string {
+  return `updated_at.lt.${cursor.updated_at},and(updated_at.eq.${cursor.updated_at},id.lt.${cursor.id})`
+}
 
 export interface StudioAssetRecord {
   id: string
@@ -70,9 +157,18 @@ export interface StudioAssetDetailAdapter {
 }
 
 export async function listStudioAssetsForUser(
-  adapter: StudioAssetsListAdapter
-): Promise<{ assets: StudioAssetListItem[] }> {
-  const rows = await adapter.fetchAssets()
+  adapter: StudioAssetsListAdapter,
+  options: { pageSize?: number } = {}
+): Promise<{ assets: StudioAssetListItem[]; next_cursor: string | null }> {
+  const pageSize =
+    options.pageSize && options.pageSize > 0
+      ? options.pageSize
+      : STUDIO_COLLECTION_PAGE_SIZE
+
+  const fetched = await adapter.fetchAssets()
+  const hasMore = fetched.length > pageSize
+  const rows = hasMore ? fetched.slice(0, pageSize) : fetched
+
   const failedIds = rows
     .filter((r) => r.status === "failed")
     .map((r) => r.id)
@@ -117,7 +213,16 @@ export async function listStudioAssetsForUser(
     updated_at: row.updated_at,
   }))
 
-  return { assets }
+  const lastRow = rows[rows.length - 1]
+  const next_cursor =
+    hasMore && lastRow
+      ? encodeStudioAssetCursor({
+          updated_at: lastRow.updated_at,
+          id: lastRow.id,
+        })
+      : null
+
+  return { assets, next_cursor }
 }
 
 export async function getStudioAssetDetailForUser(

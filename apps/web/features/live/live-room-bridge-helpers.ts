@@ -24,6 +24,7 @@ import type {
   LiveKitConnectionStatus,
   LiveKitRoomController,
   LocalMediaState,
+  RemoteMediaParticipant,
 } from "./livekit-room-controller"
 import type {
   ServerMeetingSnapshot,
@@ -74,10 +75,41 @@ export function encodeLiveChatPacket(params: {
   return bytes
 }
 
+export type VerifiedLiveRemoteParticipant = Pick<
+  RemoteMediaParticipant,
+  "identity" | "name"
+>
+
+function resolveVerifiedLiveDisplayName(
+  identity: string,
+  roster: readonly ServerSnapshotParticipant[],
+  remoteParticipants?: readonly VerifiedLiveRemoteParticipant[]
+): string | null {
+  const idLower = identity.trim().toLowerCase()
+  if (!idLower) return null
+
+  const member = roster.find(
+    (entry) => entry.id.trim().toLowerCase() === idLower
+  )
+  const rosterName = member?.display_name?.trim()
+  if (rosterName) return rosterName
+
+  const remote = remoteParticipants?.find(
+    (entry) => entry.identity.trim().toLowerCase() === idLower
+  )
+  const remoteName = remote?.name?.trim()
+  if (remoteName && remoteName.toLowerCase() !== idLower) {
+    return remoteName
+  }
+
+  return null
+}
+
 export function decodeLiveChatPacket(params: {
   payload: Uint8Array
   publisherIdentity: string | null | undefined
   roster: readonly ServerSnapshotParticipant[]
+  remoteParticipants?: readonly VerifiedLiveRemoteParticipant[]
   botIdentity?: string | null
 }): LiveChatMessage | null {
   if (
@@ -90,9 +122,11 @@ export function decodeLiveChatPacket(params: {
   if (!publisherId) {
     return null
   }
+  const publisherLower = publisherId.toLowerCase()
   if (
-    params.botIdentity &&
-    publisherId.toLowerCase() === params.botIdentity.trim().toLowerCase()
+    publisherLower.startsWith("rs-bot-") ||
+    (params.botIdentity &&
+      publisherLower === params.botIdentity.trim().toLowerCase())
   ) {
     return null
   }
@@ -119,23 +153,65 @@ export function decodeLiveChatPacket(params: {
     return null
   }
 
-  // Always derive sender display name and role from verified publisherIdentity + server roster
+  // Always derive sender display name from verified publisherIdentity + server roster
+  // (falling back to LiveKit JWT-signed participant name if snapshot is delayed),
+  // and keep host role strictly tied to authoritative server roster.
   const member = params.roster.find(
-    (entry) => entry.id.toLowerCase() === publisherId.toLowerCase()
+    (entry) => entry.id.trim().toLowerCase() === publisherLower
   )
-  const senderName = member?.display_name || "Peserta"
+  const senderName =
+    resolveVerifiedLiveDisplayName(
+      publisherId,
+      params.roster,
+      params.remoteParticipants
+    ) ?? "Peserta"
   const senderRole: LiveRole = member?.role === "host" ? "host" : "participant"
   const sentAtIso =
     typeof rec.sent_at === "string" ? rec.sent_at : new Date().toISOString()
 
   return {
     id: rec.id.trim(),
-    senderId: publisherId.toLowerCase(),
+    senderId: publisherLower,
     senderName,
     senderRole,
     text: cleanText,
     sentAtLabel: formatIsoClock(sentAtIso),
   }
+}
+
+export function reconcileChatMessageSenders(
+  messages: readonly LiveChatMessage[],
+  roster: readonly ServerSnapshotParticipant[],
+  remoteParticipants?: readonly VerifiedLiveRemoteParticipant[]
+): LiveChatMessage[] {
+  let changed = false
+  const next = messages.map((msg) => {
+    const senderLower = msg.senderId.trim().toLowerCase()
+    if (!senderLower) return msg
+    const member = roster.find(
+      (entry) => entry.id.trim().toLowerCase() === senderLower
+    )
+    const resolvedName =
+      msg.senderName === "Peserta"
+        ? resolveVerifiedLiveDisplayName(senderLower, roster, remoteParticipants)
+        : member?.display_name?.trim() || null
+    const nextName = resolvedName || msg.senderName
+    const nextRole: LiveRole = member
+      ? member.role === "host"
+        ? "host"
+        : "participant"
+      : msg.senderRole
+    if (nextName === msg.senderName && nextRole === msg.senderRole) {
+      return msg
+    }
+    changed = true
+    return {
+      ...msg,
+      senderName: nextName,
+      senderRole: nextRole,
+    }
+  })
+  return changed ? next : (messages as LiveChatMessage[])
 }
 
 function parseSnapshotAnimationPlan(
@@ -257,6 +333,7 @@ export function resolveLiveAvatarPresentation(params: {
   isServerMeeting: boolean
   dcState: LiveDataChannelState | null
   roster: readonly ServerSnapshotParticipant[]
+  remoteParticipants?: readonly VerifiedLiveRemoteParticipant[]
   fallbackStatus: LiveTranslationStatus
   fallbackSegment: {
     segment_id: string
@@ -307,10 +384,13 @@ export function resolveLiveAvatarPresentation(params: {
 
   const resolveSpeakerName = (speakerId: string | null): string => {
     if (!speakerId) return "Pembicara Aktif"
-    const match = params.roster.find(
-      (member) => member.id.toLowerCase() === speakerId.toLowerCase()
+    return (
+      resolveVerifiedLiveDisplayName(
+        speakerId,
+        params.roster,
+        params.remoteParticipants
+      ) ?? "Pembicara Aktif"
     )
-    return match?.display_name ?? "Pembicara Aktif"
   }
 
   const hasActiveSeq = Boolean(dcState.activeSequence)

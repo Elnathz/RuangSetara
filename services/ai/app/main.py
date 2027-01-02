@@ -6,6 +6,7 @@ from fastapi import FastAPI
 
 from stt.local import SpeechWorker
 from studio.media import router as studio_media_router
+from studio.upload import router as studio_upload_router
 from studio.worker import StudioWorkerRunner
 
 speech_worker = SpeechWorker()
@@ -20,7 +21,6 @@ async def _lifespan(_app: FastAPI):
     finally:
         await studio_worker_runner.stop()
 
-
 app = FastAPI(
     title="RuangSetara AI",
     version="0.1.0",
@@ -29,6 +29,7 @@ app = FastAPI(
     openapi_url=None,
     lifespan=_lifespan,
 )
+app.include_router(studio_upload_router)
 app.include_router(studio_media_router)
 
 

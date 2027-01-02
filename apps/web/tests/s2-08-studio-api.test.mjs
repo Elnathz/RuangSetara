@@ -527,3 +527,50 @@ test("retry aset Basis Data memakai ID asal tanpa mengirim konteks baru", async 
   assert.equal(after.data.status, "queued")
   assert.equal(after.data.context_id, "db_basic")
 })
+
+test("listStudioAssetsPage forwards search, status, and cursor params and parses next_cursor (S3-04)", async () => {
+  const { listStudioAssetsPage } = await import("../features/studio/studio-api.ts")
+  let capturedUrl = ""
+  const fakeCursor = "eyJ1cGRhdGVkX2F0IjoiMjAyNy0wMS0wMlQwMTowMDo0MC4wMDBaIiwiaWQiOiIxMTExMTExMS0xMTExLTQxMTEtODExMS0wMDAwMDAwMDAwMjAifQ"
+
+  const fetchImpl = async (url) => {
+    capturedUrl = String(url)
+    return jsonResponse({
+      data: {
+        assets: [
+          {
+            asset_id: "11111111-1111-4111-8111-000000000021",
+            title: "Halaman 2",
+            topic: "PTI",
+            description: null,
+            context_id: "pti_basic",
+            source_format: "mp4",
+            bytes: 2048,
+            duration_ms: 12000,
+            status: "ready",
+            can_retry: false,
+            created_at: "2027-01-02T00:00:00.000Z",
+            updated_at: "2027-01-02T01:00:39.000Z",
+          },
+        ],
+        next_cursor: "next-opaque-token",
+      },
+      request_id: "req-s3-04",
+    })
+  }
+
+  const res = await listStudioAssetsPage(
+    { search: "PTI", status: "ready", cursor: fakeCursor },
+    { fetchImpl }
+  )
+  assert.equal(res.ok, true)
+  assert.equal(res.data.assets.length, 1)
+  assert.equal(res.data.assets[0].title, "Halaman 2")
+  assert.equal(res.data.nextCursor, "next-opaque-token")
+
+  const parsed = new URL(capturedUrl, "https://example.invalid")
+  assert.equal(parsed.pathname, "/api/v1/studio/assets")
+  assert.equal(parsed.searchParams.get("search"), "PTI")
+  assert.equal(parsed.searchParams.get("status"), "ready")
+  assert.equal(parsed.searchParams.get("cursor"), fakeCursor)
+})

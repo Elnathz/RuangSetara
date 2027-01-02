@@ -20,11 +20,15 @@ sampai keluar. Penguncian ini hanya berlaku di satu proses. Antrean server
 tetap mengatur prioritas lintas proses. Pemanggil menangani normalisasi
 media, status job, dan penyimpanan manifest.
 
-Jalankan dari `services/ai` untuk memeriksa kontrak waktu, fallback, normalisasi audio, worker antrean, dan streaming media internal.
+Jalankan dari `services/ai` untuk memeriksa kontrak waktu, fallback, penerima unggahan, normalisasi audio, worker antrean, dan streaming media internal.
 
 ```powershell
-uv run --locked pytest -q tests/test_studio_manifest.py tests/test_studio_audio.py tests/test_studio_worker.py tests/test_studio_media.py
+uv run --locked pytest -q tests/test_studio_manifest.py tests/test_studio_upload.py tests/test_studio_audio.py tests/test_studio_worker.py tests/test_studio_media.py
 ```
+
+## Penerima unggahan biner (`upload.py`, Issue #62)
+
+`PUT /uploads/{asset_id}` memverifikasi token capability HMAC-SHA256 (`Authorization: Bearer <upload_token>` menggunakan `UPLOAD_SIGNING_KEY` yang sama dengan `apps/web/lib/server/studio-validation.ts`), memeriksa sisa ruang disk (`MIN_FREE_BYTES`, bawaan 8 GB), menerima stream maksimal 150 MB tanpa buffering penuh di RAM, memeriksa magic bytes dan integritas/durasi `<= 10 menit` melalui PyAV (`av`), menyimpan berkas secara atomik ke `MEDIA_ROOT/staging/<owner_id>/<asset_id>.<format>`, lalu memanggil RPC `enqueue_studio_upload` (atau `fail_studio_upload` pada penolakan 413/415/422).
 
 ## Normalisasi audio & worker antrean Studio (`audio.py`, `worker.py`, `media.py`)
 

@@ -267,3 +267,22 @@ export function MaximizeIcon(props: IconProps) {
     </svg>
   )
 }
+
+export function VolumeOnIcon(props: IconProps) {
+  return (
+    <svg {...baseProps} {...props}>
+      <path d="M11 5.5 6.5 9H3.5v6h3L11 18.5v-13Z" />
+      <path d="M15 9.2a4 4 0 0 1 0 5.6" />
+      <path d="M17.8 6.8a7.5 7.5 0 0 1 0 10.4" />
+    </svg>
+  )
+}
+
+export function VolumeOffIcon(props: IconProps) {
+  return (
+    <svg {...baseProps} {...props}>
+      <path d="M11 5.5 6.5 9H3.5v6h3L11 18.5v-13Z" />
+      <path d="m15.5 9.5 5 5M20.5 9.5l-5 5" />
+    </svg>
+  )
+}

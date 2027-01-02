@@ -24,6 +24,8 @@ import {
   MaximizeIcon,
   RefreshIcon,
   TextareaField,
+  VolumeOffIcon,
+  VolumeOnIcon,
 } from "@/components/ui"
 import {
   getPreferencesSnapshot,
@@ -33,6 +35,12 @@ import {
   type AvatarCharacterOption,
   type VisualScaleOption,
 } from "@/features/auth/accessibility-preferences"
+import {
+  getAccountSessionSnapshot,
+  getServerAccountSessionSnapshot,
+  patchMyProfile,
+  subscribeAccountSession,
+} from "@/features/auth/account-session"
 import { buildCueSequenceFromStudioManifest } from "@/features/avatar/cue-sequencer"
 import { getLearningContextMeta } from "@/features/live/contracts"
 import {
@@ -104,6 +112,11 @@ export function StudioPlayerView({ assetId }: StudioPlayerViewProps) {
   const router = useRouter()
   const isValidId = isStudioUuid(assetId)
 
+  const session = useSyncExternalStore(
+    subscribeAccountSession,
+    getAccountSessionSnapshot,
+    getServerAccountSessionSnapshot
+  )
   const prefs = useSyncExternalStore(
     subscribePreferences,
     getPreferencesSnapshot,
@@ -130,6 +143,9 @@ export function StudioPlayerView({ assetId }: StudioPlayerViewProps) {
   const [localCaptionsEnabled, setLocalCaptionsEnabled] = useState<
     boolean | null
   >(null)
+  const [localSoundEnabled, setLocalSoundEnabled] = useState<boolean | null>(
+    null
+  )
   const [localAvatarSize, setLocalAvatarSize] =
     useState<VisualScaleOption | null>(null)
   const [localCaptionSize, setLocalCaptionSize] =
@@ -139,6 +155,7 @@ export function StudioPlayerView({ assetId }: StudioPlayerViewProps) {
 
   const avatarEnabled = localAvatarEnabled ?? prefs.avatarEnabled
   const captionsEnabled = localCaptionsEnabled ?? prefs.captionsEnabled
+  const soundEnabled = localSoundEnabled ?? prefs.soundEnabled
   const avatarSize = localAvatarSize ?? prefs.avatarSize
   const captionSize = localCaptionSize ?? prefs.captionSize
   const preferredAvatar = localPreferredAvatar ?? prefs.preferredAvatar
@@ -509,10 +526,17 @@ export function StudioPlayerView({ assetId }: StudioPlayerViewProps) {
     totalDurationMs,
   ])
 
+  useEffect(() => {
+    if (mediaRef.current) {
+      mediaRef.current.muted = !soundEnabled
+    }
+  }, [soundEnabled, mediaUrl])
+
   function updateVisualPreference(
     patch: Partial<{
       avatarEnabled: boolean
       captionsEnabled: boolean
+      soundEnabled: boolean
       avatarSize: VisualScaleOption
       captionSize: VisualScaleOption
       preferredAvatar: AvatarCharacterOption
@@ -523,6 +547,9 @@ export function StudioPlayerView({ assetId }: StudioPlayerViewProps) {
     }
     if (patch.captionsEnabled !== undefined) {
       setLocalCaptionsEnabled(patch.captionsEnabled)
+    }
+    if (patch.soundEnabled !== undefined) {
+      setLocalSoundEnabled(patch.soundEnabled)
     }
     if (patch.avatarSize !== undefined) {
       setLocalAvatarSize(patch.avatarSize)
@@ -541,6 +568,9 @@ export function StudioPlayerView({ assetId }: StudioPlayerViewProps) {
         description:
           "Preferensi tampilan diterapkan pada pemutar ini, tetapi penyimpanan lokal browser tidak tersedia.",
       })
+    }
+    if (session.status === "authenticated") {
+      void patchMyProfile(patch)
     }
   }
 
@@ -1337,8 +1367,12 @@ export function StudioPlayerView({ assetId }: StudioPlayerViewProps) {
                           key={mediaUrl}
                           ref={(node) => {
                             mediaRef.current = node
+                            if (node) {
+                              node.muted = !soundEnabled
+                            }
                           }}
                           src={mediaUrl}
+                          muted={!soundEnabled}
                           preload="metadata"
                           aria-label={`Audio materi ${asset.title}`}
                           onLoadedMetadata={(event) => {
@@ -1476,8 +1510,12 @@ export function StudioPlayerView({ assetId }: StudioPlayerViewProps) {
                               key={mediaUrl}
                               ref={(node) => {
                                 mediaRef.current = node
+                                if (node) {
+                                  node.muted = !soundEnabled
+                                }
                               }}
                               src={mediaUrl}
+                              muted={!soundEnabled}
                               preload="metadata"
                               playsInline
                               aria-label={`Video materi ${asset.title}`}
@@ -1698,6 +1736,30 @@ export function StudioPlayerView({ assetId }: StudioPlayerViewProps) {
                           className="inline-flex min-h-11 cursor-pointer items-center rounded-full bg-[#262130] px-3.5 text-[12px] font-semibold text-[#f8dcff] transition-colors hover:bg-[#352e42] focus-visible:outline-[3px] focus-visible:outline-offset-2 focus-visible:outline-[#fdfb95]"
                         >
                           {playbackRate}x
+                        </button>
+
+                        <button
+                          type="button"
+                          aria-pressed={soundEnabled}
+                          aria-label="Suara media"
+                          onClick={() =>
+                            updateVisualPreference({
+                              soundEnabled: !soundEnabled,
+                            })
+                          }
+                          className={[
+                            "inline-flex min-h-11 cursor-pointer items-center gap-1.5 rounded-full px-3.5 text-[12px] font-bold transition-colors focus-visible:outline-[3px] focus-visible:outline-offset-2 focus-visible:outline-[#fdfb95]",
+                            soundEnabled
+                              ? "bg-[#f8dcff] text-[#6f0d82]"
+                              : "bg-[#262130] text-[#e6deed] hover:bg-[#352e42]",
+                          ].join(" ")}
+                        >
+                          {soundEnabled ? (
+                            <VolumeOnIcon className="h-3.5 w-3.5" />
+                          ) : (
+                            <VolumeOffIcon className="h-3.5 w-3.5" />
+                          )}
+                          <span>{soundEnabled ? "Suara" : "Senyap"}</span>
                         </button>
 
                         <button
