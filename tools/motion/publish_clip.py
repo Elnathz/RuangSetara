@@ -17,7 +17,9 @@ import json
 import math
 import os
 import re
+import shutil
 import sys
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -211,6 +213,7 @@ def verify_catalog(
     *,
     catalog_dir: Path,
     public_animations_dir: Path,
+    candidate_clip_files: dict[Path, bytes] | None = None,
 ) -> dict[str, Any]:
     """Verify contexts.json, glossary.jsonl, clips.json, and published clip files end-to-end."""
     registry = load_contexts(catalog_dir / "contexts.json")
@@ -221,13 +224,24 @@ def verify_catalog(
     clip_manifest = load_clip_manifest(catalog_dir / "clips.json")
 
     approved_clips = clip_manifest.approved_clips
+    overrides = candidate_clip_files or {}
+    seen_paths: dict[Path, str] = {}
     for gloss_id, clip in approved_clips.items():
         clip_file = public_animations_dir / clip.library_version / f"{clip.clip_id}.json"
-        if not clip_file.is_file():
+        if clip_file in seen_paths:
             raise ValueError(
-                f"Missing published clip file for {gloss_id!r}: {clip_file}"
+                f"Duplicate published clip path {clip_file} shared by "
+                f"{seen_paths[clip_file]!r} and {gloss_id!r}"
             )
-        raw_bytes = clip_file.read_bytes()
+        seen_paths[clip_file] = gloss_id
+        if clip_file in overrides:
+            raw_bytes = overrides[clip_file]
+        else:
+            if not clip_file.is_file():
+                raise ValueError(
+                    f"Missing published clip file for {gloss_id!r}: {clip_file}"
+                )
+            raw_bytes = clip_file.read_bytes()
         actual_sha = hashlib.sha256(raw_bytes).hexdigest()
         if actual_sha != clip.sha256:
             raise ValueError(
@@ -280,6 +294,7 @@ def publish_approved_clip(
     catalog_dir: Path,
     public_animations_dir: Path,
     dry_run: bool = False,
+    allow_shared_gloss_update: bool = False,
 ) -> dict[str, Any]:
     """Validate and promote a human-reviewed clip into clips.json, glossary.jsonl, and public/animations."""
     ref, lic, src, var = _validate_review_provenance(
@@ -312,12 +327,16 @@ def publish_approved_clip(
     glossary_lines = glossary_path.read_text(encoding="utf-8").splitlines()
     updated_lines: list[str] = []
     matched_term = None
+    other_concepts: set[str] = set()
     for line in glossary_lines:
         stripped = line.strip()
         if not stripped:
             continue
         item = json.loads(stripped)
-        if item.get("concept_id") == concept_id:
+        item_concept = item.get("concept_id")
+        if item.get("gloss_id") == gloss_id and item_concept != concept_id and isinstance(item_concept, str):
+            other_concepts.add(item_concept)
+        if item_concept == concept_id:
             item["gloss_id"] = gloss_id
             item["variant"] = var
             item["status"] = "approved"
@@ -330,7 +349,21 @@ def publish_approved_clip(
 
     raw_manifest = json.loads(clips_path.read_text(encoding="utf-8"))
     existing = {entry["gloss_id"]: entry for entry in raw_manifest.get("clips", [])}
-    existing[gloss_id] = {
+
+    # Prevent two distinct gloss_ids from targeting the same published <library_version>/<clip_id>.json path.
+    collisions = sorted(
+        key
+        for key, entry in existing.items()
+        if key != gloss_id
+        and entry.get("clip_id") == normalized["clip_id"]
+        and entry.get("library_version", manifest.library_version) == manifest.library_version
+    )
+    if collisions:
+        raise ValueError(
+            f"clip_id {normalized['clip_id']!r} is already used by gloss_id(s) {collisions}"
+        )
+
+    new_entry = {
         "gloss_id": gloss_id,
         "clip_id": normalized["clip_id"],
         "duration_ms": normalized["duration_ms"],
@@ -343,17 +376,38 @@ def publish_approved_clip(
         "license": lic,
         "sha256": clip_sha,
     }
+
+    prev_entry = existing.get(gloss_id)
+    if other_concepts and prev_entry != new_entry and not allow_shared_gloss_update:
+        raise ValueError(
+            f"gloss_id {gloss_id!r} is shared with other concept(s) {sorted(other_concepts)}; "
+            "pass allow_shared_gloss_update=True (--allow-shared-gloss-update) after reviewing all affected concepts"
+        )
+
+    existing[gloss_id] = new_entry
     raw_manifest["clips"] = [existing[k] for k in sorted(existing)]
 
     target_file = public_animations_dir / manifest.library_version / f"{normalized['clip_id']}.json"
+    candidate_manifest_text = json.dumps(raw_manifest, ensure_ascii=False, indent=2) + "\n"
+    candidate_glossary_text = "\n".join(updated_lines) + "\n"
+
+    # Pre-validate the full candidate catalog (including resolver consistency for all approved rules)
+    # in an isolated staging dir before touching any active file on disk.
+    with tempfile.TemporaryDirectory(prefix="rs-catalog-verify-") as tmp_dir:
+        stage_catalog = Path(tmp_dir)
+        shutil.copy2(contexts_path, stage_catalog / "contexts.json")
+        (stage_catalog / "clips.json").write_text(candidate_manifest_text, encoding="utf-8")
+        (stage_catalog / "glossary.jsonl").write_text(candidate_glossary_text, encoding="utf-8")
+        verify_catalog(
+            catalog_dir=stage_catalog,
+            public_animations_dir=public_animations_dir,
+            candidate_clip_files={target_file: clip_bytes},
+        )
 
     if not dry_run:
         _atomic_write_text(target_file, clip_bytes.decode("utf-8"))
-        _atomic_write_text(
-            clips_path,
-            json.dumps(raw_manifest, ensure_ascii=False, indent=2) + "\n",
-        )
-        _atomic_write_text(glossary_path, "\n".join(updated_lines) + "\n")
+        _atomic_write_text(clips_path, candidate_manifest_text)
+        _atomic_write_text(glossary_path, candidate_glossary_text)
         verify_catalog(
             catalog_dir=catalog_dir,
             public_animations_dir=public_animations_dir,
@@ -370,6 +424,7 @@ def publish_approved_clip(
         "target_file": str(target_file),
         "sha256": clip_sha,
         "glossary_version": registry.version,
+        "affected_concepts": sorted({concept_id, *other_concepts}),
         "dry_run": dry_run,
     }
 
@@ -385,6 +440,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--license", dest="license_id", help="Verified source license (e.g. 'CC BY 4.0')")
     parser.add_argument("--source-id", help="Provenance reference (e.g. 'D3:Sapaan/Halo/Halo_041.npy')")
     parser.add_argument("--dry-run", action="store_true", help="Validate without writing files")
+    parser.add_argument(
+        "--allow-shared-gloss-update",
+        action="store_true",
+        help="Explicitly confirm overwriting a gloss_id shared by multiple concepts",
+    )
     parser.add_argument("--catalog-dir", type=Path, default=REPO_ROOT / "assets" / "catalog")
     parser.add_argument(
         "--public-animations-dir",
@@ -417,6 +477,7 @@ def main(argv: list[str] | None = None) -> int:
         catalog_dir=args.catalog_dir,
         public_animations_dir=args.public_animations_dir,
         dry_run=args.dry_run,
+        allow_shared_gloss_update=args.allow_shared_gloss_update,
     )
     print(json.dumps(result, ensure_ascii=False, indent=2))
     return 0
