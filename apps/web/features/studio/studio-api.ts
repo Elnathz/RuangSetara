@@ -522,10 +522,19 @@ function normalizeJobSummary(raw: unknown): ServerStudioJobSummary | null {
   }
 }
 
-export async function listStudioAssets(
-  params?: { search?: string; status?: StudioAssetStatus | "" },
+export interface StudioAssetsPage {
+  assets: ServerStudioAssetListItem[]
+  nextCursor: string | null
+}
+
+export async function listStudioAssetsPage(
+  params?: {
+    search?: string
+    status?: StudioAssetStatus | ""
+    cursor?: string | null
+  },
   options?: { signal?: AbortSignal; fetchImpl?: typeof fetch }
-): Promise<StudioApiResult<ServerStudioAssetListItem[]>> {
+): Promise<StudioApiResult<StudioAssetsPage>> {
   const qs = new URLSearchParams()
   if (params?.search?.trim()) {
     qs.set("search", params.search.trim().slice(0, 80))
@@ -533,20 +542,37 @@ export async function listStudioAssets(
   if (params?.status) {
     qs.set("status", params.status)
   }
+  if (params?.cursor?.trim()) {
+    qs.set("cursor", params.cursor.trim())
+  }
   const suffix = qs.toString() ? `?${qs.toString()}` : ""
-  const res = await studioApiRequest<{ assets: Record<string, unknown>[] }>(
-    `/api/v1/studio/assets${suffix}`,
-    {
-      method: "GET",
-      signal: options?.signal,
-      fetchImpl: options?.fetchImpl,
-    }
-  )
+  const res = await studioApiRequest<{
+    assets: Record<string, unknown>[]
+    next_cursor?: string | null
+  }>(`/api/v1/studio/assets${suffix}`, {
+    method: "GET",
+    signal: options?.signal,
+    fetchImpl: options?.fetchImpl,
+  })
   if (!res.ok) return res
   const items = Array.isArray(res.data?.assets)
     ? res.data.assets.map((item) => normalizeAssetListItem(item))
     : []
-  return { ...res, data: items }
+  const nextCursor =
+    typeof res.data?.next_cursor === "string" &&
+    res.data.next_cursor.trim().length > 0
+      ? res.data.next_cursor.trim()
+      : null
+  return { ...res, data: { assets: items, nextCursor } }
+}
+
+export async function listStudioAssets(
+  params?: { search?: string; status?: StudioAssetStatus | "" },
+  options?: { signal?: AbortSignal; fetchImpl?: typeof fetch }
+): Promise<StudioApiResult<ServerStudioAssetListItem[]>> {
+  const res = await listStudioAssetsPage(params, options)
+  if (!res.ok) return res
+  return { ...res, data: res.data.assets }
 }
 
 export async function initStudioUpload(

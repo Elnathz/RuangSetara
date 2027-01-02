@@ -2,7 +2,7 @@
 
 import Link from "next/link"
 import { useRouter } from "next/navigation"
-import { useEffect, useState, type FormEvent } from "react"
+import { useEffect, useRef, useState, type FormEvent } from "react"
 import { AppShell } from "@/components/layout/app-shell"
 import {
   Alert,
@@ -25,7 +25,7 @@ import {
   deleteStudioAsset,
   formatStudioDateLabel,
   getStudioDisplayStatusMeta,
-  listStudioAssets,
+  listStudioAssetsPage,
   patchStudioAsset,
   retryStudioAsset,
   validateStudioMetadataInput,
@@ -61,8 +61,12 @@ export function StudioEntryView() {
   const [reloadNonce, setReloadNonce] = useState(0)
 
   const [assets, setAssets] = useState<ServerStudioAssetListItem[]>([])
+  const [nextCursor, setNextCursor] = useState<string | null>(null)
+  const [loadingMore, setLoadingMore] = useState(false)
+  const [loadMoreError, setLoadMoreError] = useState<string | null>(null)
   const [loadError, setLoadError] = useState<string | null>(null)
   const [loadedKey, setLoadedKey] = useState<string | null>(null)
+  const loadMoreControllerRef = useRef<AbortController | null>(null)
 
   // Edit metadata dialog (PATCH /api/v1/studio/assets/[id])
   const [editTarget, setEditTarget] = useState<ServerStudioAssetListItem | null>(
@@ -106,10 +110,13 @@ export function StudioEntryView() {
   const isRefreshing = loadedKey !== null && loadedKey !== requestKey
 
   useEffect(() => {
+    loadMoreControllerRef.current?.abort()
+    loadMoreControllerRef.current = null
+
     const controller = new AbortController()
     const apiStatus: StudioAssetStatus | "" = filter === "all" ? "" : filter
 
-    void listStudioAssets(
+    void listStudioAssetsPage(
       { search: debouncedQuery, status: apiStatus },
       { signal: controller.signal }
     ).then((res) => {
@@ -122,18 +129,66 @@ export function StudioEntryView() {
           return
         }
         setLoadError(res.message)
+        setNextCursor(null)
+        setLoadingMore(false)
+        setLoadMoreError(null)
         setLoadedKey(requestKey)
         return
       }
-      setAssets(res.data)
+      setAssets(res.data.assets)
+      setNextCursor(res.data.nextCursor)
+      setLoadingMore(false)
+      setLoadMoreError(null)
       setLoadError(null)
       setLoadedKey(requestKey)
     })
 
     return () => {
       controller.abort()
+      loadMoreControllerRef.current?.abort()
+      loadMoreControllerRef.current = null
     }
   }, [debouncedQuery, filter, reloadNonce, requestKey, router])
+
+  async function handleLoadMore() {
+    if (!nextCursor || loadingMore || isRefreshing) return
+    loadMoreControllerRef.current?.abort()
+    const controller = new AbortController()
+    loadMoreControllerRef.current = controller
+    const apiStatus: StudioAssetStatus | "" = filter === "all" ? "" : filter
+
+    setLoadingMore(true)
+    setLoadMoreError(null)
+
+    const res = await listStudioAssetsPage(
+      { search: debouncedQuery, status: apiStatus, cursor: nextCursor },
+      { signal: controller.signal }
+    )
+
+    if (controller.signal.aborted || (!res.ok && res.code === "ABORTED")) {
+      return
+    }
+    if (loadMoreControllerRef.current === controller) {
+      loadMoreControllerRef.current = null
+    }
+    setLoadingMore(false)
+
+    if (!res.ok) {
+      if (res.status === 401 || res.code === "AUTH_REQUIRED") {
+        router.replace(buildStudioLoginRedirectHref("/studio"))
+        return
+      }
+      setLoadMoreError(res.message)
+      return
+    }
+
+    setAssets((prev) => {
+      const seen = new Set(prev.map((item) => item.asset_id))
+      const appended = res.data.assets.filter((item) => !seen.has(item.asset_id))
+      return [...prev, ...appended]
+    })
+    setNextCursor(res.data.nextCursor)
+  }
 
   function handleRetryLoad() {
     setLoadError(null)
@@ -176,19 +231,21 @@ export function StudioEntryView() {
       return
     }
 
-    setAssets((prev) =>
-      prev.map((item) =>
-        item.asset_id === editTarget.asset_id
-          ? {
-              ...item,
-              title: res.data.title,
-              topic: res.data.topic,
-              description: res.data.description,
-              updated_at: res.data.updated_at,
-            }
-          : item
-      )
-    )
+    setAssets((prev) => {
+      const updated = prev.find((item) => item.asset_id === editTarget.asset_id)
+      if (!updated) return prev
+      const nextItem: ServerStudioAssetListItem = {
+        ...updated,
+        title: res.data.title,
+        topic: res.data.topic,
+        description: res.data.description,
+        updated_at: res.data.updated_at,
+      }
+      return [
+        nextItem,
+        ...prev.filter((item) => item.asset_id !== editTarget.asset_id),
+      ]
+    })
     setActionNotice({
       tone: "success",
       title: "Informasi materi diperbarui",
@@ -216,17 +273,13 @@ export function StudioEntryView() {
 
     const deletedTitle = deleteTarget.title
     setAssets((prev) =>
-      prev.map((item) =>
-        item.asset_id === deleteTarget.asset_id
-          ? { ...item, status: res.data.status, can_retry: false }
-          : item
-      )
+      prev.filter((item) => item.asset_id !== deleteTarget.asset_id)
     )
     setDeleteTarget(null)
     setActionNotice({
       tone: "info",
-      title: "Penghapusan materi dijadwalkan",
-      description: `"${deletedTitle}" ditandai sedang dihapus dari koleksi pribadi Anda.`,
+      title: "Materi dihapus dari koleksi",
+      description: `"${deletedTitle}" telah dihapus dari koleksi pribadi Anda.`,
     })
   }
 
@@ -357,7 +410,7 @@ export function StudioEntryView() {
               const active = filter === option.id
               const labelText =
                 option.id === "all" && filter === "all" && !isInitialLoading
-                  ? `Semua (${assets.length})`
+                  ? `Semua (${assets.length}${nextCursor ? "+" : ""})`
                   : option.label
               return (
                 <button
@@ -394,7 +447,7 @@ export function StudioEntryView() {
             description={loadError}
             onRetry={handleRetryLoad}
           />
-        ) : assets.length === 0 ? (
+        ) : assets.length === 0 && !nextCursor ? (
           hasActiveFilter ? (
             <EmptyState
               title="Tidak ada materi yang cocok"
@@ -560,6 +613,29 @@ export function StudioEntryView() {
             })}
           </div>
         )}
+
+        {loadMoreError ? (
+          <div className="mt-4">
+            <Alert
+              tone="error"
+              title="Gagal memuat halaman berikutnya"
+              description={loadMoreError}
+            />
+          </div>
+        ) : null}
+
+        {nextCursor ? (
+          <div className="mt-6 flex justify-center">
+            <button
+              type="button"
+              onClick={() => void handleLoadMore()}
+              disabled={loadingMore || isRefreshing}
+              className="inline-flex min-h-11 items-center justify-center rounded-full border border-[#e3dce7] bg-white px-6 text-[13px] font-semibold text-[#1e1e24] transition-colors hover:bg-[#fdf4ff] disabled:cursor-not-allowed disabled:opacity-60"
+            >
+              {loadingMore ? "Memuat materi lainnya..." : "Muat materi lainnya"}
+            </button>
+          </div>
+        ) : null}
       </div>
 
       {/* Edit Metadata Dialog (PATCH /api/v1/studio/assets/[id]) */}
