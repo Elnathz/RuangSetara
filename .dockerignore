@@ -19,6 +19,8 @@
 !apps/web/app/api/v1/studio/uploads
 !apps/web/app/api/v1/studio/uploads/**
 **/media
+!apps/web/app/api/v1/studio/assets/*/media
+!apps/web/app/api/v1/studio/assets/*/media/**
 **/models
 **/checkpoints
 **/*.mp4
