@@ -1,4 +1,8 @@
 import {
+  getAiLiveSessionStatus,
+  normalizeLiveBridgeStatus,
+} from "@/lib/server/ai-live-client"
+import {
   apiError,
   apiSuccess,
   createRequestId,
@@ -109,23 +113,47 @@ export async function GET(
       .listRaisedHands(meeting.id)
       .filter((entry) => activeParticipantIds.has(entry.user_id.toLowerCase()))
 
-    // Graceful fallback snapshot while AI worker bridge (S3-01) is not attached:
-    // bot_identity is null, so status honestly reports "disrupted" with "bot_error".
+    const aiStatusRes = await getAiLiveSessionStatus({
+      roomId: meeting.id,
+      requestId,
+    })
+
+    const normalizedAi =
+      aiStatusRes.ok && aiStatusRes.data.room_epoch === meeting.room_epoch
+        ? normalizeLiveBridgeStatus(aiStatusRes.data.status, aiStatusRes.data.reason)
+        : { status: "disrupted" as const, reason: "bot_error" as const }
+
+    const aiLive =
+      aiStatusRes.ok &&
+      aiStatusRes.data.room_epoch === meeting.room_epoch &&
+      normalizedAi.status !== "disrupted"
+        ? aiStatusRes.data
+        : null
+
+    const lastSeq =
+      aiLive && typeof aiLive.last_seq === "number" && aiLive.last_seq > 0
+        ? aiLive.last_seq
+        : null
+    const recentSegments =
+      aiLive && Array.isArray(aiLive.recent_segments)
+        ? aiLive.recent_segments.slice(-2)
+        : []
+
     return apiSuccess(
       {
         room_id: meeting.id,
         context_id: meeting.context_id,
-        bot_identity: null,
+        bot_identity: aiLive?.bot_identity ?? null,
         server_now: new Date().toISOString(),
         room_epoch: meeting.room_epoch,
-        speaker_epoch: 0,
-        last_seq: null,
-        active_speaker_id: null,
-        status: "disrupted",
-        reason: "bot_error",
+        speaker_epoch: aiLive?.speaker_epoch ?? 0,
+        last_seq: lastSeq,
+        active_speaker_id: aiLive?.active_speaker_id ?? null,
+        status: normalizedAi.status,
+        reason: normalizedAi.reason,
         participants,
         raised_hands: raisedHands,
-        recent_segments: [],
+        recent_segments: recentSegments,
         repeat: repeatState,
       },
       { status: 200, requestId }

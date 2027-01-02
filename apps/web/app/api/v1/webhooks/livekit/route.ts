@@ -1,9 +1,19 @@
 import {
+  buildActiveMeetingMembersFilter,
+  stopAiLiveSession,
+} from "@/lib/server/ai-live-client"
+import {
   apiError,
   apiSuccess,
   createRequestId,
 } from "@/lib/server/api-response"
 import { handRaiseStore } from "@/lib/server/hand-raise-store"
+import {
+  LIVE_HOST_GRACE_MS,
+  liveGraceReconciler,
+  reconcileWebhookParticipantLeft,
+  scheduleLiveRoomGraceReconciliation,
+} from "@/lib/server/live-grace-reconciler"
 import { smartRepeatStore } from "@/lib/server/repeat-store"
 import {
   LiveKitConfigError,
@@ -28,6 +38,7 @@ interface WebhookProcessRow {
   room_name: string | null
   participant_identity: string | null
   should_kick: boolean
+  room_epoch: number | null
 }
 
 export async function POST(request: Request): Promise<Response> {
@@ -117,7 +128,7 @@ export async function POST(request: Request): Promise<Response> {
   try {
     const adminSupabase = createSupabaseAdminClient()
     const { data, error } = await adminSupabase
-      .rpc("process_livekit_webhook_event", {
+      .rpc("process_livekit_webhook_event_with_epoch", {
         p_event_id: eventId,
         p_event_type: eventType,
         p_room_name: roomName,
@@ -145,6 +156,7 @@ export async function POST(request: Request): Promise<Response> {
     }
 
     let finalOutcome = row.outcome
+    let eventRoomEpoch = row.room_epoch
 
     // Revoke unauthorized / ejected / over-capacity / closed-room joins on the SFU.
     // Surface transient failures as 503 so LiveKit retries and completes the pending kick.
@@ -176,8 +188,12 @@ export async function POST(request: Request): Promise<Response> {
         smartRepeatStore.clearUser(row.meeting_id, row.participant_identity)
       }
     } else if (eventType === "room_finished" && row.outcome === "room_ended" && row.meeting_id) {
+      liveGraceReconciler.cancel(row.meeting_id)
       handRaiseStore.clearRoom(row.meeting_id)
       smartRepeatStore.clearRoom(row.meeting_id)
+      await stopAiLiveSession({ roomId: row.meeting_id, requestId })
+    } else if (eventType === "participant_joined" && row.outcome === "joined" && row.meeting_id) {
+      liveGraceReconciler.cancel(row.meeting_id)
     } else if (
       eventType === "participant_left" &&
       row.outcome === "left" &&
@@ -214,8 +230,17 @@ export async function POST(request: Request): Promise<Response> {
 
       if (!stillPresent) {
         const { data: recRows, error: recError } = await adminSupabase
-          .rpc("reconcile_livekit_participant_absent", { p_event_id: eventId })
-          .returns<{ outcome: string; meeting_id: string | null; participant_identity: string | null }[]>()
+          .rpc("reconcile_livekit_participant_absent_with_epoch", {
+            p_event_id: eventId,
+          })
+          .returns<
+            {
+              outcome: string
+              meeting_id: string | null
+              participant_identity: string | null
+              room_epoch: number | null
+            }[]
+          >()
 
         if (recError) {
           return apiError(
@@ -226,6 +251,9 @@ export async function POST(request: Request): Promise<Response> {
         }
 
         const rec = Array.isArray(recRows) ? recRows[0] : null
+        if (rec?.room_epoch != null && rec.room_epoch > 0) {
+          eventRoomEpoch = rec.room_epoch
+        }
         if (rec?.outcome === "left") {
           finalOutcome = "left"
           if (rec.meeting_id && rec.participant_identity) {
@@ -239,6 +267,62 @@ export async function POST(request: Request): Promise<Response> {
         finalOutcome = "left_other_sid_active"
       }
     }
+
+    // Reconcile when the last human participant leaves while the AI bot is still in the room,
+    // including the normal UI leave flow where POST /leave already set state='left'
+    // (finalOutcome='ignored_not_joined'), while ignoring expired 'reserved' seats.
+    // - If the meeting is no longer active and 0 active members remain: stop the bot immediately.
+    // - If the meeting is still active with 0 joined humans: keep the bot alive during the
+    //   90s host reconnect grace window (TDD §7.1 line 312) and schedule reconciliation for
+    //   at least LIVE_HOST_GRACE_MS (or reservation expiry if later), so returning hosts
+    //   recover seamlessly while abandoned rooms & expired reservations always release the slot.
+    await reconcileWebhookParticipantLeft(
+      {
+        eventType,
+        finalOutcome,
+        meetingId: row.meeting_id,
+        roomName: row.room_name,
+        eventRoomEpoch,
+        requestId,
+        graceDelayMs: LIVE_HOST_GRACE_MS,
+      },
+      {
+        async readActiveMembers() {
+          const nowIso = new Date().toISOString()
+          const { data: activeRows, error: countError } = await adminSupabase
+            .from("meeting_members")
+            .select("state, reserved_until")
+            .eq("meeting_id", row.meeting_id!)
+            .or(buildActiveMeetingMembersFilter(nowIso))
+            .returns<Array<{ state: string; reserved_until: string | null }>>()
+          if (countError) {
+            return { ok: false, error: countError }
+          }
+          return { ok: true, rows: activeRows ?? [] }
+        },
+        async readMeeting() {
+          const { data: mRow, error: mError } = await adminSupabase
+            .from("meetings")
+            .select("status, room_epoch, provider_room")
+            .eq("id", row.meeting_id!)
+            .maybeSingle<{
+              status: string
+              room_epoch: number
+              provider_room: string | null
+            }>()
+          if (mError) {
+            return { ok: false, error: mError }
+          }
+          return { ok: true, row: mRow ?? null }
+        },
+        scheduleGrace(scheduleParams) {
+          scheduleLiveRoomGraceReconciliation(scheduleParams)
+        },
+        stopBot(meetingId, reqId) {
+          return stopAiLiveSession({ roomId: meetingId, requestId: reqId })
+        },
+      }
+    )
 
     return apiSuccess(
       {
