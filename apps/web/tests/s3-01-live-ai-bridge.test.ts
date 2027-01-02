@@ -1019,3 +1019,134 @@ test("LiveGraceReconciler generation guard prevents zombie timers after cancel()
   assert.equal(reconciler.getGeneration(meetingId), freshGen)
   reconciler.clearAll()
 })
+
+test("cross-instance epoch-pinned fallback: leave epoch 1 with failed member read cannot close bumped epoch 2, while unchanged epoch 1 cleans up after DB recovers", async () => {
+  const meetingId = "00000000-0000-4000-8000-000000000916"
+  const providerRoom = `rs_${meetingId}`
+
+  // Simulate separate web process instance A holding the epoch-1 fallback timer scheduled when
+  // participant_left encountered countError, while process B bumped meeting to epoch 2.
+  const processA = new LiveGraceReconciler()
+  let currentDbEpoch = 2
+  let dbActive = true
+  let slotUnlocked = false
+  const sideEffects: string[] = []
+
+  let bumpedDoneResolve: (() => void) | null = null
+  const bumpedDone = new Promise<void>((resolve) => {
+    bumpedDoneResolve = resolve
+  })
+
+  // Guard: invalid epoch <= 0 is rejected by schedule()
+  assert.equal(
+    processA.schedule({
+      meetingId,
+      roomEpoch: 0,
+      providerRoom,
+      delayMs: 5,
+      requestId: "req-invalid-epoch",
+      run: async () => {},
+    }),
+    null
+  )
+
+  processA.schedule({
+    meetingId,
+    roomEpoch: 1, // pinned from process_livekit_webhook_event_with_epoch on leave
+    providerRoom,
+    delayMs: 15,
+    requestId: "req-epoch1-fallback-bumped",
+    run: async () => {
+      const outcome = await reconcileLiveRoomAfterGrace(
+        {
+          meetingId,
+          roomEpoch: 1,
+          providerRoom,
+          requestId: "req-epoch1-fallback-bumped",
+        },
+        {
+          tryAtomicClose: async ({ roomEpoch }) => {
+            if (!dbActive) return { kind: "skip_not_active" }
+            if (roomEpoch !== currentDbEpoch) {
+              return { kind: "skip_epoch_mismatch" }
+            }
+            dbActive = false
+            slotUnlocked = true
+            return { kind: "ended", providerRoom }
+          },
+          clearEphemeralStores: () => sideEffects.push("clear"),
+          stopBot: async () => {
+            sideEffects.push("stopBot")
+          },
+          deleteLiveKitRoom: async () => {
+            sideEffects.push("deleteLK")
+          },
+          reschedule: () => {
+            sideEffects.push("reschedule")
+          },
+        }
+      )
+      assert.equal(outcome.action, "skip_epoch_mismatch")
+      bumpedDoneResolve?.()
+    },
+  })
+
+  await bumpedDone
+  assert.equal(dbActive, true)
+  assert.equal(slotUnlocked, false)
+  assert.equal(sideEffects.length, 0)
+
+  // Repeat WITHOUT epoch bump (meeting stays at epoch 1) -> once DB recovers, cleanup closes room & unlocks slot!
+  currentDbEpoch = 1
+  const processB = new LiveGraceReconciler()
+  let cleanDoneResolve: (() => void) | null = null
+  const cleanDone = new Promise<void>((resolve) => {
+    cleanDoneResolve = resolve
+  })
+
+  processB.schedule({
+    meetingId,
+    roomEpoch: 1,
+    providerRoom,
+    delayMs: 15,
+    requestId: "req-epoch1-fallback-recover",
+    run: async () => {
+      const outcome = await reconcileLiveRoomAfterGrace(
+        {
+          meetingId,
+          roomEpoch: 1,
+          providerRoom,
+          requestId: "req-epoch1-fallback-recover",
+        },
+        {
+          tryAtomicClose: async ({ roomEpoch }) => {
+            if (!dbActive) return { kind: "skip_not_active" }
+            if (roomEpoch !== currentDbEpoch) {
+              return { kind: "skip_epoch_mismatch" }
+            }
+            dbActive = false
+            slotUnlocked = true
+            return { kind: "ended", providerRoom }
+          },
+          clearEphemeralStores: () => sideEffects.push("clear"),
+          stopBot: async () => {
+            sideEffects.push("stopBot")
+          },
+          deleteLiveKitRoom: async () => {
+            sideEffects.push("deleteLK")
+          },
+          reschedule: () => {
+            sideEffects.push("reschedule")
+          },
+        }
+      )
+      assert.equal(outcome.action, "ended_empty_room")
+      cleanDoneResolve?.()
+    },
+  })
+
+  await cleanDone
+  assert.equal(dbActive, false)
+  assert.equal(slotUnlocked, true)
+  assert.deepEqual(sideEffects, ["clear", "stopBot", "deleteLK"])
+})

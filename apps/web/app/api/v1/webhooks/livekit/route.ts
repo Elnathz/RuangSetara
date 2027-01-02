@@ -38,6 +38,7 @@ interface WebhookProcessRow {
   room_name: string | null
   participant_identity: string | null
   should_kick: boolean
+  room_epoch: number | null
 }
 
 export async function POST(request: Request): Promise<Response> {
@@ -127,7 +128,7 @@ export async function POST(request: Request): Promise<Response> {
   try {
     const adminSupabase = createSupabaseAdminClient()
     const { data, error } = await adminSupabase
-      .rpc("process_livekit_webhook_event", {
+      .rpc("process_livekit_webhook_event_with_epoch", {
         p_event_id: eventId,
         p_event_type: eventType,
         p_room_name: roomName,
@@ -155,6 +156,7 @@ export async function POST(request: Request): Promise<Response> {
     }
 
     let finalOutcome = row.outcome
+    let eventRoomEpoch = row.room_epoch
 
     // Revoke unauthorized / ejected / over-capacity / closed-room joins on the SFU.
     // Surface transient failures as 503 so LiveKit retries and completes the pending kick.
@@ -228,8 +230,17 @@ export async function POST(request: Request): Promise<Response> {
 
       if (!stillPresent) {
         const { data: recRows, error: recError } = await adminSupabase
-          .rpc("reconcile_livekit_participant_absent", { p_event_id: eventId })
-          .returns<{ outcome: string; meeting_id: string | null; participant_identity: string | null }[]>()
+          .rpc("reconcile_livekit_participant_absent_with_epoch", {
+            p_event_id: eventId,
+          })
+          .returns<
+            {
+              outcome: string
+              meeting_id: string | null
+              participant_identity: string | null
+              room_epoch: number | null
+            }[]
+          >()
 
         if (recError) {
           return apiError(
@@ -240,6 +251,9 @@ export async function POST(request: Request): Promise<Response> {
         }
 
         const rec = Array.isArray(recRows) ? recRows[0] : null
+        if (rec?.room_epoch != null && rec.room_epoch > 0) {
+          eventRoomEpoch = rec.room_epoch
+        }
         if (rec?.outcome === "left") {
           finalOutcome = "left"
           if (rec.meeting_id && rec.participant_identity) {
@@ -278,15 +292,17 @@ export async function POST(request: Request): Promise<Response> {
         .returns<Array<{ state: string; reserved_until: string | null }>>()
 
       if (countError) {
-        // Transient DB read failure: schedule fallback grace reconciliation so an empty
-        // room + global slot cannot leak without another webhook arriving.
-        scheduleLiveRoomGraceReconciliation({
-          meetingId: row.meeting_id,
-          roomEpoch: null,
-          providerRoom: row.room_name,
-          delayMs: LIVE_HOST_GRACE_MS,
-          requestId,
-        })
+        // Transient DB read failure: pin the fallback grace timer to the authoritative
+        // room_epoch returned by the webhook transaction so a later epoch can never be closed.
+        if (eventRoomEpoch != null && eventRoomEpoch > 0) {
+          scheduleLiveRoomGraceReconciliation({
+            meetingId: row.meeting_id,
+            roomEpoch: eventRoomEpoch,
+            providerRoom: row.room_name,
+            delayMs: LIVE_HOST_GRACE_MS,
+            requestId,
+          })
+        }
       } else {
         const rows = activeRows ?? []
         const activeMemberCount = rows.length
@@ -304,15 +320,17 @@ export async function POST(request: Request): Promise<Response> {
             }>()
 
           if (mError) {
-            // Transient DB read failure: do not tombstone an active room's AI bot,
-            // but schedule fallback grace reconciliation so the slot cannot leak.
-            scheduleLiveRoomGraceReconciliation({
-              meetingId: row.meeting_id,
-              roomEpoch: null,
-              providerRoom: row.room_name,
-              delayMs: LIVE_HOST_GRACE_MS,
-              requestId,
-            })
+            // Transient DB read failure: do not tombstone an active room's AI bot;
+            // schedule epoch-pinned grace reconciliation using the webhook's room_epoch.
+            if (eventRoomEpoch != null && eventRoomEpoch > 0) {
+              scheduleLiveRoomGraceReconciliation({
+                meetingId: row.meeting_id,
+                roomEpoch: eventRoomEpoch,
+                providerRoom: row.room_name,
+                delayMs: LIVE_HOST_GRACE_MS,
+                requestId,
+              })
+            }
           } else if (mRow && mRow.status === "active") {
             scheduleLiveRoomGraceReconciliation({
               meetingId: row.meeting_id,

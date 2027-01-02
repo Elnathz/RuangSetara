@@ -30,7 +30,7 @@ export interface GraceReconcileDeps {
    */
   tryAtomicClose: (params: {
     meetingId: string
-    roomEpoch: number | null
+    roomEpoch: number
   }) => Promise<AtomicGraceCloseResult>
   clearEphemeralStores: (meetingId: string) => void
   stopBot: (meetingId: string, requestId: string) => Promise<unknown>
@@ -65,7 +65,7 @@ export function computeReservationExpiryDelayMs(
 export async function reconcileLiveRoomAfterGrace(
   params: {
     meetingId: string
-    roomEpoch: number | null
+    roomEpoch: number
     providerRoom?: string | null
     requestId: string
     errorAttempt?: number
@@ -144,7 +144,7 @@ export async function reconcileLiveRoomAfterGrace(
 }
 
 interface PendingGraceEntry {
-  roomEpoch: number | null
+  roomEpoch: number
   generation: number
   timer: ReturnType<typeof setTimeout>
 }
@@ -155,7 +155,7 @@ export class LiveGraceReconciler {
 
   schedule(params: {
     meetingId: string
-    roomEpoch: number | null
+    roomEpoch: number
     providerRoom?: string | null
     delayMs: number
     requestId: string
@@ -163,7 +163,9 @@ export class LiveGraceReconciler {
     run: (generation: number) => Promise<unknown>
   }): number | null {
     const key = params.meetingId.trim().toLowerCase()
-    if (!key) return null
+    if (!key || !Number.isInteger(params.roomEpoch) || params.roomEpoch < 1) {
+      return null
+    }
 
     const currentGen = this.generations.get(key) ?? 0
     // Reject stale reschedules from an in-flight callback if cancel() or a newer schedule() ran.
@@ -176,15 +178,7 @@ export class LiveGraceReconciler {
 
     const existing = this.pending.get(key)
     if (existing) {
-      if (
-        existing.roomEpoch !== null &&
-        params.roomEpoch !== null &&
-        params.roomEpoch < existing.roomEpoch
-      ) {
-        return null
-      }
-      // Do not overwrite an epoch-pinned timer with a null-epoch fallback timer.
-      if (existing.roomEpoch !== null && params.roomEpoch === null) {
+      if (params.roomEpoch < existing.roomEpoch) {
         return null
       }
       clearTimeout(existing.timer)
@@ -265,13 +259,16 @@ interface ReconcileRpcRow {
 
 export function scheduleLiveRoomGraceReconciliation(params: {
   meetingId: string
-  roomEpoch: number | null
+  roomEpoch: number
   providerRoom?: string | null
   delayMs?: number
   requestId: string
   errorAttempt?: number
   expectedGeneration?: number
 }): void {
+  if (!Number.isInteger(params.roomEpoch) || params.roomEpoch < 1) {
+    return
+  }
   const delayMs = params.delayMs ?? LIVE_HOST_GRACE_MS
   const errorAttempt = params.errorAttempt ?? 0
 
