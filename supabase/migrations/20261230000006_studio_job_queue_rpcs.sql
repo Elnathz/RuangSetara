@@ -1560,6 +1560,12 @@ $$;
 REVOKE EXECUTE ON FUNCTION public.soft_delete_studio_asset(uuid) FROM PUBLIC, anon;
 GRANT EXECUTE ON FUNCTION public.soft_delete_studio_asset(uuid) TO authenticated;
 
+-- Partial index for worker pending-deletion sweep (all status='deleting' rows
+-- remain pending file cleanup + finalization regardless of capacity_released_at).
+CREATE INDEX IF NOT EXISTS idx_studio_assets_pending_delete
+  ON public.studio_assets (deleted_at)
+  WHERE status = 'deleting';
+
 CREATE OR REPLACE FUNCTION public.finalize_deleted_studio_asset(p_asset_id uuid)
 RETURNS TABLE (
   asset_id uuid,
@@ -1588,24 +1594,33 @@ BEGIN
   WHERE a.id = p_asset_id
   FOR UPDATE;
 
+  -- Idempotent: if already finalized and purged, return 0 released bytes.
   IF NOT FOUND THEN
-    RAISE EXCEPTION 'RESOURCE_NOT_FOUND' USING ERRCODE = 'P0002';
+    RETURN QUERY SELECT p_asset_id, 0::bigint;
+    RETURN;
   END IF;
 
   IF v_asset.status <> 'deleting' THEN
     RAISE EXCEPTION 'INVALID_STATE' USING ERRCODE = 'P0001';
   END IF;
 
+  -- Release reserved capacity at most once (independent of file cleanup retries).
   IF v_asset.capacity_released_at IS NULL THEN
     v_release := (v_asset.bytes * 3) + 100000000;
     UPDATE public.system_capacity sc
     SET reserved_bytes = greatest(0, sc.reserved_bytes - v_release)
     WHERE sc.resource_key = 'global';
-
-    UPDATE public.studio_assets a
-    SET capacity_released_at = now()
-    WHERE a.id = p_asset_id;
   END IF;
+
+  -- Break circular current_result_id FK, then purge asset + cascade delete
+  -- studio_results, studio_segments (transcripts), and studio_jobs atomically (TDD §12.3, FR-10/T11).
+  UPDATE public.studio_assets a
+  SET current_result_id = NULL
+  WHERE a.id = p_asset_id
+    AND a.current_result_id IS NOT NULL;
+
+  DELETE FROM public.studio_assets a
+  WHERE a.id = p_asset_id;
 
   RETURN QUERY SELECT v_asset.id, v_release;
 END;

@@ -84,6 +84,12 @@ test("S2-11 SQL migration defines all 10 queue/recovery RPCs with SKIP LOCKED, L
     (sql.match(/IF v_job\.lease_until IS NULL OR v_job\.lease_until <= v_now THEN/g) ?? []).length,
     4
   )
+
+  // finalize_deleted_studio_asset must purge metadata + cascade transcripts/results/jobs idempotently (FR-10/T11)
+  assert.match(sql, /CREATE INDEX IF NOT EXISTS idx_studio_assets_pending_delete/)
+  assert.match(sql, /SET current_result_id = NULL/)
+  assert.match(sql, /DELETE FROM public\.studio_assets a\s+WHERE a\.id = p_asset_id/)
+  assert.match(sql, /IF NOT FOUND THEN\s+RETURN QUERY SELECT p_asset_id, 0::bigint/)
   assert.doesNotMatch(sql, /lease_until\s*<=?\s*now\(\)/)
 })
 
