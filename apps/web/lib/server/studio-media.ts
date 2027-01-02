@@ -193,7 +193,11 @@ export async function proxyStudioMediaFromAi(params: {
     if (contentType) outHeaders.set("Content-Type", contentType)
 
     const contentLength = upstream.headers.get("content-length")
-    if (contentLength) outHeaders.set("Content-Length", contentLength)
+    if (upstream.status === 416) {
+      outHeaders.set("Content-Length", "0")
+    } else if (contentLength !== null) {
+      outHeaders.set("Content-Length", contentLength)
+    }
 
     const contentRange = upstream.headers.get("content-range")
     if (contentRange) outHeaders.set("Content-Range", contentRange)

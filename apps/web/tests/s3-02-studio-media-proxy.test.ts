@@ -107,9 +107,10 @@ test("proxyStudioMediaFromAi streams 200, 206 Range, 416, and HEAD with private 
       })
     }
     if (range === "bytes=99-100") {
-      return new Response(null, {
+      return new Response("out of range", {
         status: 416,
         headers: {
+          "Content-Length": "12",
           "Content-Range": "bytes */10",
         },
       })
@@ -161,8 +162,10 @@ test("proxyStudioMediaFromAi streams 200, 206 Range, 416, and HEAD with private 
     config: cfg,
   })
   assert.equal(oobRes.status, 416)
+  assert.equal(oobRes.headers.get("content-length"), "0")
   assert.equal(oobRes.headers.get("content-range"), "bytes */10")
   assert.equal(oobRes.headers.get("cache-control"), "private, no-store")
+  assert.equal((await oobRes.arrayBuffer()).byteLength, 0)
 
   // HEAD request returns headers and empty body
   const headRes = await proxyStudioMediaFromAi({
